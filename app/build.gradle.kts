@@ -155,10 +155,7 @@ android {
 
     splits {
         abi {
-            isEnable = powDiagnosticLibs == null
-            reset()
-            include("arm64-v8a")
-            isUniversalApk = false
+            isEnable = false
         }
     }
 
