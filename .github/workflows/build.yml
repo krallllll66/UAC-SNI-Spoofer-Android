@@ -1,6 +1,8 @@
 name: Build SCD-COR APK
 on:
   workflow_dispatch:
+  push:
+    branches: [scd-cor]
 jobs:
   build:
     runs-on: ubuntu-24.04
