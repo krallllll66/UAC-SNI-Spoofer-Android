@@ -89,6 +89,32 @@ private val NeonPalette = UacPalette(
     settingsSurface = Color(0xE6140824),
 )
 
+// SCD-COR iOS-style glass theme: deep gradient wallpaper, translucent frosted surfaces, iOS system colours.
+private val GlassPalette = UacPalette(
+    neon = false,
+    backgroundTop = Color(0xFF0B1026),
+    backgroundMiddle = Color(0xFF151B45),
+    backgroundBottom = Color(0xFF2A1B4D),
+    surface = Color(0xCC20274F),
+    disconnected = Color(0xFF0A84FF),
+    connecting = Color(0xFF64D2FF),
+    connected = Color(0xFF30D158),
+    disconnecting = Color(0xFFFF9F0A),
+    error = Color(0xFFFF453A),
+    textPrimary = Color(0xFFFFFFFF),
+    textSecondary = Color(0xB3EBEBF5),
+    cardBorder = Color(0x59FFFFFF),
+    divider = Color(0x2EFFFFFF),
+    buttonCenter = Color(0x40FFFFFF),
+    buttonEdge = Color(0x1AFFFFFF),
+    buttonInnerRing = Color(0x66FFFFFF),
+    neonMagenta = Color(0xFF30D158),
+    neonCyan = Color(0xFF64D2FF),
+    neonViolet = Color(0xFF0A84FF),
+    settingsSurface = Color(0x40FFFFFF),
+    drawerSurface = Color(0xE61B2147),
+)
+
 private val SolarisPalette = NeonPalette.copy(
     backgroundTop = Color(0xF7050217),
     backgroundMiddle = Color(0xFF070F33),
@@ -115,6 +141,7 @@ internal fun paletteFor(theme: AppTheme, tokens: NeonTokens? = styleTokens(theme
         AppTheme.CLASSIC -> ClassicPalette
         AppTheme.NEON -> NeonPalette
         AppTheme.SOLARIS -> SolarisPalette
+        AppTheme.GLASS -> GlassPalette
     }
     val custom = tokens?.pageColors ?: return base
     return base.copy(

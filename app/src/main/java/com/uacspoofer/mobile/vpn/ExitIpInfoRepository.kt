@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -125,8 +125,8 @@ class ExitIpInfoRepository private constructor(context: Context) {
             val timeoutMs = if (engine.isTor || engine.isPow) TOR_LOOKUP_TIMEOUT_MS else LOOKUP_TIMEOUT_MS
             val via = when {
                 engine.isTor -> "Tor SOCKS"
-                powWarpOnly -> "UAC PoW WARP SOCKS"
-                engine.isPow -> "UAC PoW SOCKS"
+                powWarpOnly -> "SCD-COR PoW WARP SOCKS"
+                engine.isPow -> "SCD-COR PoW SOCKS"
                 else -> "Xray SOCKS"
             }
             try {

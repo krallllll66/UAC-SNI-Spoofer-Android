@@ -1,4 +1,4 @@
-// UAC Direct Core
+// SCD-COR Direct Core
 // Copyright (c) 2026 Floxu1 (behroozuac) - UAC-authored contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
@@ -133,7 +133,7 @@ class DirectConnectionCoordinator(private val context: VpnService) {
             prepareRetry = { failedCarrier, detail ->
                 AppLogRepository.warning(
                     LogSource.XRAY,
-                    "UAC Direct startup verification failed via $failedCarrier; trying another route: $detail",
+                    "SCD-COR Direct startup verification failed via $failedCarrier; trying another route: $detail",
                 )
                 // Keep capturing VPN traffic while the replacement carrier starts.
                 stopConnection(keepTun = true)
@@ -280,8 +280,8 @@ class DirectConnectionCoordinator(private val context: VpnService) {
                 DirectStatusStore.setDnsSelection(it)
                 AppLogRepository.info(
                     LogSource.XRAY,
-                    it?.let { "UAC Direct DNS selected: ${it.resolver.id} ${it.latencyMs}ms" }
-                        ?: "UAC Direct DNS selection: no resolver passed, using configured DNS",
+                    it?.let { "SCD-COR Direct DNS selected: ${it.resolver.id} ${it.latencyMs}ms" }
+                        ?: "SCD-COR Direct DNS selection: no resolver passed, using configured DNS",
                 )
             }
         } else null
@@ -293,7 +293,7 @@ class DirectConnectionCoordinator(private val context: VpnService) {
             if (chainedPort == null) DirectStatusStore.update(DirectPhase.BUILDING, 20, "Building direct TLS routes")
             AppLogRepository.info(
                 LogSource.XRAY,
-                "UAC Direct: adaptive=${settings.adaptiveClientHello} manual=${settings.fragmentEnabled}",
+                "SCD-COR Direct: adaptive=${settings.adaptiveClientHello} manual=${settings.fragmentEnabled}",
             )
             val detail = when {
                 chainedPort != null -> "WireGuard handshake and data verified via Direct"
@@ -302,7 +302,7 @@ class DirectConnectionCoordinator(private val context: VpnService) {
             DirectStatusStore.update(DirectPhase.STARTING, 50, detail)
             val attempt = runCatching { start(settings, s, proxyMode, noise = true, establishTun) }
             if (attempt.isFailure && settings.udpNoise) {
-                AppLogRepository.warning(LogSource.XRAY, "UAC Direct: retrying startup without UDP noise", attempt.exceptionOrNull())
+                AppLogRepository.warning(LogSource.XRAY, "SCD-COR Direct: retrying startup without UDP noise", attempt.exceptionOrNull())
                 stopLocked(keepTun = true)
                 start(settings, s, proxyMode, noise = false, establishTun)
             } else {
@@ -350,7 +350,7 @@ class DirectConnectionCoordinator(private val context: VpnService) {
                 selectedDns?.let { memory.remember(sessionNetwork, dnsKey, it.resolver.id) }
             }
             if (chainedPort != null && settings.learnRoutes) wireGuard.rememberVerifiedCompatibilityRoute()
-            AppLogRepository.success(LogSource.XRAY, "UAC Direct DNS and HTTPS verified: ${result.detail}")
+            AppLogRepository.success(LogSource.XRAY, "SCD-COR Direct DNS and HTTPS verified: ${result.detail}")
         }
         result
     }
@@ -500,7 +500,7 @@ class DirectConnectionCoordinator(private val context: VpnService) {
         val tun = descriptor ?: checkNotNull(establishTun()) { "VpnService.Builder.establish returned null" }
         descriptor = tun
         startController(config, tun)
-        AppLogRepository.info(LogSource.TUN, "UAC Direct TUN started (MTU ${s.tunMtu}, noise=$noise)")
+        AppLogRepository.info(LogSource.TUN, "SCD-COR Direct TUN started (MTU ${s.tunMtu}, noise=$noise)")
     }
 
     private fun writeConfig(
@@ -839,9 +839,9 @@ internal suspend fun verifyDirectStartup(
     if (first.ok) return
 
     val failedCarrier = selectedCarrier()
-        ?: error("UAC Direct DNS or HTTPS check failed (${first.detail})")
+        ?: error("SCD-COR Direct DNS or HTTPS check failed (${first.detail})")
     prepareRetry(failedCarrier, first.detail)
     currentCoroutineContext().ensureActive()
     val alternate = start(failedCarrier)
-    check(alternate.ok) { "UAC Direct DNS or HTTPS check failed on the alternate route (${alternate.detail})" }
+    check(alternate.ok) { "SCD-COR Direct DNS or HTTPS check failed on the alternate route (${alternate.detail})" }
 }

@@ -1,7 +1,7 @@
 package com.uacspoofer.mobile.engine.pow
 
 /**
- * Connected-session liveness for UAC PoW.
+ * Connected-session liveness for SCD-COR PoW.
  * Local process flags plus byte movement. No HTTP.
  * Idle traffic (screen on or off) is not a dead tunnel.
  * A missing process must be seen twice before reconnect.

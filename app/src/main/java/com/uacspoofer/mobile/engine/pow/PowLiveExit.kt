@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Live UAC PoW exit, published by [PowConnectionCoordinator] (main process, same as the UI).
+ * Live SCD-COR PoW exit, published by [PowConnectionCoordinator] (main process, same as the UI).
  * In WARP-only mode the device SOCKS is Aether's 1820, not Psiphon's 1819.
  */
 /** Live path snapshot for the UI graph. Pushed on events only; nothing polls. */

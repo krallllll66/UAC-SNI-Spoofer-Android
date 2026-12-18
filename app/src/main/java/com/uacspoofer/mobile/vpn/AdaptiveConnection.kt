@@ -971,8 +971,8 @@ class AdaptiveCandidatePlanner(
         val raw = when (network.carrierClass) {
             "mci" -> buildList {
                 directCandidate?.let(::add)
-                add(candidate("uac-primary-google", "UAC SNI primary + Google DNS", primary, settings, AdaptiveDnsResolvers.GOOGLE))
-                add(candidate("uac-primary-cloudflare-fast", "UAC SNI low delay + Cloudflare DNS", primary, settings.copy(finalmaskDelayMs = 0), AdaptiveDnsResolvers.CLOUDFLARE))
+                add(candidate("uac-primary-google", "SCD-COR SNI primary + Google DNS", primary, settings, AdaptiveDnsResolvers.GOOGLE))
+                add(candidate("uac-primary-cloudflare-fast", "SCD-COR SNI low delay + Cloudflare DNS", primary, settings.copy(finalmaskDelayMs = 0), AdaptiveDnsResolvers.CLOUDFLARE))
                 MCI_EDGE_POOL_ADDRESSES.forEachIndexed { index, address ->
                     val edge = MciEdge(
                         address = address,
@@ -984,17 +984,17 @@ class AdaptiveCandidatePlanner(
                     add(
                         candidate(
                             id = "uac-edge-pool-${address.replace('.', '-')}",
-                            label = "UAC SNI edge $address",
+                            label = "SCD-COR SNI edge $address",
                             edge = edge,
                             settings = settings,
                             resolver = resolver,
                         ),
                     )
                 }
-                add(candidate("uac-fallback-quad9", "UAC SNI fallback + Quad9 DNS", fallback, settings, AdaptiveDnsResolvers.QUAD9))
-                add(candidate("uac-cdn-a-adguard", "UAC SNI CDN A + AdGuard DNS", cdnRescueA, settings.copy(finalmaskDelayMs = 15), AdaptiveDnsResolvers.ADGUARD))
-                add(candidate("uac-cdn-b-opendns", "UAC SNI CDN B + OpenDNS", cdnRescueB, settings.copy(finalmaskDelayMs = 0), AdaptiveDnsResolvers.OPENDNS))
-                add(candidate("uac-primary-deep-google", "UAC SNI deep-fragment rescue", primary.copy(finalmaskMaxSplit = 100), settings.copy(finalmaskDelayMs = 5), AdaptiveDnsResolvers.GOOGLE))
+                add(candidate("uac-fallback-quad9", "SCD-COR SNI fallback + Quad9 DNS", fallback, settings, AdaptiveDnsResolvers.QUAD9))
+                add(candidate("uac-cdn-a-adguard", "SCD-COR SNI CDN A + AdGuard DNS", cdnRescueA, settings.copy(finalmaskDelayMs = 15), AdaptiveDnsResolvers.ADGUARD))
+                add(candidate("uac-cdn-b-opendns", "SCD-COR SNI CDN B + OpenDNS", cdnRescueB, settings.copy(finalmaskDelayMs = 0), AdaptiveDnsResolvers.OPENDNS))
+                add(candidate("uac-primary-deep-google", "SCD-COR SNI deep-fragment rescue", primary.copy(finalmaskMaxSplit = 100), settings.copy(finalmaskDelayMs = 5), AdaptiveDnsResolvers.GOOGLE))
             }
             "irancell" -> buildList {
                 directCandidate?.let(::add)

@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -255,8 +255,8 @@ private fun GeneralSettingsContent(
     val tileAlreadyAddedMessage = homeText("Tile is already in Quick Settings", "این دکمه از قبل در تنظیمات سریع هست")
     val tileNotAddedMessage = homeText("Tile was not added", "دکمه اضافه نشد")
     val tileManualMessage = homeText(
-        "Open Quick Settings edit mode and drag UAC SNI Spoofer into the panel",
-        "پنل تنظیمات سریع را باز کنید. در بخش ویرایش، دکمهٔ UAC SNI Spoofer را به پنل بکشید.",
+        "Open Quick Settings edit mode and drag SCD-COR into the panel",
+        "پنل تنظیمات سریع را باز کنید. در بخش ویرایش، دکمهٔ SCD-COR را به پنل بکشید.",
     )
     val tileErrorMessage = homeText("Could not request the tile", "درخواست افزودن دکمه انجام نشد")
     val diagnosticsOpen = remember { mutableStateOf(false) }
@@ -295,7 +295,7 @@ private fun GeneralSettingsContent(
                     if (engineMode.isPow) {
                         SettingsNavRow(
                             icon = Icons.Outlined.Hub,
-                            title = homeText("UAC PoW", "UAC PoW"),
+                            title = homeText("SCD-COR PoW", "SCD-COR PoW"),
                             summary = homeText("Connection path and MASQUE", "مسیر اتصال و تنظیمات MASQUE"),
                             isPersian = isPersian,
                             showDivider = true,
@@ -1402,7 +1402,7 @@ internal class FiveTapSequence {
     }
 }
 
-private fun AppTheme.displayName(): String = name.lowercase(Locale.ROOT).replaceFirstChar { it.uppercaseChar() }
+private fun AppTheme.displayName(): String = if (this == AppTheme.GLASS) "SCD-COR" else name.lowercase(Locale.ROOT).replaceFirstChar { it.uppercaseChar() }
 
 @Composable
 private fun AppThemeChoice(
@@ -1666,7 +1666,7 @@ private fun CrashReportSettingsRow(showDivider: Boolean) {
                 copied = false
             } else {
                 context.getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("UAC crash report", payload))
+                    ?.setPrimaryClip(ClipData.newPlainText("SCD-COR crash report", payload))
                 hasReport = true
                 copied = true
             }

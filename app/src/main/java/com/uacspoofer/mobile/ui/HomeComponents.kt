@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -298,10 +298,10 @@ internal fun AppTitle(compact: Boolean, accent: Color) {
     ) {
         Text(
             text = when {
-                engineMode.isTor -> "UAC TOR BRIDGE"
-                engineMode.isPow -> "UAC PoW"
-                engineMode.isDirect -> "UAC DIRECT"
-                else -> "UAC SNI SPOOFER"
+                engineMode.isTor -> "SCD-COR TOR BRIDGE"
+                engineMode.isPow -> "SCD-COR PoW"
+                engineMode.isDirect -> "SCD-COR DIRECT"
+                else -> "SCD-COR"
             },
             fontSize = if (neonTitle != null) neonSp(compact, 23f, 20f, neonTitle.titleSize) else if (compact) 20.sp else 23.sp,
             fontWeight = if (neonTitle != null) FontWeight(neonTitle.titleWeight) else FontWeight.ExtraBold,
@@ -1054,16 +1054,16 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
                 homeText("Device VPN is routing through Tor", "VPN دستگاه از Tor می‌گذره")
             }
             engineMode.isPow -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
-                homeText("Local UAC PoW SOCKS only · no device VPN", "فقط SOCKS محلی UAC PoW · بدون VPN دستگاه")
+                homeText("Local SCD-COR PoW SOCKS only · no device VPN", "فقط SOCKS محلی SCD-COR PoW · بدون VPN دستگاه")
             } else {
-                homeText("Device VPN is routing through UAC PoW", "VPN دستگاه از UAC PoW می‌گذره")
+                homeText("Device VPN is routing through SCD-COR PoW", "VPN دستگاه از SCD-COR PoW می‌گذره")
             }
             engineMode.isDirect && directStatus.openRung -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
                 homeText("Local SOCKS through OpenDirect", "پراکسی محلی از طریق OpenDirect")
             } else homeText("Device VPN through OpenDirect", "اتصال دستگاه از طریق OpenDirect")
             engineMode.isDirect && directStatus.usingWireGuard -> homeText(
-                "Connected · UAC Direct",
-                "اتصال برقرار است · UAC Direct",
+                "Connected · SCD-COR Direct",
+                "اتصال برقرار است · SCD-COR Direct",
             )
             engineMode.isDirect -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
                 homeText("Local SOCKS only · no device VPN", "فقط SOCKS محلی · بدون VPN دستگاه")
@@ -1604,7 +1604,7 @@ private fun stageLabel(text: String, persian: Boolean): PowStepCopy {
         }
     }
     return when {
-        text.startsWith("Starting UAC PoW") -> PowStepCopy("راه‌اندازی UAC PoW")
+        text.startsWith("Starting SCD-COR PoW") -> PowStepCopy("راه‌اندازی SCD-COR PoW")
         text.startsWith("Reconnecting for country") -> PowStepCopy("اتصال دوباره برای کشور انتخاب‌شده", lastWord(text))
         text.startsWith("Connecting MASQUE") -> PowStepCopy("اتصال به MASQUE")
         text.startsWith("Connecting WireGuard") -> PowStepCopy("اتصال به WireGuard")
@@ -1618,7 +1618,7 @@ private fun stageLabel(text: String, persian: Boolean): PowStepCopy {
         text.startsWith("Trying ") -> PowStepCopy("امتحان مسیر بعدی", psiphonRoute(text.removePrefix("Trying ").trim()))
         text.startsWith("Creating device") -> PowStepCopy("ساخت VPN دستگاه")
         text.startsWith("Routing device") -> PowStepCopy("هدایت ترافیک به تونل")
-        text.startsWith("UAC PoW ready") -> PowStepCopy("اتصال برقرار شد")
+        text.startsWith("SCD-COR PoW ready") -> PowStepCopy("اتصال برقرار شد")
         text.startsWith("Key account key won via ") || text.startsWith("Key account key saved via ") -> {
             val route = text.substringAfter(" via ").substringBefore(" ").trim().trimEnd(')')
             val label = when (route) {

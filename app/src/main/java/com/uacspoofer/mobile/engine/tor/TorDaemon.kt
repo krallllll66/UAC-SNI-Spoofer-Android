@@ -175,7 +175,7 @@ class TorDaemon(context: Context) {
             ),
         )
         TorControlClient.controlPassword = password
-        defaultsFile.writeText("# UAC Tor defaults; SocksPort is in torrc\n")
+        defaultsFile.writeText("# SCD-COR Tor defaults; SocksPort is in torrc\n")
         noticeLog.delete()
         lastControlPort = settings.validated().controlPort
         lastControlSocket = controlSocket

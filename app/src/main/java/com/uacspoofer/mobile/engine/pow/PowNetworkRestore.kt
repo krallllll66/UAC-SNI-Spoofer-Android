@@ -1,7 +1,7 @@
 package com.uacspoofer.mobile.engine.pow
 
 /**
- * After UAC PoW is up, a lost carrier or dropped internet is not a live retune.
+ * After SCD-COR PoW is up, a lost carrier or dropped internet is not a live retune.
  * The path is treated as dead only by the watchdog; reconnect waits on backoff
  * until ConnectivityManager says a network is available again.
  */

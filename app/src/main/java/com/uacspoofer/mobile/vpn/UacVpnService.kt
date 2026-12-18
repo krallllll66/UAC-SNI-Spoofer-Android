@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -490,7 +490,7 @@ class UacVpnService : VpnService() {
         underlyingNetwork: Network,
     ): android.os.ParcelFileDescriptor? {
         return Builder()
-            .setSession("UAC Route MTU Probe")
+            .setSession("SCD-COR Route MTU Probe")
             .setBlocking(false)
             .setMtu(settings.tunMtu)
             .addAddress(settings.tunAddress, 32)
@@ -630,10 +630,10 @@ class UacVpnService : VpnService() {
                     TorStatusStore.update(TorPhase.FAILED, 0, error.message.orEmpty().ifBlank { "Tor connect failed" })
                 }
                 if (activeEngine.isPow) {
-                    PowStatusStore.update(PowPhase.FAILED, 0, error.message.orEmpty().ifBlank { "UAC PoW connect failed" })
+                    PowStatusStore.update(PowPhase.FAILED, 0, error.message.orEmpty().ifBlank { "SCD-COR PoW connect failed" })
                 }
                 if (activeEngine.isDirect) {
-                    DirectStatusStore.update(DirectPhase.FAILED, 0, error.message.orEmpty().ifBlank { "UAC Direct connect failed" })
+                    DirectStatusStore.update(DirectPhase.FAILED, 0, error.message.orEmpty().ifBlank { "SCD-COR Direct connect failed" })
                 }
                 Log.e(TAG, "connection worker failed", error)
                 AppLogRepository.error(LogSource.SERVICE, "Connection worker failed", error)
@@ -1539,7 +1539,7 @@ class UacVpnService : VpnService() {
         if (!isProxyMode()) startStatsMonitor(token)
         startHealthMonitor(token)
         onSessionUp()
-        AppLogRepository.success(LogSource.POW, "UAC PoW engine is active")
+        AppLogRepository.success(LogSource.POW, "SCD-COR PoW engine is active")
     }
 
     private suspend fun connectDirectEngine(token: Long, settings: AdvancedSettingsData) {
@@ -1584,11 +1584,11 @@ class UacVpnService : VpnService() {
         if (!engineModeStore.snapshot().isPow) return
         val state = ConnectionStateStore.state.value
         if (state != ConnectionState.CONNECTED && state != ConnectionState.CONNECTING) {
-            AppLogRepository.info(LogSource.POW, "Exit country saved for the next UAC PoW connection")
+            AppLogRepository.info(LogSource.POW, "Exit country saved for the next SCD-COR PoW connection")
             return
         }
         val country = powEngineStore.snapshot().exitCountryCode.ifBlank { "auto" }
-        AppLogRepository.info(LogSource.POW, "Reconnecting UAC PoW for egress=$country")
+        AppLogRepository.info(LogSource.POW, "Reconnecting SCD-COR PoW for egress=$country")
         ConnectRescueStore.hide()
         activeEngine = EngineMode.UAC_POW
         val token = generation.incrementAndGet()
@@ -1633,10 +1633,10 @@ class UacVpnService : VpnService() {
                 PowStatusStore.update(
                     PowPhase.FAILED,
                     0,
-                    error.message.orEmpty().ifBlank { "UAC PoW reconnect failed" },
+                    error.message.orEmpty().ifBlank { "SCD-COR PoW reconnect failed" },
                 )
                 Log.e(TAG, "pow reconnect failed", error)
-                AppLogRepository.error(LogSource.POW, "UAC PoW reconnect failed", error)
+                AppLogRepository.error(LogSource.POW, "SCD-COR PoW reconnect failed", error)
                 lifecycleMutex.withLock {
                     failClosedLocked(token)
                 }
@@ -2120,7 +2120,7 @@ class UacVpnService : VpnService() {
                         guard.recordHealthy()
                         continue
                     }
-                    AppLogRepository.warning(LogSource.XRAY, "UAC Direct payload check failed: ${result.detail}")
+                    AppLogRepository.warning(LogSource.XRAY, "SCD-COR Direct payload check failed: ${result.detail}")
                     if (guard.recordFailure(coreRunning = alive) == RuntimeHealthAction.RECOVER) {
                         val repaired = lifecycleMutex.withLock {
                             if (token != generation.get() || !resourcesActive) return@launch

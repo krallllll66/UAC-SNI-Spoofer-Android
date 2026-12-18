@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -514,39 +514,35 @@ fun MainScreen(
                     onCheckForUpdate = checkForUpdates,
                     onUpdate = beginUpdate,
                 )
-                else -> ScdHomeScreen(
-                    state = state,
-                    onPrimaryAction = when (state) {
-                        ConnectionState.CONNECTED -> onDisconnect
-                        ConnectionState.CONNECTING -> onDisconnect
-                        ConnectionState.DISCONNECTING -> ({})
-                        ConnectionState.DISCONNECTED,
-                        ConnectionState.ERROR -> onConnect
-                    },
-                    onMenuClick = openDrawer,
-                    modeLabel = when {
-                        engineMode.isTor -> "Tor"
-                        engineMode.isPow -> "Aether (WARP / MASQUE)"
-                        engineMode.isDirect -> "Direct"
-                        engineMode.isXray -> "Xray"
-                        else -> "SNI"
-                    },
-                    onConfigClick = {
-                        when {
-                            engineMode.isTor -> homeTorCountriesVisible = true
-                            engineMode.isPow -> homePowCountriesVisible = true
-                            engineMode.isDirect -> homePowCountriesVisible = true
-                            else -> {
-                                val latestLibrary = profileStore.snapshot()
-                                homeConfigsLibrary = latestLibrary
-                                homeConfigLatencies = profileLatencyCache.snapshot(
-                                    latestLibrary.allProfiles.mapTo(hashSetOf(), ProxyProfile::id),
-                                )
-                                homeConfigsVisible = true
+                else -> HomeScreenContent(
+                        state = state,
+                        profile = if (homeCountry.isKnown) homeProfile.copy(country = homeCountry) else homeProfile,
+                        motionEnabled = homeMotionEnabled && !batterySettings.staticHomeEffects,
+                        onPrimaryAction = when (state) {
+                            ConnectionState.CONNECTED -> onDisconnect
+                            ConnectionState.CONNECTING -> onDisconnect
+                            ConnectionState.DISCONNECTING -> ({})
+                            ConnectionState.DISCONNECTED,
+                            ConnectionState.ERROR -> onConnect
+                        },
+                        onMenuClick = openDrawer,
+                        showProfileSelector = true,
+                        onConfigClick = {
+                            when {
+                                engineMode.isTor -> homeTorCountriesVisible = true
+                                engineMode.isPow -> homePowCountriesVisible = true
+                                engineMode.isDirect -> homePowCountriesVisible = true
+                                else -> {
+                                    val latestLibrary = profileStore.snapshot()
+                                    homeConfigsLibrary = latestLibrary
+                                    homeConfigLatencies = profileLatencyCache.snapshot(
+                                        latestLibrary.allProfiles.mapTo(hashSetOf(), ProxyProfile::id),
+                                    )
+                                    homeConfigsVisible = true
+                                }
                             }
-                        }
-                    },
-                )
+                        },
+                    )
             }
             if (selectedDestination == DrawerDestination.HOME) {
                 ConnectProgressOverlay(

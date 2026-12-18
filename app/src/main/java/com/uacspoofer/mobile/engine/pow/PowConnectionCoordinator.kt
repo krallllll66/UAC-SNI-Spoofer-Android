@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -275,7 +275,7 @@ class PowConnectionCoordinator(
                         "Dropped $expired stale WARP endpoint cache(s) so the next hop can be measured again",
                     )
                 }
-                PowStatusStore.update(PowPhase.STARTING, 5, "Starting UAC PoW")
+                PowStatusStore.update(PowPhase.STARTING, 5, "Starting SCD-COR PoW")
                 if (!proxyMode) {
                     PowTun2Socks.selectPrivateAddress()
                     sessionMtu = PowTunRelayConfig.mtuForChain(
@@ -344,7 +344,7 @@ class PowConnectionCoordinator(
                 if (!proxyMode) {
                     openDeviceTun(establishTun)
                     val fd = tunFd ?: error("VPN interface missing")
-                    PowStatusStore.update(PowPhase.BRIDGING, 90, "Routing device traffic through UAC PoW")
+                    PowStatusStore.update(PowPhase.BRIDGING, 90, "Routing device traffic through SCD-COR PoW")
                     if (!PowSocksConnectOnly.start(PowCoreConfig.TUN_SOCKS_PORT, socksPort)) {
                         error("Could not start whole-device routing")
                     }
@@ -370,10 +370,10 @@ class PowConnectionCoordinator(
                 maybeStartSidecar()
                 rememberConnectedMode()
                 val ready = when {
-                    proxyMode -> "UAC PoW ready · Proxy SOCKS 127.0.0.1:$socksPort"
-                    warpOnly -> "UAC PoW ready · Tunnel VPN through WARP"
-                    directPsiphon -> "UAC PoW ready · Tunnel VPN through Psiphon"
-                    else -> "UAC PoW ready · Tunnel VPN through Psiphon over WARP"
+                    proxyMode -> "SCD-COR PoW ready · Proxy SOCKS 127.0.0.1:$socksPort"
+                    warpOnly -> "SCD-COR PoW ready · Tunnel VPN through WARP"
+                    directPsiphon -> "SCD-COR PoW ready · Tunnel VPN through Psiphon"
+                    else -> "SCD-COR PoW ready · Tunnel VPN through Psiphon over WARP"
                 }
                 PowStatusStore.update(PowPhase.CONNECTED, 100, ready, outerLabel = outerName)
                 AppLogRepository.success(LogSource.POW, ready)
@@ -400,7 +400,7 @@ class PowConnectionCoordinator(
             PowStatusStore.update(
                 PowPhase.FAILED,
                 0,
-                error.message.orEmpty().ifBlank { "UAC PoW connect failed" },
+                error.message.orEmpty().ifBlank { "SCD-COR PoW connect failed" },
             )
             withContext(NonCancellable) { stop() }
             throw error
@@ -450,7 +450,7 @@ class PowConnectionCoordinator(
                 !restoreWaiting.get() &&
                 crashRecovers.incrementAndGet() > PowQualityPolicy.MAX_CRASH_RECOVERS
             ) {
-                AppLogRepository.warning(LogSource.POW, "UAC PoW path refresh limit reached")
+                AppLogRepository.warning(LogSource.POW, "SCD-COR PoW path refresh limit reached")
                 return@withLock false
             }
             // Outer must accept SOCKS and actually forward traffic — isRunning alone can be a zombie.
@@ -490,7 +490,7 @@ class PowConnectionCoordinator(
                 ) {
                     return
                 }
-                AppLogRepository.info(LogSource.POW, "Network restored — retrying UAC PoW now")
+                AppLogRepository.info(LogSource.POW, "Network restored — retrying SCD-COR PoW now")
                 restoreAttempts.set(0)
                 scheduleRestoreAttempt("network restored", immediate = true)
             }
@@ -605,7 +605,7 @@ class PowConnectionCoordinator(
         cancelQualityWork()
         publishReconnecting(reason)
         registerNetworkCallback()
-        AppLogRepository.warning(LogSource.POW, "UAC PoW waiting to reconnect: $reason")
+        AppLogRepository.warning(LogSource.POW, "SCD-COR PoW waiting to reconnect: $reason")
         scheduleRestoreAttempt(reason, immediate = false)
     }
 
@@ -629,7 +629,7 @@ class PowConnectionCoordinator(
             } else {
                 AppLogRepository.warning(
                     LogSource.POW,
-                    "UAC PoW reconnect missed ($reason); waiting for the next attempt",
+                    "SCD-COR PoW reconnect missed ($reason); waiting for the next attempt",
                 )
                 if (!stopRequested.get() && restoreWaiting.get()) {
                     scheduleRestoreAttempt(reason, immediate = false)
@@ -675,10 +675,10 @@ class PowConnectionCoordinator(
             PowCoreConfig.outerLabel(lastOuterProtocol.ifBlank { store.rememberedOuterProtocol().orEmpty() })
         }
         val ready = when {
-            proxyMode -> "UAC PoW ready · Proxy SOCKS 127.0.0.1:$socksPort"
-            warpOnly -> "UAC PoW ready · Tunnel VPN through WARP"
-            directPsiphon -> "UAC PoW ready · Tunnel VPN through Psiphon"
-            else -> "UAC PoW ready · Tunnel VPN through Psiphon over WARP"
+            proxyMode -> "SCD-COR PoW ready · Proxy SOCKS 127.0.0.1:$socksPort"
+            warpOnly -> "SCD-COR PoW ready · Tunnel VPN through WARP"
+            directPsiphon -> "SCD-COR PoW ready · Tunnel VPN through Psiphon"
+            else -> "SCD-COR PoW ready · Tunnel VPN through Psiphon over WARP"
         }
         PowStatusStore.update(PowPhase.CONNECTED, 100, ready, outerLabel = outer)
         notificationSink?.invoke(true)
@@ -2368,7 +2368,7 @@ class PowConnectionCoordinator(
                 lastStableAt = SystemClock.elapsedRealtime()
                 if (baselineRttMs <= 0L) {
                     baselineRttMs = sample
-                    AppLogRepository.info(LogSource.POW, "UAC PoW path baseline ${sample}ms")
+                    AppLogRepository.info(LogSource.POW, "SCD-COR PoW path baseline ${sample}ms")
                     recordStrategyRtt(sample)
                 } else if (sample < baselineRttMs) {
                     baselineRttMs = (baselineRttMs * 3L + sample) / 4L
@@ -2557,7 +2557,7 @@ class PowConnectionCoordinator(
         else PowSocksConnectOnly.dropRelays()
         AppLogRepository.info(
             LogSource.POW,
-            "Refreshing UAC PoW path behind the VPN ($reason, ${if (quality) "quality" else "recovery"})",
+            "Refreshing SCD-COR PoW path behind the VPN ($reason, ${if (quality) "quality" else "recovery"})",
         )
         innerReady = false
         return try {
@@ -2620,13 +2620,13 @@ class PowConnectionCoordinator(
             }
             AppLogRepository.success(
                 LogSource.POW,
-                "UAC PoW path refreshed via $outer" + if (sample > 0L) " (${sample}ms)" else "",
+                "SCD-COR PoW path refreshed via $outer" + if (sample > 0L) " (${sample}ms)" else "",
             )
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            AppLogRepository.warning(LogSource.POW, "UAC PoW path refresh failed: ${error.message}")
+            AppLogRepository.warning(LogSource.POW, "SCD-COR PoW path refresh failed: ${error.message}")
             false
         } finally {
             innerCallbacksArmed.set(true)

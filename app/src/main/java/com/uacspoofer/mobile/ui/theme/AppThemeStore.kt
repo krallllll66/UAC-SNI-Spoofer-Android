@@ -12,6 +12,7 @@ enum class AppTheme {
     CLASSIC,
     NEON,
     SOLARIS,
+    GLASS,
 }
 
 internal data class SavedAppTheme(
@@ -76,7 +77,7 @@ class AppThemeStore private constructor(context: Context) {
         when (theme) {
             AppTheme.NEON -> NeonLive.tokens = tokens ?: NeonTokens()
             AppTheme.SOLARIS -> SolarisLive.tokens = tokens ?: SolarisTokens
-            AppTheme.CLASSIC -> Unit
+            AppTheme.CLASSIC, AppTheme.GLASS -> Unit
         }
         mutable.value = theme
         mutableSelectedId.value = saved?.id

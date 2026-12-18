@@ -149,7 +149,7 @@ internal fun PowSettingsScreen(onBack: () -> Unit) {
 internal fun PowCompactHeader(
     accent: Color,
     onBack: () -> Unit,
-    title: String = homeText("UAC PoW", "UAC PoW"),
+    title: String = homeText("SCD-COR PoW", "SCD-COR PoW"),
     subtitle: String = homeText("Connection settings", "تنظیمات اتصال"),
     icon: ImageVector = Icons.Outlined.Hub,
 ) {
@@ -350,7 +350,7 @@ private fun PowSettingsPanel() {
         Column(verticalArrangement = Arrangement.spacedBy(PowGap)) {
             if (!AetherNative.available) {
                 Text(
-                    homeText(AetherNative.unavailableReason, "این گوشی از UAC PoW پشتیبانی نمی‌کند."),
+                    homeText(AetherNative.unavailableReason, "این گوشی از SCD-COR PoW پشتیبانی نمی‌کند."),
                     color = UacColors.ErrorRed,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,

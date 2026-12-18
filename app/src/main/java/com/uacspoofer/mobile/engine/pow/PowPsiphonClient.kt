@@ -117,14 +117,14 @@ internal class PowPsiphonClient(
                 Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
             )
             if (!ok) {
-                waiter.completeExceptionally(IllegalStateException("Could not bind UAC PoW inner hop"))
+                waiter.completeExceptionally(IllegalStateException("Could not bind SCD-COR PoW inner hop"))
             }
         }
         try {
             withTimeout(BIND_TIMEOUT_MS) { waiter.await() }
         } catch (timeout: TimeoutCancellationException) {
             unbindOnMain()
-            throw IllegalStateException("UAC PoW inner hop did not start")
+            throw IllegalStateException("SCD-COR PoW inner hop did not start")
         } finally {
             bindWaiter = null
         }
@@ -151,7 +151,7 @@ internal class PowPsiphonClient(
     }
 
     private fun send(what: Int, extras: Bundle? = null) {
-        val target = outgoing ?: throw IllegalStateException("UAC PoW inner hop is not bound")
+        val target = outgoing ?: throw IllegalStateException("SCD-COR PoW inner hop is not bound")
         val message = Message.obtain(null, what).apply {
             replyTo = incoming
             if (extras != null) data = extras
@@ -159,9 +159,9 @@ internal class PowPsiphonClient(
         try {
             target.send(message)
         } catch (error: android.os.TransactionTooLargeException) {
-            throw IllegalStateException("UAC PoW inner hop IPC payload is too large", error)
+            throw IllegalStateException("SCD-COR PoW inner hop IPC payload is too large", error)
         } catch (error: RemoteException) {
-            throw IllegalStateException("UAC PoW inner hop died", error)
+            throw IllegalStateException("SCD-COR PoW inner hop died", error)
         }
     }
 

@@ -336,7 +336,7 @@ internal fun ConfigsScreen(
                 ?: ProfileUriParser.canonicalUri(profile)
         }
         val clipboard = context.getSystemService(ClipboardManager::class.java)
-        clipboard?.setPrimaryClip(ClipData.newPlainText("UAC SNI Spoofer configurations", payload))
+        clipboard?.setPrimaryClip(ClipData.newPlainText("SCD-COR configurations", payload))
         notify(
             if (isPersian) "${selected.size} کانفیگ در کلیپ‌بورد کپی شد"
             else "${selected.size} configuration${if (selected.size == 1) "" else "s"} copied to clipboard",
@@ -646,7 +646,7 @@ private fun ConfigsTopBar(
                 if (selectionMode) {
                     homeText("Tap profiles to mark them", "برای علامت‌زدن، کانفیگ‌ها رو انتخاب کن")
                 } else if (count == 0) {
-                    homeText("UAC SNI built-in", "کانفیگ پیش‌فرض ${configLtr("UAC SNI")}")
+                    homeText("SCD-COR SNI built-in", "کانفیگ پیش‌فرض ${configLtr("SCD-COR SNI")}")
                 } else {
                     homeText("$count custom profile${if (count == 1) "" else "s"}", "$count کانفیگ شخصی")
                 },
@@ -845,9 +845,9 @@ private fun ProfileRow(
             if (selected || active || delayState != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (active) {
-                        Text(homeText("UAC SNI / connected", "${configLtr("UAC SNI")} / متصل"), color = accent, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                        Text(homeText("SCD-COR SNI / connected", "${configLtr("SCD-COR SNI")} / متصل"), color = accent, fontSize = 9.sp, fontWeight = FontWeight.Medium)
                     } else if (selected) {
-                        Text(homeText("UAC SNI / selected", "${configLtr("UAC SNI")} / انتخاب‌شده"), color = accent, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                        Text(homeText("SCD-COR SNI / selected", "${configLtr("SCD-COR SNI")} / انتخاب‌شده"), color = accent, fontSize = 9.sp, fontWeight = FontWeight.Medium)
                     }
                     Spacer(Modifier.weight(1f))
                     when (delayState) {
@@ -1099,8 +1099,8 @@ private fun ProfileEditorSheet(
             )
             Text(
                 homeText(
-                    "Profile identity is used with UAC SNI adaptive edge, fragmentation and tunnel settings.",
-                    "مشخصات کانفیگ همراه تنظیمات تطبیقی ${configLtr("Edge")}، ${configLtr("Fragment")} و تونل ${configLtr("UAC SNI")} استفاده می‌شه.",
+                    "Profile identity is used with SCD-COR SNI adaptive edge, fragmentation and tunnel settings.",
+                    "مشخصات کانفیگ همراه تنظیمات تطبیقی ${configLtr("Edge")}، ${configLtr("Fragment")} و تونل ${configLtr("SCD-COR SNI")} استفاده می‌شه.",
                 ),
                 color = UacColors.TextSecondary,
                 fontSize = 10.sp,

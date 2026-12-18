@@ -1,4 +1,4 @@
-// UAC Direct Core
+// SCD-COR Direct Core
 // Copyright (c) 2026 Floxu1 (behroozuac) - UAC-authored contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only AND GPL-3.0-only
 // Section 7 terms apply to UAC-authored contributions, not to upstream GPL presets.

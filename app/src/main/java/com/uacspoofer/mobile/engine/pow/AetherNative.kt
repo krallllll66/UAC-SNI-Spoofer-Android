@@ -20,7 +20,7 @@ object AetherNative {
     val available: Boolean get() = libraryLoad.value == null
 
     val unavailableReason: String
-        get() = libraryLoad.value ?: "UAC PoW native libraries are not packaged for this ABI"
+        get() = libraryLoad.value ?: "SCD-COR PoW native libraries are not packaged for this ABI"
 
     data class TunnelAddresses(
         val ipv4: String,

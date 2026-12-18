@@ -162,8 +162,8 @@ private fun SupportIntroCard() {
             Spacer(Modifier.height(3.dp))
             Text(
                 homeText(
-                    "Follow releases, ask questions and join the UAC community.",
-                    "خبر نسخه‌های جدید رو دنبال کن، سؤال‌هات رو بپرس و با جامعه ${supportLtr("UAC")} در ارتباط باش.",
+                    "Follow releases, ask questions and join the SCD-COR community.",
+                    "خبر نسخه‌های جدید رو دنبال کن، سؤال‌هات رو بپرس و با جامعه ${supportLtr("SCD-COR")} در ارتباط باش.",
                 ),
                 color = UacColors.TextSecondary,
                 fontSize = 11.5.sp,

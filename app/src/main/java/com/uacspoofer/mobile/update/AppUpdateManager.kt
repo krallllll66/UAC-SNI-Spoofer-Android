@@ -87,7 +87,7 @@ internal class AppUpdateManager(context: Context) {
         val safeVersion = release.version.replace(Regex("[^0-9A-Za-z._-]"), "_")
         val fileName = "UAC-SNI-Spoofer-$safeVersion-${System.currentTimeMillis()}.apk"
         val request = DownloadManager.Request(Uri.parse(release.apkUrl))
-            .setTitle("UAC SNI Spoofer ${release.version}")
+            .setTitle("SCD-COR ${release.version}")
             .setDescription("Downloading the verified GitHub release")
             .setMimeType(APK_MIME_TYPE)
             .setAllowedOverMetered(true)
@@ -186,7 +186,7 @@ internal class AppUpdateManager(context: Context) {
         return AppRelease(
             version = version,
             tagName = tagName,
-            title = root.optString("name").ifBlank { "UAC SNI Spoofer $version" },
+            title = root.optString("name").ifBlank { "SCD-COR $version" },
             notes = root.optString("body"),
             apkName = apk.name,
             apkUrl = apk.url,

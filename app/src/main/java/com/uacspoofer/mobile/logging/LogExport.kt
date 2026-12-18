@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -43,7 +43,7 @@ object LogExport {
         val engine = runCatching { engineLabel(EngineModeStore.get(context).mode.value) }.getOrDefault("unknown")
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())
         return buildString {
-            appendLine("===== UAC SNI Spoofer log =====")
+            appendLine("===== SCD-COR log =====")
             appendLine("App:      ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Log format: 2")
             appendLine("Android:  ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
@@ -59,8 +59,8 @@ object LogExport {
     private fun engineLabel(mode: EngineMode): String = when (mode) {
         EngineMode.XRAY_CF -> "Engine 1 - Xray"
         EngineMode.TOR_WEBTUNNEL -> "Engine 2 - Tor WebTunnel"
-        EngineMode.UAC_POW -> "Engine 3 - UAC PoW"
-        EngineMode.UAC_DIRECT -> "Engine 4 - UAC Direct"
+        EngineMode.UAC_POW -> "Engine 3 - SCD-COR PoW"
+        EngineMode.UAC_DIRECT -> "Engine 4 - SCD-COR Direct"
     }
 
     /** Writes the text to the place the user picked in the system file dialog. */

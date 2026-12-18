@@ -1,7 +1,7 @@
-// UAC Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - UAC Direct contributions only.
+// SCD-COR Direct integration additions.
+// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover UAC Direct contributions only.
+// The license identifier and additional terms cover SCD-COR Direct contributions only.
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
@@ -105,24 +105,28 @@ private val DialogSurface: Color
         com.uacspoofer.mobile.ui.theme.AppTheme.SOLARIS -> com.uacspoofer.mobile.ui.theme.UacColors.Surface
         com.uacspoofer.mobile.ui.theme.AppTheme.NEON -> Color(0xFF140820)
         com.uacspoofer.mobile.ui.theme.AppTheme.CLASSIC -> Color(0xFF0A1623)
+        com.uacspoofer.mobile.ui.theme.AppTheme.GLASS -> Color(0xFF151B45)
     }
 private val DialogInnerSurface: Color
     get() = when (com.uacspoofer.mobile.ui.theme.UacThemeState.theme) {
         com.uacspoofer.mobile.ui.theme.AppTheme.SOLARIS -> Color(0xFF161A36)
         com.uacspoofer.mobile.ui.theme.AppTheme.NEON -> Color(0xFF1A0B2E)
         com.uacspoofer.mobile.ui.theme.AppTheme.CLASSIC -> Color(0xFF0D1C2B)
+        com.uacspoofer.mobile.ui.theme.AppTheme.GLASS -> Color(0xFF1D2453)
     }
 private val DialogBorder: Color
     get() = when (com.uacspoofer.mobile.ui.theme.UacThemeState.theme) {
         com.uacspoofer.mobile.ui.theme.AppTheme.SOLARIS -> com.uacspoofer.mobile.ui.theme.UacColors.CardBorder
         com.uacspoofer.mobile.ui.theme.AppTheme.NEON -> Color(0x66FF2BD6)
         com.uacspoofer.mobile.ui.theme.AppTheme.CLASSIC -> Color(0x5536516D)
+        com.uacspoofer.mobile.ui.theme.AppTheme.GLASS -> Color(0x59FFFFFF)
     }
 private val DialogBlue: Color
     get() = when (com.uacspoofer.mobile.ui.theme.UacThemeState.theme) {
         com.uacspoofer.mobile.ui.theme.AppTheme.SOLARIS -> com.uacspoofer.mobile.ui.theme.UacColors.NeonCyan
         com.uacspoofer.mobile.ui.theme.AppTheme.NEON -> Color(0xFF22E7FF)
         com.uacspoofer.mobile.ui.theme.AppTheme.CLASSIC -> Color(0xFF45B7FF)
+        com.uacspoofer.mobile.ui.theme.AppTheme.GLASS -> Color(0xFF64D2FF)
     }
 
 @Composable
@@ -190,7 +194,7 @@ internal fun HomeCountryDialog(
         visible = visible,
         title = homeText("My IP Information", "اطلاعات IP من"),
         subtitle = when {
-            throughPow -> homeText("Public exit details through UAC PoW", "مشخصات IP خروجی از طریق UAC PoW")
+            throughPow -> homeText("Public exit details through SCD-COR PoW", "مشخصات IP خروجی از طریق SCD-COR PoW")
             throughTor -> homeText("Public exit details through Tor", "مشخصات IP خروجی از طریق Tor")
             else -> homeText("Public exit details through Xray", "مشخصات IP خروجی از طریق Xray")
         },
@@ -275,7 +279,7 @@ internal fun HomeCountryDialog(
             ) {
                 Text(
                     text = "${info.provider} • ${formatTime(info.fetchedAtMs)} • ${when {
-                        throughPow -> "UAC PoW SOCKS"
+                        throughPow -> "SCD-COR PoW SOCKS"
                         throughTor -> "Tor SOCKS"
                         else -> "Xray SOCKS"
                     }}",
@@ -334,7 +338,7 @@ internal fun HomePingDialog(
         visible = visible,
         title = homeText("Ping details", "جزئیات پینگ"),
         subtitle = when {
-            throughPow -> homeText("Live HTTPS measurement through UAC PoW", "سنجش زنده مسیر HTTPS از UAC PoW")
+            throughPow -> homeText("Live HTTPS measurement through SCD-COR PoW", "سنجش زنده مسیر HTTPS از SCD-COR PoW")
             throughTor -> homeText("Live HTTPS measurement through Tor", "سنجش زنده مسیر HTTPS از Tor")
             else -> homeText("Live HTTPS route measurement", "سنجش زنده مسیر HTTPS")
         },
@@ -492,8 +496,8 @@ internal fun HomePingDialog(
                 homeText("Method", "روش تست"),
                 when {
                     throughPow -> homeText(
-                        "HTTPS payload through UAC PoW SOCKS",
-                        "ارسال HTTPS از SOCKS مربوط به UAC PoW",
+                        "HTTPS payload through SCD-COR PoW SOCKS",
+                        "ارسال HTTPS از SOCKS مربوط به SCD-COR PoW",
                     )
                     throughTor -> homeText(
                         "HTTPS payload through Tor SOCKS",
@@ -756,7 +760,7 @@ private fun HomePowCountryDialogRow(
     val subtitle = when {
         provider != null -> provider
         automatic -> homeText("Psiphon picks the best exit", "خروجی را Psiphon انتخاب می‌کند")
-        else -> homeText("UAC PoW EXIT • $iso", "خروجی UAC PoW • $iso")
+        else -> homeText("SCD-COR PoW EXIT • $iso", "خروجی SCD-COR PoW • $iso")
     }
     val accent = if (connected) UacColors.ConnectedGreen else DialogBlue
     val highlighted = selected || connected
