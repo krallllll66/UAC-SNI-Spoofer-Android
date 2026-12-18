@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">UAC SNI Spoofer</string>
+    <string name="app_name">SCD-COR</string>
     <string name="vpn_channel_name">UAC SNI Spoofer Connection</string>
     <string name="vpn_channel_description">Tunnel and proxy connection status</string>
     <string name="vpn_connecting_notification">Connecting with UAC SNI…</string>

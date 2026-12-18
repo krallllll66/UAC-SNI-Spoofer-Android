@@ -44,7 +44,7 @@ android {
     ndkVersion = "26.3.11579264"
 
     defaultConfig {
-        applicationId = "com.uacspoofer.mobile"
+        applicationId = "com.scdcor.app"
         minSdk = 24
         targetSdk = 35
         versionCode = 599
@@ -87,7 +87,7 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
             ndk {
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+                abiFilters += listOf("arm64-v8a")
             }
         }
         release {
@@ -95,7 +95,7 @@ android {
             isShrinkResources = true
             signingConfig = signingConfigs.findByName("release")
             ndk {
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+                abiFilters += listOf("arm64-v8a")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -163,8 +163,8 @@ android {
         abi {
             isEnable = powDiagnosticLibs == null
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
-            isUniversalApk = powDiagnosticLibs == null
+            include("arm64-v8a")
+            isUniversalApk = false
         }
     }
 
