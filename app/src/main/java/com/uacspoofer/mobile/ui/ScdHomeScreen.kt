@@ -49,18 +49,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.core.ConnectionState
+import com.uacspoofer.mobile.ui.theme.UacColors
+import com.uacspoofer.mobile.ui.theme.colorsFor
+import com.uacspoofer.mobile.ui.theme.styleTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-private val ScdBgTop = Color(0xFF05070D)
-private val ScdBgMid = Color(0xFF0A1020)
-private val ScdBgBottom = Color(0xFF0E1630)
-private val ScdCyan = Color(0xFF4FD8EB)
-private val ScdEmerald = Color(0xFF34D399)
-private val ScdRose = Color(0xFFFB7185)
 private val ScdGlass = Color(0x1AFFFFFF)
 private val ScdGlassBorder = Color(0x33FFFFFF)
 
@@ -96,12 +93,13 @@ internal fun ScdHomeScreen(
     val connected = state == ConnectionState.CONNECTED
     val connecting = state == ConnectionState.CONNECTING
     val failed = state == ConnectionState.ERROR
-    val accent = when {
-        connected -> ScdEmerald
-        connecting -> ScdCyan
-        failed -> ScdRose
-        else -> Color(0x80FFFFFF)
-    }
+    // Colours follow the theme chosen in Settings (Classic / Neon / Solaris).
+    val tokens = styleTokens()
+    val accent = colorsFor(state).accent
+    val bgColors = if (tokens != null) listOf(tokens.bgTop, tokens.bgMid, tokens.bgBottom)
+    else listOf(UacColors.BackgroundTop, UacColors.BackgroundMiddle, UacColors.BackgroundBottom)
+    val cardFill = tokens?.cardFillStart?.copy(alpha = 0.55f) ?: ScdGlass
+    val cardEdge = tokens?.cardBorderColor?.copy(alpha = 0.6f) ?: ScdGlassBorder
     var ip by remember { mutableStateOf<ScdIpInfo?>(null) }
     LaunchedEffect(state) {
         ip = null
@@ -119,7 +117,7 @@ internal fun ScdHomeScreen(
     Box(
         Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(ScdBgTop, ScdBgMid, ScdBgBottom)))
+            .background(Brush.verticalGradient(bgColors))
     ) {
         // soft state glow behind the orb
         Box(
@@ -168,7 +166,7 @@ internal fun ScdHomeScreen(
                     ) {
                         if (connecting) {
                             CircularProgressIndicator(
-                                modifier = Modifier.fillMaxSize().padding(6.dp), color = ScdCyan, strokeWidth = 3.dp,
+                                modifier = Modifier.fillMaxSize().padding(6.dp), color = accent, strokeWidth = 3.dp,
                             )
                         }
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -198,16 +196,16 @@ internal fun ScdHomeScreen(
 
             // glass cards: method + IP (flag lives here, not inside the button)
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                ScdGlassCard(Modifier.clickable(onClick = onConfigClick)) {
+                ScdGlassCard(cardFill, cardEdge, Modifier.clickable(onClick = onConfigClick)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("روش اتصال", color = Color(0x99FFFFFF), fontSize = 11.sp)
                             Text(modeLabel, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
-                        Icon(Icons.Rounded.Tune, null, tint = ScdCyan)
+                        Icon(Icons.Rounded.Tune, null, tint = accent)
                     }
                 }
-                ScdGlassCard {
+                ScdGlassCard(cardFill, cardEdge) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("آی‌پی", color = Color(0x99FFFFFF), fontSize = 11.sp)
@@ -246,13 +244,13 @@ private fun ScdPowerIcon(tint: Color, spinning: Boolean) {
 }
 
 @Composable
-private fun ScdGlassCard(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+private fun ScdGlassCard(fill: Color, edge: Color, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     Box(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
-            .background(ScdGlass)
-            .border(1.dp, ScdGlassBorder, RoundedCornerShape(20.dp))
+            .background(fill)
+            .border(1.dp, edge, RoundedCornerShape(20.dp))
             .padding(horizontal = 16.dp, vertical = 12.dp),
     ) { content() }
 }
