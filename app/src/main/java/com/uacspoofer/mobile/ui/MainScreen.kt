@@ -514,35 +514,39 @@ fun MainScreen(
                     onCheckForUpdate = checkForUpdates,
                     onUpdate = beginUpdate,
                 )
-                else -> HomeScreenContent(
-                        state = state,
-                        profile = if (homeCountry.isKnown) homeProfile.copy(country = homeCountry) else homeProfile,
-                        motionEnabled = homeMotionEnabled && !batterySettings.staticHomeEffects,
-                        onPrimaryAction = when (state) {
-                            ConnectionState.CONNECTED -> onDisconnect
-                            ConnectionState.CONNECTING -> onDisconnect
-                            ConnectionState.DISCONNECTING -> ({})
-                            ConnectionState.DISCONNECTED,
-                            ConnectionState.ERROR -> onConnect
-                        },
-                        onMenuClick = openDrawer,
-                        showProfileSelector = true,
-                        onConfigClick = {
-                            when {
-                                engineMode.isTor -> homeTorCountriesVisible = true
-                                engineMode.isPow -> homePowCountriesVisible = true
-                                engineMode.isDirect -> homePowCountriesVisible = true
-                                else -> {
-                                    val latestLibrary = profileStore.snapshot()
-                                    homeConfigsLibrary = latestLibrary
-                                    homeConfigLatencies = profileLatencyCache.snapshot(
-                                        latestLibrary.allProfiles.mapTo(hashSetOf(), ProxyProfile::id),
-                                    )
-                                    homeConfigsVisible = true
-                                }
+                else -> ScdHomeScreen(
+                    state = state,
+                    onPrimaryAction = when (state) {
+                        ConnectionState.CONNECTED -> onDisconnect
+                        ConnectionState.CONNECTING -> onDisconnect
+                        ConnectionState.DISCONNECTING -> ({})
+                        ConnectionState.DISCONNECTED,
+                        ConnectionState.ERROR -> onConnect
+                    },
+                    onMenuClick = openDrawer,
+                    modeLabel = when {
+                        engineMode.isTor -> "Tor"
+                        engineMode.isPow -> "Aether (WARP / MASQUE)"
+                        engineMode.isDirect -> "Direct"
+                        engineMode.isXray -> "Xray"
+                        else -> "SNI"
+                    },
+                    onConfigClick = {
+                        when {
+                            engineMode.isTor -> homeTorCountriesVisible = true
+                            engineMode.isPow -> homePowCountriesVisible = true
+                            engineMode.isDirect -> homePowCountriesVisible = true
+                            else -> {
+                                val latestLibrary = profileStore.snapshot()
+                                homeConfigsLibrary = latestLibrary
+                                homeConfigLatencies = profileLatencyCache.snapshot(
+                                    latestLibrary.allProfiles.mapTo(hashSetOf(), ProxyProfile::id),
+                                )
+                                homeConfigsVisible = true
                             }
-                        },
-                    )
+                        }
+                    },
+                )
             }
             if (selectedDestination == DrawerDestination.HOME) {
                 ConnectProgressOverlay(
