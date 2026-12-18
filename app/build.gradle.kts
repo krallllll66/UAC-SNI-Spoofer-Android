@@ -48,7 +48,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 599
-        versionName = "2.1.6"
+        versionName = "2.1.8-scdcor"
 
         buildConfigField("boolean", "OPENRUNG_TEST", openRungTest.toString())
         buildConfigField("boolean", "TV_MODE", "false")
