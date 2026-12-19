@@ -44,7 +44,18 @@ internal object FoxyTunRelayConfig {
     }
 }
 
-class FoxyConnectionCoordinator(private val service: VpnService) {
+/** Brings a WARP SOCKS5 proxy up/down for the optional Foxy+WARP combination. */
+interface FoxyWarpCarrier {
+    /** Returns the local SOCKS port of the running WARP leg, or null when it did not come up. */
+    suspend fun start(settings: AdvancedSettingsData, backend: TunBackend): Int?
+    suspend fun stop()
+}
+
+class FoxyConnectionCoordinator(
+    private val service: VpnService,
+    private val warp: FoxyWarpCarrier? = null,
+) {
+    @Volatile private var warpUp = false
     private val appContext = service.applicationContext
     private val relay = SocksTunRelay()
     @Volatile private var tunDescriptor: ParcelFileDescriptor? = null
@@ -60,7 +71,33 @@ class FoxyConnectionCoordinator(private val service: VpnService) {
         FoxyControlPlaneHttp.socketProtector = { socket -> runCatching { service.protect(socket) }.getOrDefault(false) }
         FoxyRemoteConfig.init(appContext)
         AppLogRepository.info(LogSource.FOXY, "Foxy: connecting")
-        FoxyTunnel.start(appContext)
+        val mode = FoxySettings.warpMode(appContext)
+        suspend fun raiseWarp(): Boolean {
+            val carrier = warp ?: return false
+            AppLogRepository.info(LogSource.FOXY, "Foxy: starting WARP carrier")
+            FoxyStatusStore.begin()
+            FoxyStatusStore.step(0, "Starting WARP")
+            val port = runCatching { carrier.start(settings, backend) }
+                .onFailure { AppLogRepository.warning(LogSource.FOXY, "Foxy: WARP carrier failed", it) }
+                .getOrNull() ?: return false
+            warpUp = true
+            FoxyTunnel.upstreamProxy = UpstreamProxyConfig(UpstreamProxyConfig.Type.SOCKS5, "127.0.0.1", port)
+            AppLogRepository.info(LogSource.FOXY, "Foxy: WARP carrier ready on 127.0.0.1:$port")
+            return true
+        }
+        FoxyTunnel.upstreamProxy = null
+        if (mode == "always" && !raiseWarp()) error("Foxy: WARP did not come up")
+        try {
+            FoxyTunnel.start(appContext)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            if (mode != "auto" || warpUp) throw error
+            AppLogRepository.warning(LogSource.FOXY, "Foxy blocked directly — retrying through WARP", error)
+            runCatching { FoxyTunnel.stop() }
+            if (!raiseWarp()) throw error
+            FoxyTunnel.start(appContext)
+        }
         if (settings.connectionMode == CONNECTION_MODE_PROXY) {
             AppLogRepository.info(LogSource.FOXY, "Foxy ready · Proxy SOCKS 127.0.0.1:${FoxyTunnel.SOCKS_PORT}")
             return
@@ -95,5 +132,8 @@ class FoxyConnectionCoordinator(private val service: VpnService) {
             runCatching { descriptor.close() }
         }
         runCatching { FoxyTunnel.stop() }
+        FoxyTunnel.upstreamProxy = null
+        // The service's stop-all also stops the PoW coordinator that carries WARP.
+        warpUp = false
     }
 }

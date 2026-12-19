@@ -41,6 +41,9 @@ object FoxyTunnel {
     // 1839 identity bind. 1830 is free and reserved for us.
     const val SOCKS_PORT = 1830
 
+    /** Optional SOCKS5 hop (WARP) the relay dial goes through; set by the coordinator. */
+    @Volatile var upstreamProxy: UpstreamProxyConfig? = null
+
     /** WireGuard-style ladder baseline MTU for the FOXY TUN interface. */
     const val TUN_MTU = 1400
 
@@ -334,6 +337,7 @@ object FoxyTunnel {
                     upstreamPort = cand.port,
                     bearerToken = pass.token,
                     edgeAddress = edge,
+                    upstreamProxy = upstreamProxy,
                     tlsSplitMode = FoxySettings.tlsSplitMode(context),
                     localMaxConcurrentStreams = FoxySettings.multiplexStreams(context),
                 )

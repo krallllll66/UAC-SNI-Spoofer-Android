@@ -39,6 +39,14 @@ object FoxySettings {
         prefs(ctx).edit().putBoolean(UPSTREAM_PROXY_PREF_KEY, enabled).apply()
     }
 
+    /** WARP combination: "off", "auto" (only when direct Foxy fails) or "always". */
+    fun warpMode(ctx: android.content.Context): String =
+        prefs(ctx).getString("warp_combine_mode", "off")?.takeIf { it in setOf("off", "auto", "always") } ?: "off"
+
+    fun saveWarpMode(ctx: android.content.Context, mode: String) {
+        prefs(ctx).edit().putString("warp_combine_mode", mode).apply()
+    }
+
     fun mtu(ctx: android.content.Context): Int = prefs(ctx).getInt(MTU_PREF_KEY, 1400).coerceIn(1280, 1500)
     fun saveMtu(ctx: android.content.Context, mtu: Int) {
         prefs(ctx).edit().putInt(MTU_PREF_KEY, mtu.coerceIn(1280, 1500)).apply()

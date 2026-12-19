@@ -200,7 +200,29 @@ class UacVpnService : VpnService() {
             engineStore = torEngineStore,
             fingerprintResolver = fingerprintResolver,
         )
-        foxyCoordinator = com.uacspoofer.mobile.engine.foxy.FoxyConnectionCoordinator(this)
+        foxyCoordinator = com.uacspoofer.mobile.engine.foxy.FoxyConnectionCoordinator(
+            this,
+            object : com.uacspoofer.mobile.engine.foxy.FoxyWarpCarrier {
+                override suspend fun start(settings: AdvancedSettingsData, backend: TunBackend): Int? {
+                    val store = com.uacspoofer.mobile.engine.pow.PowEngineStore.get(this@UacVpnService)
+                    val saved = store.snapshot()
+                    store.save(saved.copy(exitMode = com.uacspoofer.mobile.engine.pow.PowEngineSettings.EXIT_WARP))
+                    try {
+                        val warpPort = com.uacspoofer.mobile.engine.pow.PowCoreConfig.CHAIN_SOCKS_PORT
+                        powCoordinator.connect(
+                            settings.copy(connectionMode = CONNECTION_MODE_PROXY, socksPort = warpPort),
+                            backend,
+                        ) { _, _ -> null }
+                        return warpPort
+                    } finally {
+                        store.save(saved)
+                    }
+                }
+                override suspend fun stop() {
+                    runCatching { powCoordinator.stop() }
+                }
+            },
+        )
         powEngineStore = PowEngineStore.get(this)
         powCoordinator = PowConnectionCoordinator(this)
         powCoordinator.notificationSink = { connected ->

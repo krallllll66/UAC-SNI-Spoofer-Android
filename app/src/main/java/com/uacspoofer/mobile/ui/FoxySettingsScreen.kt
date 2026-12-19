@@ -162,6 +162,24 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             }
         }
         Card {
+            Text("ترکیب با WARP", color = UacColors.TextSecondary, fontSize = 12.sp)
+            Text(
+                "اگر اتصال Foxy محدود شد، ترافیک Foxy از داخل WARP عبور می‌کند. بدون تأثیر بر بقیه روش‌ها.",
+                color = UacColors.TextSecondary, fontSize = 12.sp,
+            )
+            var warpMode by remember { mutableStateOf(FoxySettings.warpMode(context)) }
+            listOf(
+                "off" to "خاموش",
+                "auto" to "فقط وقتی Foxy محدود شد",
+                "always" to "همیشه",
+            ).forEach { (key, label) ->
+                OutlinedButton(
+                    onClick = { warpMode = key; FoxySettings.saveWarpMode(context, key) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(label + if (warpMode == key) "  ✓" else "") }
+            }
+        }
+        Card {
             Text("کشور خروجی", color = UacColors.TextSecondary, fontSize = 12.sp)
             val items = listOf<VpnCountry?>(null) + countries
             items.forEach { c ->
