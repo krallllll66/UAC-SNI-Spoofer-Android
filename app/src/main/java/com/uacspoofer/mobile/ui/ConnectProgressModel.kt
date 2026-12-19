@@ -96,6 +96,25 @@ object ConnectProgressModel {
         }
     }
 
+    private val foxyLabels = listOf(
+        Triple("account", "Account", "حساب"),
+        Triple("pass", "Pass", "مجوز"),
+        Triple("country", "Country", "کشور"),
+        Triple("server", "Server", "سرور"),
+        Triple("tunnel", "Tunnel", "تونل"),
+    )
+
+    /** Foxy engine steps from [com.uacspoofer.mobile.engine.foxy.FoxyStatusStore]. */
+    fun foxySteps(index: Int, failed: Boolean): List<MiniStep> = foxyLabels.mapIndexed { i, (k, en, fa) ->
+        val st = when {
+            i < index -> MiniStepState.DONE
+            i == index && failed -> MiniStepState.FAILED
+            i == index -> MiniStepState.RUNNING
+            else -> MiniStepState.PENDING
+        }
+        MiniStep(k, en, fa, st)
+    }
+
     /** Engine 1 Auto bootstrap stages (operator, list, clean IP, test, connect). */
     fun autoSteps(snap: AutoBootstrapSnapshot): List<MiniStep> = AutoStage.values().map { stage ->
         val state = when (snap.state(stage)) {

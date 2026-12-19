@@ -122,7 +122,7 @@ private fun EngineMode.identityIcon(): ImageVector = when (this) {
     EngineMode.TOR_WEBTUNNEL -> TorOnionIcon
     EngineMode.UAC_POW -> PowHexIcon
     EngineMode.UAC_DIRECT -> DirectArrowIcon
-    EngineMode.FOXY -> DirectArrowIcon
+    EngineMode.FOXY -> FoxIcon
 }
 
 private fun EngineMode.shortName(): String = when (this) {
@@ -369,5 +369,18 @@ private val DirectArrowIcon: ImageVector by lazy {
         moveTo(7f, 8.5f); lineTo(9.5f, 8.5f)
     }, {
         moveTo(7f, 15.5f); lineTo(9.5f, 15.5f)
+    })
+}
+
+private val FoxIcon: ImageVector by lazy {
+    strokeIcon("Engine.Fox", {
+        moveTo(3.5f, 3.5f); lineTo(9f, 7.5f); lineTo(15f, 7.5f); lineTo(20.5f, 3.5f)
+        lineTo(20f, 12.5f); lineTo(12f, 21f); lineTo(4f, 12.5f); close()
+    }, {
+        moveTo(8.2f, 12f); lineTo(9.6f, 12.8f)
+    }, {
+        moveTo(15.8f, 12f); lineTo(14.4f, 12.8f)
+    }, {
+        moveTo(10.2f, 16.4f); lineTo(12f, 18f); lineTo(13.8f, 16.4f)
     })
 }

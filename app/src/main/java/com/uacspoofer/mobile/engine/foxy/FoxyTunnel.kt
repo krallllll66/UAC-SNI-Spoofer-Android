@@ -130,7 +130,20 @@ object FoxyTunnel {
      * Bring the data plane up. Blocking listeners already spin inside
      * [FoxyLocalSocksServer.start]; throws with the last error on failure.
      */
-    suspend fun start(context: Context) = withContext(Dispatchers.IO) {
+    suspend fun start(context: Context) {
+        FoxyStatusStore.begin()
+        try {
+            startInner(context)
+            FoxyStatusStore.done()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Throwable) {
+            FoxyStatusStore.fail((e.message ?: e.javaClass.simpleName).take(110))
+            throw e
+        }
+    }
+
+    private suspend fun startInner(context: Context) = withContext(Dispatchers.IO) {
         if (isRunning) return@withContext
         FoxyTunnel.rxBytes = 0L
         FoxyTunnel.txBytes = 0L
@@ -147,9 +160,11 @@ object FoxyTunnel {
         // pool was "124 system root(s) + 0 bundled root(s)".
         UpstreamTrust.init(context)
         ConnectionLog.record("Foxy: starting — refreshing FxA session…")
+        FoxyStatusStore.step(0, "Checking Firefox account")
         val pass = mintPass(context)
         proxyPass = pass
         ConnectionLog.record("Foxy: pass acquired (lifetime noted)")
+        FoxyStatusStore.step(2, "Choosing country")
 
         val countries = ServerListClient(context)
             .fetchCountries()
@@ -167,6 +182,9 @@ object FoxyTunnel {
             error("Foxy: no candidate in the selected country ($chosen) — pick a different server on the Foxy page")
         }
         ConnectionLog.record("Foxy: ${candidates.size} server candidate(s) in $chosen")
+        val chosenName = countries.firstOrNull { it.code.equals(chosen, true) }?.name ?: chosen
+        FoxyStatusStore.setCountry(countryCodeToEmojiFlag(chosen) + " " + chosenName)
+        FoxyStatusStore.step(3, "Connecting to $chosenName")
         // The redial loops walk this same list later.
         dialCandidates = candidates
 
@@ -202,6 +220,7 @@ object FoxyTunnel {
             ) {
                 onUpstreamUnhealthy()
             }
+            FoxyStatusStore.step(4, "Starting local tunnel")
             srv.start()
             socks = srv
             startWatchdog()
@@ -224,6 +243,7 @@ object FoxyTunnel {
         runCatching { socks?.stop().also { socks = null } }
         runCatching { session?.close().also { session = null } }
         FoxyLog.mirror = null
+        FoxyStatusStore.reset()
         // Field report: a user disconnects Foxy, tries Tor later and still sees
         // "Foxy: stopped" — a teardown log worded like an alarm, which looked
         // like Foxy interfering with the new connection. It never was: this

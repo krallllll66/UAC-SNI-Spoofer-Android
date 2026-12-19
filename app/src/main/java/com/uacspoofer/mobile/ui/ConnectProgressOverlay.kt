@@ -102,7 +102,7 @@ import com.uacspoofer.mobile.ui.theme.UacThemeState
 import com.uacspoofer.mobile.ui.theme.styleTokens
 import kotlinx.coroutines.delay
 
-enum class ConnectOverlayEngine { TOR, POW, DIRECT, GENERIC }
+enum class ConnectOverlayEngine { TOR, POW, DIRECT, FOXY, GENERIC }
 
 private enum class OverlayMode { HIDDEN, CONNECTING, SUCCESS, FAILED }
 
@@ -233,6 +233,14 @@ internal fun ConnectProgressOverlay(
                     0L,
                 )
             }
+            ConnectOverlayEngine.FOXY -> {
+                val status by com.uacspoofer.mobile.engine.foxy.FoxyStatusStore.status.collectAsStateWithLifecycle()
+                OverlayData(
+                    ConnectProgressModel.foxySteps(status.index, status.failed),
+                    status.detail,
+                    status.startedAt,
+                )
+            }
             ConnectOverlayEngine.DIRECT -> {
                 val status = checkNotNull(directStatus)
                 OverlayData(
@@ -300,6 +308,7 @@ internal fun ConnectProgressOverlay(
             ConnectOverlayEngine.TOR -> "Tor"
             ConnectOverlayEngine.POW -> "SCD-COR PoW"
             ConnectOverlayEngine.DIRECT -> "SCD-COR Direct"
+            ConnectOverlayEngine.FOXY -> "Foxy"
             ConnectOverlayEngine.GENERIC -> if (data.bootstrapping) "Auto" else ""
         }
         val detail = when {

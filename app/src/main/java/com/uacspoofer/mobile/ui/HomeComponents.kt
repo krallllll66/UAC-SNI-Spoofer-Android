@@ -1027,6 +1027,11 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
                 showRouteProgress = showRouteProgress,
             ),
         )
+        engineMode.isFoxy -> {
+            val foxy by com.uacspoofer.mobile.engine.foxy.FoxyStatusStore.status.collectAsStateWithLifecycle()
+            val text = foxy.detail.ifBlank { "Connecting to Foxy" }
+            homeText("Foxy · $text", "Foxy · ${foxyDetailFa(foxy.index, foxy.detail)}")
+        }
         engineMode.isDirect -> homeText(
             "Starting Direct ${directStatus.progressPercent}%",
             "در حال راه‌اندازی Direct ${directStatus.progressPercent}٪",
@@ -1052,6 +1057,11 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
                 homeText("Local Tor SOCKS only · no device VPN", "فقط SOCKS محلی Tor · بدون VPN دستگاه")
             } else {
                 homeText("Device VPN is routing through Tor", "VPN دستگاه از Tor می‌گذره")
+            }
+            engineMode.isFoxy -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
+                homeText("Local Foxy SOCKS only · no device VPN", "فقط SOCKS محلی Foxy · بدون VPN دستگاه")
+            } else {
+                homeText("Device VPN is routing through Foxy", "VPN دستگاه از Foxy می‌گذره")
             }
             engineMode.isPow -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
                 homeText("Local SCD-COR PoW SOCKS only · no device VPN", "فقط SOCKS محلی SCD-COR PoW · بدون VPN دستگاه")
@@ -2540,4 +2550,13 @@ private fun FeatureDivider() {
             .width(1.dp)
             .background(UacColors.Divider),
     )
+}
+
+private fun foxyDetailFa(index: Int, detail: String): String = when (index) {
+    0 -> "بررسی حساب Firefox"
+    1 -> "دریافت مجوز اتصال"
+    2 -> "انتخاب کشور"
+    3 -> detail.ifBlank { "اتصال به سرور" }
+    4 -> "راه‌اندازی تونل محلی"
+    else -> detail.ifBlank { "در حال اتصال…" }
 }

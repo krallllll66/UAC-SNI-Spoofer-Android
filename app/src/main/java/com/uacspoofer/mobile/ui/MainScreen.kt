@@ -554,6 +554,7 @@ fun MainScreen(
                         engineMode.isTor -> ConnectOverlayEngine.TOR
                         engineMode.isPow -> ConnectOverlayEngine.POW
                         engineMode.isDirect -> ConnectOverlayEngine.DIRECT
+                        engineMode.isFoxy -> ConnectOverlayEngine.FOXY
                         else -> ConnectOverlayEngine.GENERIC
                     },
                     onOpenDetails = when {
@@ -1108,6 +1109,14 @@ private fun SelectedProfileRow(
     val powSettings by powStore.settings.collectAsStateWithLifecycle()
     val directStore = remember(context) { DirectEngineStore.get(context) }
     val directSettings by directStore.settings.collectAsStateWithLifecycle()
+    val foxyActive by com.uacspoofer.mobile.engine.foxy.FoxyStatusStore.country.collectAsStateWithLifecycle()
+    val foxyContext = LocalContext.current
+    val foxyChosen = if (engineMode.isFoxy) {
+        com.uacspoofer.mobile.engine.foxy.FoxySettings.selectedCountryCode(foxyContext)
+    } else null
+    val foxyCountry = foxyActive.ifBlank {
+        foxyChosen?.let { com.uacspoofer.mobile.engine.foxy.countryCodeToEmojiFlag(it) + " " + it.uppercase() }.orEmpty()
+    }
     val isPersian = LocalHomePersian.current
     val neonRow = styleTokens()
     val nameLocale = if (isPersian) Locale("fa") else Locale.ENGLISH
@@ -1122,6 +1131,7 @@ private fun SelectedProfileRow(
         } else {
             PowRegions.name(powSettings.exitCountryCode, nameLocale)
         }
+        engineMode.isFoxy -> foxyCountry.ifBlank { homeText("Automatic", "خودکار") }
         engineMode.isDirect -> when {
             directSettings.openRung -> if (directSettings.openRungCountry.isEmpty()) {
                 homeText("OpenDirect · Automatic", "OpenDirect · خودکار")
@@ -1135,6 +1145,7 @@ private fun SelectedProfileRow(
     val selectionKey = when {
         engineMode.isTor -> "tor:${torSettings.exitCountryCode}"
         engineMode.isPow -> "pow:${powSettings.exitCountryCode}"
+        engineMode.isFoxy -> "foxy:$foxyCountry"
         engineMode.isDirect -> "direct:${directSettings.openRung}:${directSettings.wireGuardOverDirect}:${directSettings.requestedCountry}"
         else -> profile.id
     }

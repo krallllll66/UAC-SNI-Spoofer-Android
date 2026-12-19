@@ -595,7 +595,8 @@ object SolarisLive {
 internal fun styleTokens(theme: AppTheme = UacThemeState.theme): NeonTokens? = when (theme) {
     AppTheme.SOLARIS -> SolarisLive.tokens
     AppTheme.NEON -> NeonLive.tokens
-    AppTheme.CLASSIC, AppTheme.GLASS -> null
+    AppTheme.GLASS -> GlassTokens
+    AppTheme.CLASSIC -> null
 }
 
 internal fun neonSize(compact: Boolean, regular: Float, compactValue: Float, tuned: Float): Float {
@@ -609,3 +610,59 @@ internal fun neonDp(compact: Boolean, regular: Float, compactValue: Float, tuned
 
 internal fun neonSp(compact: Boolean, regular: Float, compactValue: Float, tuned: Float): TextUnit =
     neonSize(compact, regular, compactValue, tuned).sp
+
+/** iOS-style frosted glass on a dark page: translucent cards, white hairlines, blue/cyan accents. */
+internal val GlassTokens = NeonTokens(
+    bgTop = Color(0xFF05070F),
+    bgMid = Color(0xFF0B1020),
+    bgBottom = Color(0xFF141029),
+    bgGlow = Color(0xFF0A84FF),
+    bgGlowAlpha = 0.07f,
+    titleStart = Color(0xFFFFFFFF),
+    titleMid = Color(0xFF64D2FF),
+    titleEnd = Color(0xFFFFFFFF),
+    titleGlow = Color(0xFF0A84FF),
+    titleGlowAlpha = 0.35f,
+    underlineStart = Color(0xFF0A84FF),
+    underlineMid = Color(0xFF64D2FF),
+    gradientStart = Color(0xFF0A84FF),
+    gradientEnd = Color(0xFF64D2FF),
+    ringCore = Color(0xFFFFFFFF),
+    ringCoreAlpha = 0.55f,
+    centerInner = Color(0xFF111729),
+    centerOuter = Color(0xF0182038),
+    iconIdle = Color(0xFFFFFFFF),
+    iconActive = Color(0xFF64D2FF),
+    labelIdle = Color(0xFFFFFFFF),
+    labelActive = Color(0xFF64D2FF),
+    statusColor = Color(0xFF64D2FF),
+    hintColor = Color(0xB3EBEBF5),
+    dotColor = Color(0xFF30D158),
+    selectedLabelColor = Color(0xB3EBEBF5),
+    selectedValueColor = Color(0xFFFFFFFF),
+    cardBorderColor = Color(0x38FFFFFF),
+    cardBorderStart = Color(0x4DFFFFFF),
+    cardBorderEnd = Color(0x1AFFFFFF),
+    cardGlowColorStart = Color(0xFF0A84FF),
+    cardGlowColorEnd = Color(0xFF64D2FF),
+    cardGlowAlpha = 0.12f,
+    cardFillStart = Color(0xCC1C2340),
+    cardFillEnd = Color(0xB3141A33),
+    cardIconColor = Color(0xFF64D2FF),
+    cardLabelColor = Color(0xB3EBEBF5),
+    cardValueColor = Color(0xFFFFFFFF),
+    cardBarStart = Color(0xFF0A84FF),
+    cardBarEnd = Color(0xFF30D158),
+    insightBorderColor = Color(0x38FFFFFF),
+    insightFill = Color(0xB31C2340),
+    insightIconColor = Color(0xFF64D2FF),
+    insightGood = Color(0xFF30D158),
+    insightMid = Color(0xFFFF9F0A),
+    insightBad = Color(0xFFFF453A),
+    railFillTop = Color(0xCC1C2340),
+    railFillBottom = Color(0xE60D1222),
+    railBorderColor = Color(0x38FFFFFF),
+    railSelected = Color(0xFF0A84FF),
+    waveStart = Color(0xFF0A84FF),
+    waveEnd = Color(0xFF64D2FF),
+)

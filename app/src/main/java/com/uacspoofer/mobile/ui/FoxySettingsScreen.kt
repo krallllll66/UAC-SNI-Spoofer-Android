@@ -49,6 +49,7 @@ import com.uacspoofer.mobile.engine.foxy.VpnCountry
 import com.uacspoofer.mobile.engine.foxy.countryCodeToEmojiFlag
 import com.uacspoofer.mobile.ui.theme.UacColors
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun Context.findActivity(): Activity? {
     var c: Context? = this
@@ -84,6 +85,28 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             kotlinx.coroutines.delay(1500)
         }
     }
+    var email by remember { mutableStateOf("") }
+    suspend fun loadUsage() {
+        busy = true
+        usage = runCatching {
+            val auth = FoxyTunnel.ensureAccessToken(context)
+            val e = GuardianClient().fetchUserInfo(GUARDIAN_ENDPOINT_DEFAULT, auth.accessToken)
+            buildString {
+                if (e.uid.isNotBlank()) append("شناسه حساب: ").append(e.uid.take(12)).append("…\n")
+                append(if (e.subscribed) "اشتراک: فعال" else "اشتراک: غیرفعال")
+                if (e.limitedBandwidth) append("\nسقف: ").append(e.maxBytes?.let(::formatBytes) ?: "نامشخص")
+                e.quotaRemaining?.let { append("\nباقی‌مانده: ").append(formatBytes(it)) }
+                if (!e.limitedBandwidth) append("\nبدون محدودیت حجم")
+            }
+        }.getOrElse { "دریافت حجم ناموفق: ${it.message.orEmpty()}" }
+        busy = false
+    }
+    LaunchedEffect(signedIn) {
+        email = if (signedIn) {
+            withContext(kotlinx.coroutines.Dispatchers.IO) { FoxyTunnel.tokenStore(context).savedEmail.orEmpty() }
+        } else ""
+        if (signedIn) loadUsage() else usage = ""
+    }
     LaunchedEffect(signedIn) {
         countries = runCatching { ServerListClient(context).fetchCountries() }.getOrDefault(emptyList())
             .sortedBy { it.name }
@@ -104,7 +127,7 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
         Card {
             Text("حساب", color = UacColors.TextSecondary, fontSize = 12.sp)
             Text(
-                if (signedIn) "وارد شده‌ای" else "وارد نشده‌ای",
+                if (signedIn) "وارد شده‌ای" + (if (email.isNotBlank()) "\n$email" else "") else "وارد نشده‌ای",
                 color = UacColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
             )
             Text(
@@ -134,22 +157,9 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             if (usage.isNotEmpty()) {
                 Text(usage, color = UacColors.TextPrimary, fontSize = 14.sp)
             }
-            Button(enabled = signedIn && !busy, onClick = {
-                busy = true
-                scope.launch {
-                    usage = runCatching {
-                        val auth = FoxyTunnel.ensureAccessToken(context)
-                        val e = GuardianClient().fetchUserInfo(GUARDIAN_ENDPOINT_DEFAULT, auth.accessToken)
-                        buildString {
-                            append(if (e.subscribed) "اشتراک: فعال" else "اشتراک: غیرفعال")
-                            if (e.limitedBandwidth) append("\nسقف: ").append(e.maxBytes?.let(::formatBytes) ?: "نامشخص")
-                            e.quotaRemaining?.let { append("\nباقی‌مانده: ").append(formatBytes(it)) }
-                            if (!e.limitedBandwidth) append("\nبدون محدودیت حجم")
-                        }
-                    }.getOrElse { "دریافت حجم ناموفق: ${it.message.orEmpty()}" }
-                    busy = false
-                }
-            }) { Text("مشاهده حجم") }
+            Button(enabled = signedIn && !busy, onClick = { scope.launch { loadUsage() } }) {
+                Text(if (busy) "در حال دریافت…" else "به‌روزرسانی حجم")
+            }
         }
         Card {
             Text("کشور خروجی", color = UacColors.TextSecondary, fontSize = 12.sp)
