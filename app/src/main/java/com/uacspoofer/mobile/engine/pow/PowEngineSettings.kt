@@ -11,7 +11,7 @@ data class PowEngineSettings(
     val scanMode: String = PowCoreConfig.SCAN_BALANCED,
     val optimizedMode: Boolean = true,
     val firewallProfile: String = PowCoreConfig.FIREWALL_AUTO,
-    val linkRecipe: String = PowCoreConfig.RECIPE_AUTO,
+    val linkRecipe: String = PowCoreConfig.RECIPE_MASQUE_H2,
     val chainPsiphon: Boolean = true,
     /** chain = Psiphon over WARP, warp = WARP only, psiphon = Psiphon direct (no WARP leg). */
     val exitMode: String = EXIT_CHAIN,
@@ -31,7 +31,7 @@ data class PowEngineSettings(
     val startupSpeedTest: Boolean = false,
     val h2Obfuscation: String = H2_OBFS_UNCHANGED,
     val tunMtu: Int = TUN_MTU_DEFAULT,
-    val h2FragmentMode: String = H2_FRAG_AUTO,
+    val h2FragmentMode: String = H2_FRAG_ON,
     /** When true, sockets call VpnService.protect (bypass tunnel). Off for emulator testing. */
     val socketProtectEnabled: Boolean = true,
     /** MASQUE HTTP/2 TLS ClientHello shape; "default" = the hello the core always sent. */

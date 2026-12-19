@@ -80,14 +80,6 @@ class PowEngineStore private constructor(context: Context) {
             }
             edit.apply()
         }
-        if (!prefs.getBoolean(KEY_AUTO_DEFAULT_MIGRATION, false)) {
-            // 2.1.8: the default connection method is Automatic again.
-            val edit = prefs.edit().putBoolean(KEY_AUTO_DEFAULT_MIGRATION, true)
-            if (prefs.getString(KEY_LINK_RECIPE, null) == PowCoreConfig.RECIPE_MASQUE_H2) {
-                edit.putString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO)
-            }
-            edit.apply()
-        }
         if (!prefs.getBoolean(KEY_CONNECT_FIRST_MIGRATION, false)) {
             // Previous connects recorded last-good WARP/WoW after MASQUE and
             // WireGuard were killed mid-scan. Auto then always started there.
@@ -243,7 +235,7 @@ class PowEngineStore private constructor(context: Context) {
         scanMode = prefs.getString(KEY_SCAN_MODE, PowCoreConfig.SCAN_BALANCED).orEmpty(),
         optimizedMode = prefs.getBoolean(KEY_OPTIMIZED_MODE, true),
         firewallProfile = prefs.getString(KEY_FIREWALL, PowCoreConfig.FIREWALL_AUTO).orEmpty(),
-        linkRecipe = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO).orEmpty(),
+        linkRecipe = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_MASQUE_H2).orEmpty(),
         chainPsiphon = prefs.getBoolean(KEY_CHAIN_PSIPHON, true),
         // Migration: no exit_mode yet -> derive from the old chain/WARP boolean.
         exitMode = prefs.getString(KEY_EXIT_MODE, null)
@@ -261,7 +253,7 @@ class PowEngineStore private constructor(context: Context) {
         startupSpeedTest = prefs.getBoolean(KEY_STARTUP_SPEED_TEST, false),
         h2Obfuscation = prefs.getString(KEY_H2_OBFUSCATION, PowEngineSettings.H2_OBFS_UNCHANGED).orEmpty(),
         tunMtu = prefs.getInt(KEY_TUN_MTU, PowEngineSettings.TUN_MTU_DEFAULT),
-        h2FragmentMode = prefs.getString(KEY_H2_FRAGMENT_MODE, PowEngineSettings.H2_FRAG_AUTO).orEmpty(),
+        h2FragmentMode = prefs.getString(KEY_H2_FRAGMENT_MODE, PowEngineSettings.H2_FRAG_ON).orEmpty(),
         socketProtectEnabled = prefs.getBoolean(KEY_SOCKET_PROTECT, true),
         h2Fingerprint = prefs.getString(KEY_H2_FINGERPRINT, PowEngineSettings.H2_FP_DEFAULT).orEmpty(),
         masqueIpVersion = prefs.getString(KEY_MASQUE_IP_VERSION, PowEngineSettings.MASQUE_IP_AUTO).orEmpty(),

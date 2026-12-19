@@ -118,7 +118,9 @@ object PowCoreConfig {
         put("h2_fragmentation", h2FragmentEffective(context, settings, protocol, plan))
         put("quic_tuned", settings.quicTuned)
         put("adaptive_shaping", settings.adaptiveShaping)
-        put("shaping_memory_path", File(context.filesDir, "uac-shaping-memory.json").absolutePath)
+        if (settings.adaptiveShaping) {
+            put("shaping_memory_path", File(context.filesDir, "uac-shaping-memory.json").absolutePath)
+        }
         put("h2_large_windows", settings.h2LargeWindows)
         put("h2_socket_tuning", settings.h2SocketTuning)
         put("h2_speed_pick", settings.h2SpeedPick)
