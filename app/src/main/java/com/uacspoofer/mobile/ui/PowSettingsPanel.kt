@@ -410,6 +410,18 @@ private fun PowSettingsPanel() {
                 )
                 PowRowDivider()
                 PowSwitchRow(
+                    icon = Icons.Outlined.Public,
+                    title = homeText("Adaptive shaping (experimental)", "شکل‌دهی تطبیقی (آزمایشی)"),
+                    subtitle = homeText(
+                        "For strict networks; learns and remembers a working traffic pattern",
+                        "برای شبکه‌های سخت‌گیر؛ الگوی ترافیک موفق را یاد می‌گیرد و به خاطر می‌سپارد",
+                    ),
+                    checked = settings.adaptiveShaping,
+                    accent = accent,
+                    onCheckedChange = { store.save(settings.copy(adaptiveShaping = it)) },
+                )
+                PowRowDivider()
+                PowSwitchRow(
                     icon = Icons.Outlined.Bolt,
                     title = homeText("Optimized mode", "حالت بهینه"),
                     subtitle = homeText("Lighter checks, less battery", "بررسی‌های سبک‌تر؛ باتری کمتر مصرف می‌شه"),

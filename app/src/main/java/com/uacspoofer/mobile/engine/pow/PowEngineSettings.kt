@@ -11,13 +11,15 @@ data class PowEngineSettings(
     val scanMode: String = PowCoreConfig.SCAN_BALANCED,
     val optimizedMode: Boolean = true,
     val firewallProfile: String = PowCoreConfig.FIREWALL_AUTO,
-    val linkRecipe: String = PowCoreConfig.RECIPE_MASQUE_H2,
+    val linkRecipe: String = PowCoreConfig.RECIPE_AUTO,
     val chainPsiphon: Boolean = true,
     /** chain = Psiphon over WARP, warp = WARP only, psiphon = Psiphon direct (no WARP leg). */
     val exitMode: String = EXIT_CHAIN,
     val keyFetch: String = PowCoreConfig.KEY_AUTO,
     val psiphonTunnelPool: Boolean = false,
     val quicTuned: Boolean = false,
+    /** Experimental: reshapes traffic on strict networks (learned pattern is remembered). */
+    val adaptiveShaping: Boolean = false,
     // Advanced settings (تنظیمات پیشرفته)
     val ghostHandover: Boolean = true,
     val logcatMirror: Boolean = true,

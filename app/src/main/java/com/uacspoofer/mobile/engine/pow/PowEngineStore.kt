@@ -80,6 +80,14 @@ class PowEngineStore private constructor(context: Context) {
             }
             edit.apply()
         }
+        if (!prefs.getBoolean(KEY_AUTO_DEFAULT_MIGRATION, false)) {
+            // 2.1.8: the default connection method is Automatic again.
+            val edit = prefs.edit().putBoolean(KEY_AUTO_DEFAULT_MIGRATION, true)
+            if (prefs.getString(KEY_LINK_RECIPE, null) == PowCoreConfig.RECIPE_MASQUE_H2) {
+                edit.putString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO)
+            }
+            edit.apply()
+        }
         if (!prefs.getBoolean(KEY_CONNECT_FIRST_MIGRATION, false)) {
             // Previous connects recorded last-good WARP/WoW after MASQUE and
             // WireGuard were killed mid-scan. Auto then always started there.
@@ -120,6 +128,7 @@ class PowEngineStore private constructor(context: Context) {
             .putString(KEY_FETCH, validated.keyFetch)
             .putBoolean(KEY_PSIPHON_POOL, validated.psiphonTunnelPool)
             .putBoolean(KEY_QUIC_TUNED, validated.quicTuned)
+            .putBoolean(KEY_ADAPTIVE_SHAPING, validated.adaptiveShaping)
             .putBoolean(KEY_GHOST_HANDOVER, true)
             .putString(KEY_H2_FRAGMENT_MODE, validated.h2FragmentMode)
             .putBoolean(KEY_LOGCAT_MIRROR, validated.logcatMirror)
@@ -234,7 +243,7 @@ class PowEngineStore private constructor(context: Context) {
         scanMode = prefs.getString(KEY_SCAN_MODE, PowCoreConfig.SCAN_BALANCED).orEmpty(),
         optimizedMode = prefs.getBoolean(KEY_OPTIMIZED_MODE, true),
         firewallProfile = prefs.getString(KEY_FIREWALL, PowCoreConfig.FIREWALL_AUTO).orEmpty(),
-        linkRecipe = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_MASQUE_H2).orEmpty(),
+        linkRecipe = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO).orEmpty(),
         chainPsiphon = prefs.getBoolean(KEY_CHAIN_PSIPHON, true),
         // Migration: no exit_mode yet -> derive from the old chain/WARP boolean.
         exitMode = prefs.getString(KEY_EXIT_MODE, null)
@@ -242,6 +251,7 @@ class PowEngineStore private constructor(context: Context) {
         keyFetch = prefs.getString(KEY_FETCH, PowCoreConfig.KEY_AUTO).orEmpty(),
         psiphonTunnelPool = prefs.getBoolean(KEY_PSIPHON_POOL, false),
         quicTuned = prefs.getBoolean(KEY_QUIC_TUNED, false),
+        adaptiveShaping = prefs.getBoolean(KEY_ADAPTIVE_SHAPING, false),
         ghostHandover = true, // always on (UI toggle removed)
         logcatMirror = prefs.getBoolean(KEY_LOGCAT_MIRROR, true),
         h2LargeWindows = true, // always on (UI toggle removed)
@@ -291,6 +301,8 @@ class PowEngineStore private constructor(context: Context) {
         private const val KEY_FETCH = "key_fetch"
         private const val KEY_PSIPHON_POOL = "psiphon_tunnel_pool"
         private const val KEY_QUIC_TUNED = "quic_tuned"
+        private const val KEY_ADAPTIVE_SHAPING = "adaptive_shaping"
+        private const val KEY_AUTO_DEFAULT_MIGRATION = "auto_default_migration_2_1_8"
         private const val KEY_ADV_ALWAYS_ON_MIGRATION = "adv_always_on_v1"
         private const val KEY_GHOST_HANDOVER = "adv_ghost_handover"
         private const val KEY_LOGCAT_MIRROR = "adv_logcat_mirror"

@@ -842,6 +842,7 @@ object SettingsBackup {
             keyFetch = bag.choice("${p}key_fetch", current.keyFetch, d.keyFetch, PowCoreConfig.KEY_FETCHES),
             psiphonTunnelPool = bag.bool("${p}psiphon_tunnel_pool", current.psiphonTunnelPool),
             quicTuned = bag.bool("${p}quic_tuned", current.quicTuned),
+            adaptiveShaping = bag.bool("${p}adaptive_shaping", current.adaptiveShaping),
             logcatMirror = bag.bool("${p}adv_logcat_mirror", current.logcatMirror),
             h2Obfuscation = bag.choice("${p}adv_h2_obfuscation", current.h2Obfuscation, d.h2Obfuscation, PowEngineSettings.H2_OBFS_CHOICES),
             tunMtu = bag.num("${p}adv_tun_mtu", current.tunMtu, d.tunMtu) { it == 0 || it in PowEngineSettings.TUN_MTU_MIN..PowEngineSettings.TUN_MTU_MAX },
@@ -1029,6 +1030,7 @@ object SettingsBackup {
         settings.putTyped("${p}key_fetch", "string", value.keyFetch)
         settings.putTyped("${p}psiphon_tunnel_pool", "bool", value.psiphonTunnelPool)
         settings.putTyped("${p}quic_tuned", "bool", value.quicTuned)
+        settings.putTyped("${p}adaptive_shaping", "bool", value.adaptiveShaping)
         settings.putTyped("${p}adv_logcat_mirror", "bool", value.logcatMirror)
         settings.putTyped("${p}adv_h2_obfuscation", "string", value.h2Obfuscation)
         settings.putTyped("${p}adv_tun_mtu", "int", value.tunMtu)
