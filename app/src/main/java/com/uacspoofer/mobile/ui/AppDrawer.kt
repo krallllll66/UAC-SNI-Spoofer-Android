@@ -110,6 +110,7 @@ internal enum class DrawerDestination {
     POW_SETTINGS,
     TOR_SETTINGS,
     DIRECT_SETTINGS,
+    FOXY_SETTINGS,
     SUPPORT,
 }
 
@@ -133,16 +134,20 @@ internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (thi
     DrawerDestination.SNI_MAKER,
     DrawerDestination.ROUTE_SPEED_TEST,
     DrawerDestination.ADVANCED_SETTINGS -> mode.isXray
-    DrawerDestination.SNI_SCANNER -> !mode.isXray
+    DrawerDestination.SNI_SCANNER -> !mode.isXray && !mode.isFoxy
+    DrawerDestination.CONFIGS -> !mode.isFoxy
     DrawerDestination.POW_SETTINGS -> mode.isPow
     DrawerDestination.TOR_SETTINGS -> mode.isTor
     DrawerDestination.DIRECT_SETTINGS -> mode.isDirect
+    DrawerDestination.FOXY_SETTINGS -> mode.isFoxy
     else -> true
 }
 
 private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
     add(DrawerItem(DrawerDestination.HOME, "Home", Icons.Outlined.Home))
-    if (!mode.isXray) {
+    if (mode.isFoxy) {
+        // Foxy: country and account live in its own settings page.
+    } else if (!mode.isXray) {
         add(DrawerItem(DrawerDestination.CONFIGS, "Select country", Icons.Outlined.Public))
         add(DrawerItem(DrawerDestination.SNI_SCANNER, "SNI Scanner", Icons.Outlined.Search))
     } else {
@@ -158,6 +163,7 @@ private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
         mode.isPow -> add(DrawerItem(DrawerDestination.POW_SETTINGS, "PoW settings", Icons.Outlined.Tune))
         mode.isTor -> add(DrawerItem(DrawerDestination.TOR_SETTINGS, "Tor settings", Icons.Outlined.Tune))
         mode.isDirect -> add(DrawerItem(DrawerDestination.DIRECT_SETTINGS, "Direct settings", Icons.Outlined.Tune))
+        mode.isFoxy -> add(DrawerItem(DrawerDestination.FOXY_SETTINGS, "Foxy settings", Icons.Outlined.Tune))
         else -> add(DrawerItem(DrawerDestination.ADVANCED_SETTINGS, "Xray settings", Icons.Outlined.Tune))
     }
     // Support is always the last item, for every engine.
@@ -494,6 +500,7 @@ private fun DrawerNavItem(
                         DrawerDestination.POW_SETTINGS -> "تنظیمات PoW"
                         DrawerDestination.TOR_SETTINGS -> "تنظیمات Tor"
                         DrawerDestination.DIRECT_SETTINGS -> "تنظیمات Direct"
+                        DrawerDestination.FOXY_SETTINGS -> "تنظیمات Foxy"
                         DrawerDestination.SUPPORT -> "پشتیبانی"
                     },
                 ),

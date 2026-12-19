@@ -97,6 +97,7 @@ internal fun EngineMode.identityAccent(): Color = when (this) {
     EngineMode.TOR_WEBTUNNEL -> Color(0xFFE0C4FF)
     EngineMode.UAC_POW -> Color(0xFF6FF6D0)
     EngineMode.UAC_DIRECT -> Color(0xFFFFC46B)
+    EngineMode.FOXY -> Color(0xFFFF9F6B)
 }
 
 internal fun EngineMode.toHomeRemoteSlot(): HomeRemoteSlot = when (this) {
@@ -104,6 +105,7 @@ internal fun EngineMode.toHomeRemoteSlot(): HomeRemoteSlot = when (this) {
     EngineMode.TOR_WEBTUNNEL -> HomeRemoteSlot.EngineTor
     EngineMode.UAC_POW -> HomeRemoteSlot.EnginePow
     EngineMode.UAC_DIRECT -> HomeRemoteSlot.EngineDirect
+    EngineMode.FOXY -> HomeRemoteSlot.EngineDirect
 }
 
 @Composable
@@ -112,6 +114,7 @@ internal fun EngineMode.switchContentDescription(): String = when (this) {
     EngineMode.TOR_WEBTUNNEL -> homeText("Tor engine", "موتور تور")
     EngineMode.UAC_POW -> homeText("PoW engine", "موتور PoW")
     EngineMode.UAC_DIRECT -> homeText("Direct engine", "موتور دایرکت")
+    EngineMode.FOXY -> homeText("Foxy engine", "موتور فاکسی")
 }
 
 private fun EngineMode.identityIcon(): ImageVector = when (this) {
@@ -119,6 +122,7 @@ private fun EngineMode.identityIcon(): ImageVector = when (this) {
     EngineMode.TOR_WEBTUNNEL -> TorOnionIcon
     EngineMode.UAC_POW -> PowHexIcon
     EngineMode.UAC_DIRECT -> DirectArrowIcon
+    EngineMode.FOXY -> DirectArrowIcon
 }
 
 private fun EngineMode.shortName(): String = when (this) {
@@ -126,6 +130,7 @@ private fun EngineMode.shortName(): String = when (this) {
     EngineMode.TOR_WEBTUNNEL -> "Tor"
     EngineMode.UAC_POW -> "PoW"
     EngineMode.UAC_DIRECT -> "Direct"
+    EngineMode.FOXY -> "Foxy"
 }
 
 /**

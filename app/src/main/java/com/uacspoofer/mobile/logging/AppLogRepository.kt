@@ -129,4 +129,5 @@ enum class LogSource(val label: String) {
     TUN("TUN"),
     TOR("TOR"),
     POW("POW"),
+    FOXY("FOXY"),
 }

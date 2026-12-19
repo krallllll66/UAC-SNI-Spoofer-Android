@@ -165,6 +165,14 @@ android {
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            pickFirsts += setOf(
+                "META-INF/INDEX.LIST",
+                "META-INF/io.netty.versions.properties",
+                "META-INF/NOTICE.md",
+                "META-INF/LICENSE.md",
+                "META-INF/NOTICE.txt",
+                "META-INF/LICENSE.txt",
+            )
             excludes += "META-INF/versions/**/OSGI-INF/MANIFEST.MF"
         }
     }
@@ -349,6 +357,15 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
+    // Foxy transport (ported from MSN-GUARD): netty H2 CONNECT upstream, conscrypt ALPN, encrypted token store.
+    implementation("io.netty:netty-handler:4.1.115.Final")
+    implementation("io.netty:netty-codec-http2:4.1.115.Final")
+    implementation("io.netty:netty-transport:4.1.115.Final")
+    implementation("io.netty:netty-handler-proxy:4.1.115.Final")
+    implementation("org.conscrypt:conscrypt-android:2.5.2")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

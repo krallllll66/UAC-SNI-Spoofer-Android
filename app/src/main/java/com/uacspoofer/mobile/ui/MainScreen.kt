@@ -301,7 +301,8 @@ fun MainScreen(
                 DrawerDestination.ADVANCED_SETTINGS,
                 DrawerDestination.POW_SETTINGS,
                 DrawerDestination.TOR_SETTINGS,
-                DrawerDestination.DIRECT_SETTINGS -> DrawerDestination.SETTINGS
+                DrawerDestination.DIRECT_SETTINGS,
+                DrawerDestination.FOXY_SETTINGS -> DrawerDestination.SETTINGS
                 else -> DrawerDestination.HOME
             }
         }
@@ -503,6 +504,7 @@ fun MainScreen(
                 DrawerDestination.TOR_SETTINGS -> TorSettingsScreen(
                     onBack = { selectedDestination = torSettingsBack },
                 )
+                DrawerDestination.FOXY_SETTINGS -> FoxySettingsScreen(onBack = { selectedDestination = DrawerDestination.HOME })
                 DrawerDestination.DIRECT_SETTINGS -> DirectSettingsScreen(
                     onBack = { selectedDestination = directSettingsBack },
                     unlocked = directOptionsUnlocked,
@@ -532,6 +534,7 @@ fun MainScreen(
                                 engineMode.isTor -> homeTorCountriesVisible = true
                                 engineMode.isPow -> homePowCountriesVisible = true
                                 engineMode.isDirect -> homePowCountriesVisible = true
+                                engineMode.isFoxy -> selectedDestination = DrawerDestination.FOXY_SETTINGS
                                 else -> {
                                     val latestLibrary = profileStore.snapshot()
                                     homeConfigsLibrary = latestLibrary
