@@ -114,6 +114,7 @@ internal fun ConnectionAwareFeatureCard(
         powEngine = engineMode.isPow,
         powWarpOnly = engineMode.isPow && powWarpOnly,
         directModeKey = directStatus.exitLookupKey.takeIf { engineMode.isDirect },
+        foxyEngine = engineMode.isFoxy,
     )
     val exitInfoState = if (rawExitInfoState.profileId == lookupId) {
         rawExitInfoState
@@ -127,15 +128,15 @@ internal fun ConnectionAwareFeatureCard(
     }
     val directExit = directStatus.exitCountryCode.takeIf { engineMode.isDirect && it.isNotEmpty() }
     val displayedCountry = directExit?.let { CountryMetadata.resolve(it, null) } ?: resolvedExitCountry
-        ?: if (engineMode.isXray) profile.country else CountryMetadata.UNKNOWN
+        ?: if (engineMode.isXray && !engineMode.isFoxy) profile.country else CountryMetadata.UNKNOWN
     val errorCount = remember(entries) { entries.count { it.level == LogLevel.ERROR } }
     val scope = rememberCoroutineScope()
     var activeDialog by remember { mutableStateOf<HomeMetricDialog?>(null) }
 
     LaunchedEffect(state, lookupId) {
         if (state == ConnectionState.CONNECTED) {
-            if (engineMode.isTor || engineMode.isPow) delay(8_000)
-            exitInfoRepository.refresh(profile.id, force = engineMode.isTor || engineMode.isPow)
+            if (engineMode.isTor || engineMode.isPow || engineMode.isFoxy) delay(6_000)
+            exitInfoRepository.refresh(profile.id, force = engineMode.isTor || engineMode.isPow || engineMode.isFoxy)
         } else {
             activeDialog = null
         }

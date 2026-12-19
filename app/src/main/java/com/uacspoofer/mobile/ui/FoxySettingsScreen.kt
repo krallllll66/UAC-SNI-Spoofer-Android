@@ -71,13 +71,19 @@ private fun formatBytes(value: Long): String {
 internal fun FoxySettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var signedIn by remember { mutableStateOf(FoxyTunnel.tokenStore(context).hasRefreshToken()) }
+    var signedIn by remember { mutableStateOf(FoxyTunnel.tokenStore(context).hasStoredSession()) }
     var message by remember { mutableStateOf("") }
     var usage by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var countries by remember { mutableStateOf<List<VpnCountry>>(emptyList()) }
     var selected by remember { mutableStateOf(FoxySettings.selectedCountryCode(context)) }
 
+    LaunchedEffect(Unit) {
+        while (true) {
+            signedIn = FoxyTunnel.tokenStore(context).hasStoredSession()
+            kotlinx.coroutines.delay(1500)
+        }
+    }
     LaunchedEffect(signedIn) {
         countries = runCatching { ServerListClient(context).fetchCountries() }.getOrDefault(emptyList())
             .sortedBy { it.name }
@@ -110,7 +116,7 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
                     val activity = context.findActivity()
                     if (activity == null) { message = "صفحه‌ی ورود باز نشد"; return@Button }
                     FoxyBrowserLogin.show(activity) { result ->
-                        signedIn = FoxyTunnel.tokenStore(context).hasRefreshToken()
+                        signedIn = FoxyTunnel.tokenStore(context).hasStoredSession()
                         message = if (result.isSuccess && signedIn) "ورود انجام شد" else
                             "ورود کامل نشد: ${result.exceptionOrNull()?.message.orEmpty()}"
                     }

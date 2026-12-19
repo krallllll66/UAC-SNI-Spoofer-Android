@@ -54,7 +54,7 @@ internal object LivePing {
         return PowUiProbeGate.shouldDeferUiPing()
     }
 
-    fun timeoutMs(engine: EngineMode): Int = if (engine.isTor) TOR_TIMEOUT_MS else TIMEOUT_MS
+    fun timeoutMs(engine: EngineMode): Int = if (engine.isTor || engine.isFoxy) TOR_TIMEOUT_MS else TIMEOUT_MS
 
     fun socksEndpoint(context: Context): Pair<String, Int> {
         val engine = EngineModeStore.get(context).snapshot()
@@ -63,6 +63,7 @@ internal object LivePing {
         return when {
             engine.isPow -> "127.0.0.1" to if (proxy) advanced.socksPort else PowLiveExit.tunSocksPort()
             engine.isTor -> "127.0.0.1" to TorEngineStore.get(context).snapshot().socksPort
+            engine.isFoxy -> "127.0.0.1" to com.uacspoofer.mobile.engine.foxy.FoxyTunnel.SOCKS_PORT
             else -> advanced.socksAddress.ifBlank { "127.0.0.1" } to advanced.socksPort
         }
     }
