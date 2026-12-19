@@ -72,7 +72,7 @@ private fun formatBytes(value: Long): String {
 internal fun FoxySettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var signedIn by remember { mutableStateOf(FoxyTunnel.tokenStore(context).hasStoredSession()) }
+    var signedIn by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var usage by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -81,8 +81,10 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         while (true) {
-            signedIn = FoxyTunnel.tokenStore(context).hasStoredSession()
-            kotlinx.coroutines.delay(1500)
+            signedIn = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { FoxyTunnel.tokenStore(context).hasStoredSession() }.getOrDefault(false)
+            }
+            kotlinx.coroutines.delay(3000)
         }
     }
     var email by remember { mutableStateOf("") }
@@ -139,8 +141,12 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
                     val activity = context.findActivity()
                     if (activity == null) { message = "صفحه‌ی ورود باز نشد"; return@Button }
                     FoxyBrowserLogin.show(activity) { result ->
-                        signedIn = FoxyTunnel.tokenStore(context).hasStoredSession()
-                        message = if (result.isSuccess && signedIn) "ورود انجام شد" else
+                        scope.launch {
+                            signedIn = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching { FoxyTunnel.tokenStore(context).hasStoredSession() }.getOrDefault(false)
+                            }
+                        }
+                        message = if (result.isSuccess) "ورود انجام شد" else
                             "ورود کامل نشد: ${result.exceptionOrNull()?.message.orEmpty()}"
                     }
                 }) { Text(if (signedIn) "ورود دوباره" else "ساخت حساب / ورود") }
