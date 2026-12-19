@@ -21,9 +21,17 @@ object FoxyStatusStore {
     private val mutableCountry = MutableStateFlow("")
     val country: StateFlow<String> = mutableCountry.asStateFlow()
 
+    private val mutableCountryCode = MutableStateFlow("")
+    val countryCode: StateFlow<String> = mutableCountryCode.asStateFlow()
+
+    fun setCountryCode(code: String) {
+        mutableCountryCode.value = code
+    }
+
     fun begin() {
         mutableStatus.value = Status(startedAt = System.currentTimeMillis())
         mutableCountry.value = ""
+        mutableCountryCode.value = ""
     }
 
     fun step(index: Int, detail: String) {
@@ -43,6 +51,7 @@ object FoxyStatusStore {
     }
 
     fun reset() {
+        mutableCountryCode.value = ""
         mutableStatus.value = Status()
         mutableCountry.value = ""
     }

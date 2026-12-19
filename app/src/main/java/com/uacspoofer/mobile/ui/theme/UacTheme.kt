@@ -92,10 +92,10 @@ private val NeonPalette = UacPalette(
 // SCD-COR iOS-style glass theme: deep gradient wallpaper, translucent frosted surfaces, iOS system colours.
 private val GlassPalette = UacPalette(
     neon = false,
-    backgroundTop = Color(0xFF05070F),
-    backgroundMiddle = Color(0xFF0B1020),
-    backgroundBottom = Color(0xFF141029),
-    surface = Color(0xE6161B2E),
+    backgroundTop = Color(0xFF000000),
+    backgroundMiddle = Color(0xFF000000),
+    backgroundBottom = Color(0xFF04050A),
+    surface = Color(0xE60E1018),
     disconnected = Color(0xFF0A84FF),
     connecting = Color(0xFF64D2FF),
     connected = Color(0xFF30D158),
@@ -103,7 +103,7 @@ private val GlassPalette = UacPalette(
     error = Color(0xFFFF453A),
     textPrimary = Color(0xFFFFFFFF),
     textSecondary = Color(0xB3EBEBF5),
-    cardBorder = Color(0x24FFFFFF),
+    cardBorder = Color(0x40FFFFFF),
     divider = Color(0x1AFFFFFF),
     buttonCenter = Color(0x1FFFFFFF),
     buttonEdge = Color(0x0DFFFFFF),
@@ -111,8 +111,8 @@ private val GlassPalette = UacPalette(
     neonMagenta = Color(0xFF30D158),
     neonCyan = Color(0xFF64D2FF),
     neonViolet = Color(0xFF0A84FF),
-    settingsSurface = Color(0xE6161B2E),
-    drawerSurface = Color(0xF20D1222),
+    settingsSurface = Color(0x2EFFFFFF),
+    drawerSurface = Color(0xF2080A12),
 )
 
 private val SolarisPalette = NeonPalette.copy(

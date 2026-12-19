@@ -186,6 +186,7 @@ object FoxyTunnel {
         }
         ConnectionLog.record("Foxy: ${candidates.size} server candidate(s) in $chosen")
         val chosenName = countries.firstOrNull { it.code.equals(chosen, true) }?.name ?: chosen
+        FoxyStatusStore.setCountryCode(chosen)
         FoxyStatusStore.setCountry(countryCodeToEmojiFlag(chosen) + " " + chosenName)
         FoxyStatusStore.step(3, "Connecting to $chosenName")
         // The redial loops walk this same list later.

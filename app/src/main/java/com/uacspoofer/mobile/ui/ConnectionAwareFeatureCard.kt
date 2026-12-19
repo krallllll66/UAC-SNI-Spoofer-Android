@@ -127,7 +127,9 @@ internal fun ConnectionAwareFeatureCard(
             ?.takeIf { it.isKnown }
     }
     val directExit = directStatus.exitCountryCode.takeIf { engineMode.isDirect && it.isNotEmpty() }
-    val displayedCountry = directExit?.let { CountryMetadata.resolve(it, null) } ?: resolvedExitCountry
+    val foxyCode by com.uacspoofer.mobile.engine.foxy.FoxyStatusStore.countryCode.collectAsStateWithLifecycle()
+    val foxyExit = foxyCode.takeIf { engineMode.isFoxy && it.isNotEmpty() }
+    val displayedCountry = (foxyExit ?: directExit)?.let { CountryMetadata.resolve(it, null) } ?: resolvedExitCountry
         ?: if (engineMode.isXray && !engineMode.isFoxy) profile.country else CountryMetadata.UNKNOWN
     val errorCount = remember(entries) { entries.count { it.level == LogLevel.ERROR } }
     val scope = rememberCoroutineScope()
