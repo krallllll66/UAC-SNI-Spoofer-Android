@@ -1018,6 +1018,10 @@ private fun HomeScreenContent(
                                 compact = compact,
                                 modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
                             )
+                            if (engineMode.isDirect && state == ConnectionState.CONNECTED) {
+                                Spacer(Modifier.height(6.dp))
+                                GeminiHelpChip(accent = stateColors.accent)
+                            }
                             Spacer(Modifier.height(if (tight) 2.dp else if (compact) 3.dp else 6.dp))
                         }
                     }
@@ -1279,5 +1283,28 @@ private fun CompactHomePreview() {
 private fun ShortHomePreview() {
     UacSniSpooferTheme {
         HomeScreenContent(ConnectionState.CONNECTED, onPrimaryAction = {}, onMenuClick = {})
+    }
+}
+
+
+/** One tap: moves the Direct exit to a Gemini-friendly Psiphon (US) exit. Slightly slower. */
+@androidx.compose.runtime.Composable
+private fun GeminiHelpChip(accent: androidx.compose.ui.graphics.Color) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isPersian = LocalHomePersian.current
+    androidx.compose.material3.TextButton(onClick = {
+        VpnController.selectDirectProvider(context, com.uacspoofer.mobile.engine.direct.DirectExitProvider.PSIPHON)
+        VpnController.selectDirectExit(context, "US")
+        android.widget.Toast.makeText(
+            context,
+            if (isPersian) "خروجی برای جمینای عوض شد (کمی کندتر)" else "Exit switched for Gemini (a bit slower)",
+            android.widget.Toast.LENGTH_LONG,
+        ).show()
+    }) {
+        Text(
+            homeText("Gemini won't open? Tap here", "جمینای باز نمی‌شه؟ اینجا بزن"),
+            color = accent,
+            fontSize = 12.sp,
+        )
     }
 }
