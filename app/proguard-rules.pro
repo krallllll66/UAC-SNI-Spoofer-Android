@@ -53,3 +53,31 @@
     java.lang.Object writeReplace();
     java.lang.Object readResolve();
 }
+
+# --- SCD-COR: Foxy transport (netty H2, conscrypt, bouncycastle, okhttp) uses reflection/JNI ---
+-keep class io.netty.** { *; }
+-dontwarn io.netty.**
+-keep class org.conscrypt.** { *; }
+-dontwarn org.conscrypt.**
+-keep class org.bouncycastle.** { *; }
+-dontwarn org.bouncycastle.**
+-keep class okhttp3.** { *; }
+-keep class okio.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-keep class androidx.security.crypto.** { *; }
+-keep class com.google.crypto.tink.** { *; }
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
+-dontwarn org.apache.log4j.**
+-dontwarn org.apache.logging.log4j.**
+-dontwarn org.slf4j.**
+-dontwarn reactor.blockhound.**
+-dontwarn sun.security.**
+-dontwarn com.jcraft.jzlib.**
+-dontwarn com.ning.compress.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn lzma.sdk.**
+-dontwarn net.jpountz.**
+-dontwarn org.eclipse.jetty.**
+-dontwarn io.netty.internal.tcnative.**
