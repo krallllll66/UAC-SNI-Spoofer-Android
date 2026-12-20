@@ -168,6 +168,7 @@ import com.uacspoofer.mobile.settings.CONNECTION_MODE_TUNNEL
 import com.uacspoofer.mobile.settings.LanShareMode
 import com.uacspoofer.mobile.settings.NetworkGuardStore
 import com.uacspoofer.mobile.ui.theme.UacColors
+import com.uacspoofer.mobile.ui.theme.UacThemeState
 import com.uacspoofer.mobile.vpn.AutoConnectCoordinator
 import com.uacspoofer.mobile.vpn.AutoConnectOrigin
 import com.uacspoofer.mobile.vpn.ExitIpInfoRepository
@@ -1473,12 +1474,32 @@ private fun SettingsGroup(
             lineHeight = 23.sp,
             modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp).semantics { heading() },
         )
+        val glass = UacThemeState.palette.neon
+        val cyan = UacThemeState.palette.neonCyan
+        val violet = UacThemeState.palette.neonViolet
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(SettingsGroupShape)
-                .background(SettingsGroupColor)
-                .border(1.dp, UacColors.Divider, SettingsGroupShape)
+                .background(
+                    if (glass) {
+                        Brush.linearGradient(
+                            listOf(
+                                violet.copy(alpha = 0.16f),
+                                Color(0x30FFFFFF).copy(alpha = 0.07f),
+                                cyan.copy(alpha = 0.12f),
+                            ),
+                        )
+                    } else {
+                        Brush.linearGradient(listOf(SettingsGroupColor, SettingsGroupColor))
+                    },
+                )
+                .border(
+                    1.dp,
+                    if (glass) Brush.linearGradient(listOf(cyan.copy(alpha = 0.65f), violet.copy(alpha = 0.55f)))
+                    else Brush.linearGradient(listOf(UacColors.Divider, UacColors.Divider)),
+                    SettingsGroupShape,
+                )
                 .animateContentSize(),
             content = content,
         )

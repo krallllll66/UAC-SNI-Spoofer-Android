@@ -108,9 +108,9 @@ private val GlassPalette = UacPalette(
     buttonCenter = Color(0x1FFFFFFF),
     buttonEdge = Color(0x0DFFFFFF),
     buttonInnerRing = Color(0x33FFFFFF),
-    neonMagenta = Color(0xFF7CD3E3),
+    neonMagenta = Color(0xFFA78BFA),
     neonCyan = Color(0xFF3BD0E3),
-    neonViolet = Color(0xFFD8F0F0),
+    neonViolet = Color(0xFF8B5CF6),
     settingsSurface = Color(0xE6101218),
     drawerSurface = Color(0xF2080A12),
 )
