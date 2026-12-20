@@ -81,3 +81,5 @@
 -dontwarn net.jpountz.**
 -dontwarn org.eclipse.jetty.**
 -dontwarn io.netty.internal.tcnative.**
+-dontwarn com.google.api.client.**
+-dontwarn org.joda.time.**
