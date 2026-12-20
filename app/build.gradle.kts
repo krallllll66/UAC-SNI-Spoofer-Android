@@ -90,6 +90,8 @@ android {
             }
         }
         release {
+            // Small build: arm64 only (the debug APK stays universal as the fallback).
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")

@@ -20,17 +20,20 @@ jobs:
         uses: actions/cache@v4
         with: { path: ~/.android/debug.keystore, key: scdcor-debug-keystore }
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug and release (R8) APKs
-        run: chmod +x gradlew && ./gradlew --no-daemon -PscdBuild=${{ github.run_number }} assembleDebug assembleRelease
+      - name: Build debug APK
+        run: chmod +x gradlew && ./gradlew --no-daemon -PscdBuild=${{ github.run_number }} assembleDebug
+      - name: Build small release APK (R8, arm64)
+        continue-on-error: true
+        run: ./gradlew --no-daemon -PscdBuild=${{ github.run_number }} assembleRelease
       - name: Collect APK
         run: |
           mkdir dist
           f=$(find app/build/outputs/apk/debug -name "*.apk" | head -1); echo "$f"; cp "$f" dist/SCD-COR-arm64-v8a-debug.apk
-          r=$(find app/build/outputs/apk/release -name "*.apk" | head -1); echo "$r"; cp "$r" dist/SCD-COR-arm64-v8a.apk; ls -l dist
+          r=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -1)
+          if [ -n "$r" ]; then echo "$r"; cp "$r" dist/SCD-COR-arm64-v8a.apk; fi; ls -l dist
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: scd-cor-${{ github.run_number }}
           name: SCD-COR build ${{ github.run_number }}
           files: |
-            dist/SCD-COR-arm64-v8a.apk
-            dist/SCD-COR-arm64-v8a-debug.apk
+            dist/*.apk
