@@ -199,6 +199,8 @@ android.applicationVariants.configureEach {
 }
 
 tasks.register("signReleaseWithRotation") {
+    // SCD-COR has no key-rotation lineage; skip unless the files exist.
+    onlyIf { rootProject.file("signing/rotation-lineage").isFile }
     val apkDir = layout.buildDirectory.dir(if (gpsMockTest) "outputs/apk/debug" else "outputs/apk/release")
     val apksignerJar = android.sdkDirectory.resolve("build-tools/${android.buildToolsVersion}/lib/apksigner.jar")
     val lineage = rootProject.file("signing/rotation-lineage")
