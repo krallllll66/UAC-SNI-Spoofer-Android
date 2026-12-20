@@ -65,7 +65,7 @@ internal class AppUpdateManager(context: Context) {
                 connection.inputStream.bufferedReader().use { it.readText() },
                 resolveInstalledApkVariant(),
             )
-            if (isVersionNewer(release.version, BuildConfig.VERSION_NAME)) {
+            if ((release.version.toIntOrNull() ?: 0) > BuildConfig.SCD_BUILD) {
                 UpdateCheckResult.Available(release)
             } else {
                 UpdateCheckResult.Current
@@ -164,9 +164,9 @@ internal class AppUpdateManager(context: Context) {
     private fun parseRelease(jsonText: String, installedVariant: String): AppRelease {
         val root = JSONObject(jsonText)
         val tagName = root.getString("tag_name")
-        val version = extractVersion(tagName)
-            ?: extractVersion(root.optString("name"))
-            ?: error("The latest release has no readable version")
+        // SCD-COR releases are tagged scd-cor-<build number>.
+        val version = Regex("(\\d+)$").find(tagName.trim())?.value
+            ?: error("The latest release has no readable build number")
         val assets = root.getJSONArray("assets")
         val apkAssets = buildList {
             for (index in 0 until assets.length()) {
@@ -223,9 +223,9 @@ internal class AppUpdateManager(context: Context) {
     }
 
     companion object {
-        internal const val REPOSITORY_URL = "https://github.com/Floxu1/UAC-SNI-Spoofer-Android"
+        internal const val REPOSITORY_URL = "https://github.com/krallllll66/UAC-SNI-Spoofer-Android"
         internal const val RELEASES_URL = "$REPOSITORY_URL/releases"
-        private const val LATEST_RELEASE_API = "https://api.github.com/repos/Floxu1/UAC-SNI-Spoofer-Android/releases/latest"
+        private const val LATEST_RELEASE_API = "https://api.github.com/repos/krallllll66/UAC-SNI-Spoofer-Android/releases/latest"
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private const val PREFERENCES_NAME = "app_update_state"
         private const val KEY_INSTALLED_APK_VARIANT = "installed_apk_variant"

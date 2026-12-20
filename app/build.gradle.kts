@@ -50,6 +50,8 @@ android {
         versionCode = 599
         versionName = "2.1.8-scdcor"
 
+        // CI passes -PscdBuild=<run number>; matches the release tag scd-cor-<n> used by the in-app updater.
+        buildConfigField("int", "SCD_BUILD", (providers.gradleProperty("scdBuild").orNull?.toIntOrNull() ?: 0).toString())
         buildConfigField("boolean", "OPENRUNG_TEST", openRungTest.toString())
         buildConfigField("boolean", "TV_MODE", "false")
         buildConfigField("boolean", "GPS_MOCK_TEST", "false")

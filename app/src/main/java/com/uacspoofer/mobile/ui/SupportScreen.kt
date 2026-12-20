@@ -122,7 +122,7 @@ internal fun SupportScreen(
                 item {
                     SupportLinkCard(
                         title = homeText("GitHub Project", "پروژه ${supportLtr("GitHub")}"),
-                        address = "Floxu1/UAC-SNI-Spoofer-Android",
+                        address = "krallllll66/UAC-SNI-Spoofer-Android",
                         icon = Icons.Outlined.NewReleases,
                         accent = SupportPurple,
                         onClick = { openExternalLink(context, AppUpdateManager.REPOSITORY_URL) },
@@ -394,7 +394,7 @@ internal fun AppUpdateDialog(
                     Spacer(Modifier.height(14.dp))
                     Surface(color = SupportPurple.copy(alpha = 0.10f), shape = RoundedCornerShape(12.dp)) {
                         Text(
-                            "v${BuildConfig.VERSION_NAME}  →  v${release.version}",
+                            "${BuildConfig.VERSION_NAME} (${BuildConfig.SCD_BUILD})  →  build ${release.version}",
                             color = Color(0xFFD7CAFF),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,

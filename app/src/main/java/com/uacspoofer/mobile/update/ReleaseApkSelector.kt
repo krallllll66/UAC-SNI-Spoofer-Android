@@ -101,5 +101,6 @@ internal fun scoreReleaseApk(fileName: String, variant: String): Int {
     if (name.startsWith("uac-")) score += 20
     if (variant == APK_VARIANT_UNIVERSAL && APK_VARIANT_UNIVERSAL in name) score += 15
     if ("android7plus" in name) score -= 5
+    if ("debug" in name) score -= 10 // prefer the small release APK over the debug fallback
     return score
 }
