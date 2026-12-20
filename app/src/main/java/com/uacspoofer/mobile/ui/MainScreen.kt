@@ -1022,6 +1022,16 @@ private fun HomeScreenContent(
                                 Spacer(Modifier.height(6.dp))
                                 GeminiHelpChip(accent = stateColors.accent)
                             }
+                            if (engineMode.isFoxy && state != ConnectionState.DISCONNECTED) {
+                                var foxyFlowVisible by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+                                Spacer(Modifier.height(6.dp))
+                                FoxyLiveFlowButton(
+                                    accent = stateColors.accent,
+                                    modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
+                                    onClick = { foxyFlowVisible = true },
+                                )
+                                FoxyLiveFlowDialog(visible = foxyFlowVisible, onDismissRequest = { foxyFlowVisible = false })
+                            }
                             Spacer(Modifier.height(if (tight) 2.dp else if (compact) 3.dp else 6.dp))
                         }
                     }

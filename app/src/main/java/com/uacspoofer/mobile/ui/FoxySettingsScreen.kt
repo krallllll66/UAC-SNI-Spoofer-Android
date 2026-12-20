@@ -130,6 +130,9 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, tint = UacColors.TextPrimary) }
             Text("Foxy", color = UacColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
+        var flowVisible by remember { mutableStateOf(false) }
+        FoxyLiveFlowButton(accent = UacColors.DisconnectedBlue, onClick = { flowVisible = true })
+        FoxyLiveFlowDialog(visible = flowVisible, onDismissRequest = { flowVisible = false })
         Card {
             Text("حساب", color = UacColors.TextSecondary, fontSize = 12.sp)
             Text(
