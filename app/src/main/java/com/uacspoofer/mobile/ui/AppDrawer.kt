@@ -391,11 +391,10 @@ private fun DrawerHeader(compact: Boolean, engineMode: EngineMode) {
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(
+        androidx.compose.foundation.Image(
             painter = painterResource(R.drawable.ic_uac_drawer_shield),
             contentDescription = null,
-            tint = engineMode.identityAccent(),
-            modifier = Modifier.size(if (compact) 28.dp else 38.dp),
+            modifier = Modifier.size(if (compact) 32.dp else 44.dp),
         )
         Spacer(Modifier.height(if (compact) 4.dp else 9.dp))
         Text(
