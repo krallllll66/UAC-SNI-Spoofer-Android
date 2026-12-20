@@ -39,6 +39,29 @@ object FoxySettings {
         prefs(ctx).edit().putBoolean(UPSTREAM_PROXY_PREF_KEY, enabled).apply()
     }
 
+    /** Manual upstream proxy ("if Mozilla is blocked"). Null unless enabled and valid. */
+    fun manualProxy(ctx: android.content.Context): UpstreamProxyConfig? {
+        if (!upstreamProxyEnabled(ctx)) return null
+        val p = prefs(ctx)
+        val host = p.getString("foxy_proxy_host", "")?.trim().orEmpty()
+        val port = p.getInt("foxy_proxy_port", 0)
+        if (host.isBlank() || port !in 1..65535) return null
+        val type = if (p.getString("foxy_proxy_type", "SOCKS5") == "HTTP") UpstreamProxyConfig.Type.HTTP
+        else UpstreamProxyConfig.Type.SOCKS5
+        return UpstreamProxyConfig(type, host, port)
+    }
+
+    fun manualProxyHost(ctx: android.content.Context): String = prefs(ctx).getString("foxy_proxy_host", "").orEmpty()
+    fun manualProxyPort(ctx: android.content.Context): Int = prefs(ctx).getInt("foxy_proxy_port", 0)
+    fun manualProxyType(ctx: android.content.Context): String = prefs(ctx).getString("foxy_proxy_type", "SOCKS5") ?: "SOCKS5"
+    fun saveManualProxy(ctx: android.content.Context, host: String, port: Int, type: String) {
+        prefs(ctx).edit()
+            .putString("foxy_proxy_host", host.trim())
+            .putInt("foxy_proxy_port", port)
+            .putString("foxy_proxy_type", if (type == "HTTP") "HTTP" else "SOCKS5")
+            .apply()
+    }
+
     /** WARP combination: "off", "auto" (only when direct Foxy fails) or "always". */
     fun warpMode(ctx: android.content.Context): String =
         prefs(ctx).getString("warp_combine_mode", "off")?.takeIf { it in setOf("off", "auto", "always") } ?: "off"

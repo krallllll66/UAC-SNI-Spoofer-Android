@@ -25,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +43,9 @@ import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.engine.foxy.FoxySettings
 import com.uacspoofer.mobile.engine.foxy.FoxyBrowserLogin
 import com.uacspoofer.mobile.engine.foxy.FoxyTunnel
+import com.uacspoofer.mobile.engine.foxy.RELAYER_AUTOMATIC
+import com.uacspoofer.mobile.engine.foxy.RELAYER_CUSTOM
+import com.uacspoofer.mobile.engine.foxy.RELAYER_DIRECT
 import com.uacspoofer.mobile.engine.foxy.GUARDIAN_ENDPOINT_DEFAULT
 import com.uacspoofer.mobile.engine.foxy.GuardianClient
 import com.uacspoofer.mobile.engine.foxy.ServerListClient
@@ -167,10 +171,15 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
                 Text(if (busy) "در حال دریافت…" else "به‌روزرسانی حجم")
             }
         }
+        Text("اگر موزیلا مسدود است", color = UacColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "وقتی خود سرورهای موزیلا (ورود، مجوز، فهرست سرور) یا اتصال به آن‌ها بسته است، از این راه‌ها کمک بگیر.",
+            color = UacColors.TextSecondary, fontSize = 12.sp,
+        )
         Card {
             Text("ترکیب با WARP", color = UacColors.TextSecondary, fontSize = 12.sp)
             Text(
-                "اگر اتصال Foxy محدود شد، ترافیک Foxy از داخل WARP عبور می‌کند. بدون تأثیر بر بقیه روش‌ها.",
+                "ورود، گرفتن مجوز و اتصال Foxy از داخل WARP عبور می‌کنند. «فقط وقتی محدود شد» یعنی اول مستقیم تلاش می‌کند و اگر نشد WARP را بالا می‌آورد. بدون تأثیر بر بقیه روش‌ها.",
                 color = UacColors.TextSecondary, fontSize = 12.sp,
             )
             var warpMode by remember { mutableStateOf(FoxySettings.warpMode(context)) }
@@ -186,9 +195,46 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             }
         }
         Card {
-            Text("تنظیمات اتصال", color = UacColors.TextSecondary, fontSize = 12.sp)
+            Text("سرور رله", color = UacColors.TextSecondary, fontSize = 12.sp)
             Text(
-                "تقسیم هلو TLS نام سرور موزیلا را از فیلتر پنهان می‌کند. فقط روی اتصال بعدی اثر دارد.",
+                "درخواست‌های ورود و مجوز اگر مستقیم نرسیدند، از طریق یک رله می‌روند. خودکار: فهرست رله‌های موزیلا؛ سفارشی: آدرس خودت.",
+                color = UacColors.TextSecondary, fontSize = 12.sp,
+            )
+            var relay by remember { mutableStateOf(FoxySettings.relayerProvider(context)) }
+            var relayUrl by remember { mutableStateOf(FoxySettings.customRelayerUrl(context)) }
+            listOf(
+                RELAYER_AUTOMATIC to "خودکار",
+                RELAYER_DIRECT to "مستقیم (بدون رله)",
+                RELAYER_CUSTOM to "سفارشی",
+            ).forEach { (key, label) ->
+                OutlinedButton(
+                    onClick = {
+                        relay = key
+                        FoxySettings.saveRelayer(context, key, relayUrl)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(label + if (relay == key) "  ✓" else "") }
+            }
+            if (relay == RELAYER_CUSTOM) {
+                OutlinedTextField(
+                    value = relayUrl,
+                    onValueChange = {
+                        relayUrl = it
+                        if (it.isBlank() || FoxySettings.validCustomRelayerUrl(it)) {
+                            FoxySettings.saveRelayer(context, RELAYER_CUSTOM, it)
+                        }
+                    },
+                    singleLine = true,
+                    label = { Text("آدرس رله (https://…)") },
+                    isError = relayUrl.isNotBlank() && !FoxySettings.validCustomRelayerUrl(relayUrl),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        Card {
+            Text("فرگمنت TLS", color = UacColors.TextSecondary, fontSize = 12.sp)
+            Text(
+                "نام سرور موزیلا را از فیلتر پنهان می‌کند؛ برای ورود، مجوز و اتصال اعمال می‌شود. روی اتصال بعدی اثر دارد.",
                 color = UacColors.TextSecondary, fontSize = 12.sp,
             )
             var split by remember { mutableStateOf(FoxySettings.tlsSplitMode(context)) }
@@ -202,6 +248,50 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(label + if (split == mode) "  ✓" else "") }
             }
+        }
+        Card {
+            Text("پروکسی بالادستی", color = UacColors.TextSecondary, fontSize = 12.sp)
+            Text(
+                "ورود و اتصال Foxy را از داخل پروکسی خودت (SOCKS5 یا HTTP) ببر. اگر WARP هم لازم شود، WARP جایگزین آن می‌شود.",
+                color = UacColors.TextSecondary, fontSize = 12.sp,
+            )
+            var proxyOn by remember { mutableStateOf(FoxySettings.upstreamProxyEnabled(context)) }
+            var proxyType by remember { mutableStateOf(FoxySettings.manualProxyType(context)) }
+            var proxyHost by remember { mutableStateOf(FoxySettings.manualProxyHost(context)) }
+            var proxyPort by remember {
+                mutableStateOf(FoxySettings.manualProxyPort(context).takeIf { it > 0 }?.toString().orEmpty())
+            }
+            fun save() {
+                FoxySettings.saveManualProxy(context, proxyHost, proxyPort.toIntOrNull() ?: 0, proxyType)
+            }
+            OutlinedButton(
+                onClick = { proxyOn = !proxyOn; FoxySettings.saveUpstreamProxyEnabled(context, proxyOn) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (proxyOn) "روشن  ✓" else "خاموش") }
+            if (proxyOn) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("SOCKS5", "HTTP").forEach { t ->
+                        OutlinedButton(onClick = { proxyType = t; save() }) { Text(t + if (proxyType == t) " ✓" else "") }
+                    }
+                }
+                OutlinedTextField(
+                    value = proxyHost,
+                    onValueChange = { proxyHost = it; save() },
+                    singleLine = true,
+                    label = { Text("هاست پروکسی") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = proxyPort,
+                    onValueChange = { v -> proxyPort = v.filter { it.isDigit() }.take(5); save() },
+                    singleLine = true,
+                    label = { Text("پورت") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        Card {
+            Text("تنظیمات اتصال", color = UacColors.TextSecondary, fontSize = 12.sp)
             var attempts by remember { mutableStateOf(FoxySettings.edgeAttempts(context)) }
             SettingStepper("تعداد تلاش روی سرورها (بیشتر = شانس بالاتر روی شبکه‌های شلوغ)", attempts, 1, 12) {
                 attempts = it; FoxySettings.saveEdgeAttempts(context, it)

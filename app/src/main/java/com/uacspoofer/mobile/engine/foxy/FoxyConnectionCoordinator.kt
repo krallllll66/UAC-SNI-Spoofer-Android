@@ -82,10 +82,22 @@ class FoxyConnectionCoordinator(
                 .getOrNull() ?: return false
             warpUp = true
             FoxyTunnel.upstreamProxy = UpstreamProxyConfig(UpstreamProxyConfig.Type.SOCKS5, "127.0.0.1", port)
+            // Login / pass / server list must also reach Mozilla through WARP.
+            FoxyControlPlaneHttp.controlProxy = java.net.Proxy(
+                java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", port),
+            )
             AppLogRepository.info(LogSource.FOXY, "Foxy: WARP carrier ready on 127.0.0.1:$port")
             return true
         }
-        FoxyTunnel.upstreamProxy = null
+        FoxyControlPlaneHttp.tlsSplitModeProvider = { FoxySettings.tlsSplitMode(appContext) }
+        val manual = FoxySettings.manualProxy(appContext)
+        FoxyTunnel.upstreamProxy = manual
+        FoxyControlPlaneHttp.controlProxy = manual?.let {
+            java.net.Proxy(
+                if (it.type == UpstreamProxyConfig.Type.HTTP) java.net.Proxy.Type.HTTP else java.net.Proxy.Type.SOCKS,
+                java.net.InetSocketAddress.createUnresolved(it.host, it.port),
+            )
+        }
         if (mode == "always" && !raiseWarp()) error("Foxy: WARP did not come up")
         try {
             FoxyTunnel.start(appContext)
@@ -137,6 +149,7 @@ class FoxyConnectionCoordinator(
         }
         runCatching { FoxyTunnel.stop() }
         FoxyTunnel.upstreamProxy = null
+        FoxyControlPlaneHttp.controlProxy = null
         // The service's stop-all also stops the PoW coordinator that carries WARP.
         warpUp = false
     }

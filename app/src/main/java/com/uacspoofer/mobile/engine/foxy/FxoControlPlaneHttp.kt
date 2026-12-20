@@ -206,9 +206,22 @@ object FoxyControlPlaneHttp {
     @Volatile
     var tlsSplitModeProvider: (() -> FoxySettings.TlsSplitMode)? = null
 
+    /** Proxy for the Mozilla control plane (login, pass, server list): the
+     *  WARP carrier or a manual upstream proxy. Null = direct. */
+    @Volatile
+    var controlProxy: java.net.Proxy? = null
+
+    private val controlProxySelector = object : java.net.ProxySelector() {
+        override fun select(uri: java.net.URI?): List<java.net.Proxy> =
+            listOf(controlProxy ?: java.net.Proxy.NO_PROXY)
+
+        override fun connectFailed(uri: java.net.URI?, sa: java.net.SocketAddress?, ioe: java.io.IOException?) = Unit
+    }
+
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .proxySelector(controlProxySelector)
             .addInterceptor(relayerInterceptor)
             .cookieJar(cookieJar)
             .socketFactory(ProtectingSocketFactory())
