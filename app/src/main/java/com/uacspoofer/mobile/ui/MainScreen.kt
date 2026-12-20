@@ -1018,9 +1018,9 @@ private fun HomeScreenContent(
                                 compact = compact,
                                 modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
                             )
-                            if (engineMode.isDirect && state == ConnectionState.CONNECTED) {
+                            if (state == ConnectionState.CONNECTED) {
                                 Spacer(Modifier.height(6.dp))
-                                GeminiHelpChip(accent = stateColors.accent)
+                                GeminiHelpChip(accent = stateColors.accent, engineMode = engineMode)
                             }
                             if (engineMode.isFoxy && state != ConnectionState.DISCONNECTED) {
                                 var foxyFlowVisible by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
@@ -1299,17 +1299,28 @@ private fun ShortHomePreview() {
 
 /** One tap: moves the Direct exit to a Gemini-friendly Psiphon (US) exit. Slightly slower. */
 @androidx.compose.runtime.Composable
-private fun GeminiHelpChip(accent: androidx.compose.ui.graphics.Color) {
+private fun GeminiHelpChip(
+    accent: androidx.compose.ui.graphics.Color,
+    engineMode: com.uacspoofer.mobile.engine.EngineMode,
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val isPersian = LocalHomePersian.current
     androidx.compose.material3.TextButton(onClick = {
-        VpnController.selectDirectProvider(context, com.uacspoofer.mobile.engine.direct.DirectExitProvider.PSIPHON)
-        VpnController.selectDirectExit(context, "US")
-        android.widget.Toast.makeText(
-            context,
-            if (isPersian) "خروجی برای جمینای عوض شد (کمی کندتر)" else "Exit switched for Gemini (a bit slower)",
-            android.widget.Toast.LENGTH_LONG,
-        ).show()
+        val message = when {
+            engineMode.isDirect -> {
+                VpnController.selectDirectProvider(context, com.uacspoofer.mobile.engine.direct.DirectExitProvider.PSIPHON)
+                VpnController.selectDirectExit(context, "US")
+                if (isPersian) "خروجی برای جمینای عوض شد (کمی کندتر)" else "Exit switched for Gemini (a bit slower)"
+            }
+            engineMode.isFoxy -> {
+                com.uacspoofer.mobile.engine.foxy.FoxySettings.saveSelectedCountryCode(context, "US")
+                if (isPersian) "کشور Foxy روی آمریکا تنظیم شد؛ یک بار قطع و دوباره وصل کن"
+                else "Foxy country set to the US; disconnect and reconnect once"
+            }
+            else -> if (isPersian) "در این روش خروجی قابل تغییر نیست؛ برای جمینای روش Direct یا Foxy (آمریکا) را انتخاب کن"
+            else "This method can't change its exit; use Direct or Foxy (US) for Gemini"
+        }
+        android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
     }) {
         Text(
             homeText("Gemini won't open? Tap here", "جمینای باز نمی‌شه؟ اینجا بزن"),
