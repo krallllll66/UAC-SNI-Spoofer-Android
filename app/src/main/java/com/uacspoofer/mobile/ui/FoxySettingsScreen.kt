@@ -95,7 +95,7 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             val e = GuardianClient().fetchUserInfo(GUARDIAN_ENDPOINT_DEFAULT, auth.accessToken)
             buildString {
                 if (e.uid.isNotBlank()) append("شناسه حساب: ").append(e.uid.take(12)).append("…\n")
-                append(if (e.subscribed) "اشتراک: فعال" else "اشتراک: غیرفعال")
+                append(if (e.subscribed) "حساب: فعال (اشتراک)" else if (e.limitedBandwidth) "حساب: فعال (پلن رایگان، حجم محدود)" else "حساب: فعال")
                 if (e.limitedBandwidth) append("\nسقف: ").append(e.maxBytes?.let(::formatBytes) ?: "نامشخص")
                 e.quotaRemaining?.let { append("\nباقی‌مانده: ").append(formatBytes(it)) }
                 if (!e.limitedBandwidth) append("\nبدون محدودیت حجم")
