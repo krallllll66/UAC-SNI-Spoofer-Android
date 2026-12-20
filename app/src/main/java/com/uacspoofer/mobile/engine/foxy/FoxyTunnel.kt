@@ -137,7 +137,7 @@ object FoxyTunnel {
         FoxyStatusStore.begin()
         try {
             startInner(context)
-            FoxyStatusStore.done()
+            // The coordinator marks the last stage (VPN interface) done.
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Throwable) {
@@ -164,13 +164,14 @@ object FoxyTunnel {
         UpstreamTrust.init(context)
         ConnectionLog.record("Foxy: starting — refreshing FxA session…")
         FoxyStatusStore.step(0, "Checking Firefox account")
-        val pass = mintPass(context)
+        val pass = mintPass(context, report = true)
         proxyPass = pass
         ConnectionLog.record("Foxy: pass acquired (lifetime noted)")
-        FoxyStatusStore.step(2, "Choosing country")
+        FoxyStatusStore.step(2, "Fetching server list")
 
         val countries = ServerListClient(context)
             .fetchCountries()
+        FoxyStatusStore.step(3, "Choosing country")
         val chosen = FoxySettings.selectedCountryCode(context) ?: run {
             ConnectionLog.record("Foxy: Automatic — measuring country TCP latency…")
             val measured = FoxyCountryPing.measure(countries.filterNot { it.code.equals("REC", true) })
@@ -188,7 +189,7 @@ object FoxyTunnel {
         val chosenName = countries.firstOrNull { it.code.equals(chosen, true) }?.name ?: chosen
         FoxyStatusStore.setCountryCode(chosen)
         FoxyStatusStore.setCountry(countryCodeToEmojiFlag(chosen) + " " + chosenName)
-        FoxyStatusStore.step(3, "Connecting to $chosenName")
+        FoxyStatusStore.step(4, "Connecting to $chosenName")
         // The redial loops walk this same list later.
         dialCandidates = candidates
 
@@ -197,7 +198,7 @@ object FoxyTunnel {
             // actually connects (the first candidate is often one this ISP
             // cannot reach at all), and carry the last failure upward when
             // none does.
-            val s = dialUpstream(context, pass)
+            val s = dialUpstream(context, pass, report = true)
             session = s
 
             val srv = LocalSocks5Server(
@@ -224,7 +225,7 @@ object FoxyTunnel {
             ) {
                 onUpstreamUnhealthy()
             }
-            FoxyStatusStore.step(4, "Starting local tunnel")
+            FoxyStatusStore.step(5, "Starting local tunnel")
             srv.start()
             socks = srv
             startWatchdog()
@@ -279,7 +280,7 @@ object FoxyTunnel {
      * request stack (OkHttp → socket factory → TLS) wraps the real reason
      * (refused/reset/DNS/alert) in layers that e.message alone loses.
      */
-    private suspend fun mintPass(context: Context): ProxyPass {
+    private suspend fun mintPass(context: Context, report: Boolean = false): ProxyPass {
         val auth = try {
             ensureAccessToken(context)
         } catch (idc: CancellationException) {
@@ -288,6 +289,7 @@ object FoxyTunnel {
             ConnectionLog.record("Foxy: FxA session refresh failed — " + causeChain(e))
             throw e
         }
+        if (report) FoxyStatusStore.step(1, "Getting connection pass")
         ConnectionLog.record("Foxy: fetching connection pass…")
         val guardian = GuardianClient()
         return try {
@@ -326,13 +328,14 @@ object FoxyTunnel {
      * candidate list, resolve each edge address, connect over H2 with the
      * freshly minted pass. Throws the LAST failure when every candidate failed.
      */
-    private suspend fun dialUpstream(context: Context, pass: ProxyPass): UpstreamSession {
-        val list = dialCandidates ?: error("Foxy: no dial candidates")
+    private suspend fun dialUpstream(context: Context, pass: ProxyPass, report: Boolean = false): UpstreamSession {
+        val list = (dialCandidates ?: error("Foxy: no dial candidates")).take(FoxySettings.edgeAttempts(context))
         var lastErr: Exception? = null
         for (cand in list) {
             try {
                 val edge = EdgeAddressResolver.resolve(cand.host, listOf("1.1.1.1", "8.8.8.8"))
                 ConnectionLog.record("Foxy: dialing ${cand.host}:${cand.port}")
+                if (report) FoxyStatusStore.step(4, "Connecting to ${cand.host} (${list.indexOf(cand) + 1}/${list.size})")
                 val s = H2UpstreamSession(
                     upstreamHost = cand.host,
                     upstreamPort = cand.port,

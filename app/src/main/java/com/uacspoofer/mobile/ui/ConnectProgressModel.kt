@@ -99,9 +99,11 @@ object ConnectProgressModel {
     private val foxyLabels = listOf(
         Triple("account", "Account", "حساب"),
         Triple("pass", "Pass", "مجوز"),
+        Triple("list", "Servers", "فهرست سرور"),
         Triple("country", "Country", "کشور"),
-        Triple("server", "Server", "سرور"),
-        Triple("tunnel", "Tunnel", "تونل"),
+        Triple("server", "Link", "اتصال به سرور"),
+        Triple("tunnel", "Tunnel", "تونل محلی"),
+        Triple("vpn", "VPN", "رابط VPN"),
     )
 
     /** Foxy engine steps from [com.uacspoofer.mobile.engine.foxy.FoxyStatusStore]. */

@@ -2555,8 +2555,10 @@ private fun FeatureDivider() {
 private fun foxyDetailFa(index: Int, detail: String): String = when (index) {
     0 -> "بررسی حساب Firefox"
     1 -> "دریافت مجوز اتصال"
-    2 -> "انتخاب کشور"
-    3 -> detail.ifBlank { "اتصال به سرور" }
-    4 -> "راه‌اندازی تونل محلی"
+    2 -> "دریافت فهرست سرورها"
+    3 -> "انتخاب کشور"
+    4 -> detail.ifBlank { "اتصال به سرور" }
+    5 -> "راه‌اندازی تونل محلی"
+    6 -> "ساخت رابط VPN"
     else -> detail.ifBlank { "در حال اتصال…" }
 }

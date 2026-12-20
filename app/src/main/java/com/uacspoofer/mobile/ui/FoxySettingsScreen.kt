@@ -98,7 +98,7 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
                 append(if (e.subscribed) "حساب: فعال (اشتراک)" else if (e.limitedBandwidth) "حساب: فعال (پلن رایگان، حجم محدود)" else "حساب: فعال")
                 if (e.limitedBandwidth) append("\nسقف: ").append(e.maxBytes?.let(::formatBytes) ?: "نامشخص")
                 e.quotaRemaining?.let { append("\nباقی‌مانده: ").append(formatBytes(it)) }
-                if (!e.limitedBandwidth) append("\nبدون محدودیت حجم")
+                if (!e.limitedBandwidth && e.quotaRemaining == null) append("\nحجم باقی‌مانده هنوز از سرور نیامده")
             }
         }.getOrElse { "دریافت حجم ناموفق: ${it.message.orEmpty()}" }
         busy = false
@@ -186,6 +186,32 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             }
         }
         Card {
+            Text("تنظیمات اتصال", color = UacColors.TextSecondary, fontSize = 12.sp)
+            Text(
+                "تقسیم هلو TLS نام سرور موزیلا را از فیلتر پنهان می‌کند. فقط روی اتصال بعدی اثر دارد.",
+                color = UacColors.TextSecondary, fontSize = 12.sp,
+            )
+            var split by remember { mutableStateOf(FoxySettings.tlsSplitMode(context)) }
+            listOf(
+                FoxySettings.TlsSplitMode.OFF to "خاموش",
+                FoxySettings.TlsSplitMode.FIRST_BYTE to "فقط بایت اول",
+                FoxySettings.TlsSplitMode.SNI to "تقسیم SNI (بهترین)",
+            ).forEach { (mode, label) ->
+                OutlinedButton(
+                    onClick = { split = mode; FoxySettings.saveTlsSplitMode(context, mode) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(label + if (split == mode) "  ✓" else "") }
+            }
+            var attempts by remember { mutableStateOf(FoxySettings.edgeAttempts(context)) }
+            SettingStepper("تعداد تلاش روی سرورها (بیشتر = شانس بالاتر روی شبکه‌های شلوغ)", attempts, 1, 12) {
+                attempts = it; FoxySettings.saveEdgeAttempts(context, it)
+            }
+            var streams by remember { mutableStateOf(FoxySettings.multiplexStreams(context)) }
+            SettingStepper("تعداد استریم همزمان روی هر سرور", streams, 1, 64) {
+                streams = it; FoxySettings.saveMultiplexStreams(context, it)
+            }
+        }
+        Card {
             Text("کشور خروجی", color = UacColors.TextSecondary, fontSize = 12.sp)
             val items = listOf<VpnCountry?>(null) + countries
             items.forEach { c ->
@@ -204,6 +230,19 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             if (countries.isEmpty()) Text("فهرست کشورها بعد از ورود و اتصال اینترنت بارگذاری می‌شود.", color = UacColors.TextSecondary, fontSize = 12.sp)
         }
         if (message.isNotEmpty()) Text(message, color = UacColors.TextSecondary, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun SettingStepper(label: String, value: Int, min: Int, max: Int, onChange: (Int) -> Unit) {
+    Text(label, color = UacColors.TextPrimary, fontSize = 13.sp)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutlinedButton(enabled = value > min, onClick = { onChange((value - 1).coerceAtLeast(min)) }) { Text("−") }
+        Text(value.toString(), color = UacColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        OutlinedButton(enabled = value < max, onClick = { onChange((value + 1).coerceAtMost(max)) }) { Text("+") }
     }
 }
 

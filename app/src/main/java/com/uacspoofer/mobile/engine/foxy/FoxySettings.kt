@@ -52,6 +52,12 @@ object FoxySettings {
         prefs(ctx).edit().putInt(MTU_PREF_KEY, mtu.coerceIn(1280, 1500)).apply()
     }
 
+    /** How many server candidates the dial walks before giving up. */
+    fun edgeAttempts(ctx: android.content.Context): Int = prefs(ctx).getInt("foxy_edge_attempts", 6).coerceIn(1, 12)
+    fun saveEdgeAttempts(ctx: android.content.Context, attempts: Int) {
+        prefs(ctx).edit().putInt("foxy_edge_attempts", attempts.coerceIn(1, 12)).apply()
+    }
+
     fun multiplexStreams(ctx: android.content.Context): Int = prefs(ctx).getInt(MULTIPLEX_PREF_KEY, 32).coerceIn(1, 64)
     fun saveMultiplexStreams(ctx: android.content.Context, streams: Int) {
         prefs(ctx).edit().putInt(MULTIPLEX_PREF_KEY, streams.coerceIn(1, 64)).apply()

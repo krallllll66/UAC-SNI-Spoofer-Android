@@ -99,9 +99,11 @@ class FoxyConnectionCoordinator(
             FoxyTunnel.start(appContext)
         }
         if (settings.connectionMode == CONNECTION_MODE_PROXY) {
+            FoxyStatusStore.done()
             AppLogRepository.info(LogSource.FOXY, "Foxy ready · Proxy SOCKS 127.0.0.1:${FoxyTunnel.SOCKS_PORT}")
             return
         }
+        FoxyStatusStore.step(6, "Building VPN interface")
         val mtu = settings.tunMtu.coerceIn(1280, 1500)
         val tun = checkNotNull(establishTun(settings)) { "Android could not establish the VPN interface" }
         tunDescriptor = tun
@@ -113,11 +115,13 @@ class FoxyConnectionCoordinator(
                 "foxy/hev.yml" to FoxyTunRelayConfig.yaml(mtu, FoxyTunnel.SOCKS_PORT, settings.tunAddress)
             }
         } catch (error: Throwable) {
+            FoxyStatusStore.fail(("VPN: " + (error.message ?: error.javaClass.simpleName)).take(110))
             tunDescriptor = null
             runCatching { tun.close() }
             runCatching { FoxyTunnel.stop() }
             throw error
         }
+        FoxyStatusStore.done()
         AppLogRepository.info(LogSource.FOXY, "Foxy ready · Tunnel VPN through Foxy")
     }
 
