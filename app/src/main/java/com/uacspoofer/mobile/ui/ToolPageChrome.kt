@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.isSpecified
@@ -62,16 +63,40 @@ internal fun ToolPageBackground(
                 ),
             ),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(accent.copy(alpha = 0.075f), Color.Transparent),
-                        radius = 760f,
+        val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
+        if (pal.neon) {
+            // Soft colored light behind the page so translucent cards read as frosted glass.
+            Box(
+                modifier = Modifier.fillMaxSize().drawBehind {
+                    val w = size.width
+                    val h = size.height
+                    fun blob(color: Color, cx: Float, cy: Float, r: Float, a: Float) = drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(color.copy(alpha = a), Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(cx, cy),
+                            radius = r,
+                        ),
+                        radius = r,
+                        center = androidx.compose.ui.geometry.Offset(cx, cy),
+                    )
+                    blob(pal.neonCyan, w * 0.05f, h * 0.10f, w * 0.85f, 0.42f)
+                    blob(pal.neonViolet, w * 0.98f, h * 0.38f, w * 0.90f, 0.40f)
+                    blob(pal.neonCyan, w * 0.15f, h * 0.70f, w * 0.80f, 0.30f)
+                    blob(pal.neonViolet, w * 0.85f, h * 0.95f, w * 0.75f, 0.30f)
+                },
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(accent.copy(alpha = 0.075f), Color.Transparent),
+                            radius = 760f,
+                        ),
                     ),
-                ),
-        )
+            )
+        }
         content()
     }
 }

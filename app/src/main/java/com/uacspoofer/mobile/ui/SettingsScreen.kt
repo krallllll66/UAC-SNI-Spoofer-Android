@@ -1485,9 +1485,9 @@ private fun SettingsGroup(
                     if (glass) {
                         Brush.linearGradient(
                             listOf(
-                                violet.copy(alpha = 0.16f),
-                                Color(0x30FFFFFF).copy(alpha = 0.07f),
-                                cyan.copy(alpha = 0.12f),
+                                Color.White.copy(alpha = 0.17f),
+                                Color.White.copy(alpha = 0.06f),
+                                cyan.copy(alpha = 0.10f),
                             ),
                         )
                     } else {
@@ -1496,7 +1496,7 @@ private fun SettingsGroup(
                 )
                 .border(
                     1.dp,
-                    if (glass) Brush.linearGradient(listOf(cyan.copy(alpha = 0.65f), violet.copy(alpha = 0.55f)))
+                    if (glass) Brush.linearGradient(listOf(Color.White.copy(alpha = 0.55f), cyan.copy(alpha = 0.45f), violet.copy(alpha = 0.55f)))
                     else Brush.linearGradient(listOf(UacColors.Divider, UacColors.Divider)),
                     SettingsGroupShape,
                 )
