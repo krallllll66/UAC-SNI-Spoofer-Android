@@ -62,7 +62,20 @@ android {
         }
     }
 
+    // Stable SCD-COR key from CI secrets (SCD_KS_FILE / SCD_KS_PASS): updates then install over older builds.
+    val scdKsFile = System.getenv("SCD_KS_FILE")?.takeIf { it.isNotBlank() }?.let { File(it) }
+    val scdKsPass = System.getenv("SCD_KS_PASS")?.takeIf { it.isNotBlank() }
+    val scdSigningAvailable = scdKsFile != null && scdKsFile.isFile && scdKsPass != null
+
     signingConfigs {
+        if (scdSigningAvailable) {
+            create("scd") {
+                storeFile = scdKsFile
+                storePassword = scdKsPass
+                keyAlias = "scdcor"
+                keyPassword = scdKsPass
+            }
+        }
         if (releaseSigningAvailable) {
             create("release") {
                 // AGP 8.7 has no lineage field. This pre-signs with the original key.
@@ -87,6 +100,8 @@ android {
             }
             if (releaseSigningAvailable) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (scdSigningAvailable) {
+                signingConfig = signingConfigs.getByName("scd")
             }
         }
         release {
@@ -94,7 +109,7 @@ android {
             ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.findByName("scd") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

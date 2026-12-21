@@ -100,9 +100,12 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             buildString {
                 if (e.uid.isNotBlank()) append("شناسه حساب: ").append(e.uid.take(12)).append("…\n")
                 append(if (e.subscribed) "حساب: فعال (اشتراک)" else if (e.limitedBandwidth) "حساب: فعال (پلن رایگان، حجم محدود)" else "حساب: فعال")
-                if (e.limitedBandwidth) append("\nسقف: ").append(e.maxBytes?.let(::formatBytes) ?: "نامشخص")
-                e.quotaRemaining?.let { append("\nباقی‌مانده: ").append(formatBytes(it)) }
-                if (!e.limitedBandwidth && e.quotaRemaining == null) append("\nحجم باقی‌مانده هنوز از سرور نیامده")
+                if (e.limitedBandwidth) {
+                    append("\nسقف: ").append(e.maxBytes?.let(::formatBytes) ?: "نامشخص")
+                    e.quotaRemaining?.let { append("\nباقی‌مانده: ").append(formatBytes(it)) }
+                } else {
+                    append("\nحجم: نامحدود")
+                }
             }
         }.getOrElse { "دریافت حجم ناموفق: ${it.message.orEmpty()}" }
         busy = false

@@ -20,6 +20,18 @@ jobs:
         uses: actions/cache@v4
         with: { path: ~/.android/debug.keystore, key: scdcor-debug-keystore }
       - uses: gradle/actions/setup-gradle@v4
+      - name: Stable signing key (from secrets)
+        env:
+          SCD_KS_B64: ${{ secrets.SCD_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$SCD_KS_B64" ]; then
+            echo "$SCD_KS_B64" | base64 -d > "$RUNNER_TEMP/scd.jks"
+            echo "SCD_KS_FILE=$RUNNER_TEMP/scd.jks" >> "$GITHUB_ENV"
+            echo "SCD_KS_PASS=${{ secrets.SCD_KS_PASS }}" >> "$GITHUB_ENV"
+            echo "Using the stable SCD-COR key"
+          else
+            echo "No signing secrets; falling back to a random debug key"
+          fi
       - name: Build debug APK
         run: chmod +x gradlew && ./gradlew --no-daemon -PscdBuild=${{ github.run_number }} assembleDebug
       - name: Build small release APK (R8, arm64)
