@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -308,22 +309,46 @@ internal fun FoxySettingsScreen(onBack: () -> Unit) {
             }
         }
         Card {
-            Text("کشور خروجی", color = UacColors.TextSecondary, fontSize = 12.sp)
-            val items = listOf<VpnCountry?>(null) + countries
-            items.forEach { c ->
-                val code = c?.code
-                val on = selected == code
-                OutlinedButton(
-                    onClick = { selected = code; FoxySettings.saveSelectedCountryCode(context, code) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        (if (c == null) "خودکار (سریع‌ترین)" else "${countryCodeToEmojiFlag(c.code)} ${c.name}") +
-                            if (on) "  ✓" else "",
-                    )
+            var countryOpen by remember { mutableStateOf(false) }
+            val currentLabel = countries.firstOrNull { it.code == selected }
+                ?.let { "${countryCodeToEmojiFlag(it.code)} ${it.name}" }
+                ?: if (selected == null) "خودکار (سریع‌ترین)" else selected.orEmpty()
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { countryOpen = !countryOpen },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("کشور خروجی", color = UacColors.TextSecondary, fontSize = 12.sp)
+                    Text(currentLabel, color = UacColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Text(if (countryOpen) "▴" else "▾", color = UacColors.TextPrimary, fontSize = 20.sp)
+            }
+            androidx.compose.animation.AnimatedVisibility(visible = countryOpen) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val items = listOf<VpnCountry?>(null) + countries
+                    items.forEach { c ->
+                        val code = c?.code
+                        val on = selected == code
+                        OutlinedButton(
+                            onClick = {
+                                selected = code
+                                FoxySettings.saveSelectedCountryCode(context, code)
+                                countryOpen = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                (if (c == null) "خودکار (سریع‌ترین)" else "${countryCodeToEmojiFlag(c.code)} ${c.name}") +
+                                    if (on) "  ✓" else "",
+                            )
+                        }
+                    }
+                    if (countries.isEmpty()) Text("فهرست کشورها بعد از ورود و اتصال اینترنت بارگذاری می‌شود.", color = UacColors.TextSecondary, fontSize = 12.sp)
                 }
             }
-            if (countries.isEmpty()) Text("فهرست کشورها بعد از ورود و اتصال اینترنت بارگذاری می‌شود.", color = UacColors.TextSecondary, fontSize = 12.sp)
         }
         if (message.isNotEmpty()) Text(message, color = UacColors.TextSecondary, fontSize = 12.sp)
     }
