@@ -161,7 +161,7 @@ internal fun SniSearch(
     Row(Modifier.fillMaxWidth().padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
         BasicTextField(
             value = query, onValueChange = onQuery, singleLine = true,
-            modifier = Modifier.weight(1f).clip(shape).background(UacColors.Surface)
+            modifier = Modifier.weight(1f).clip(shape).glassPanel(shape, UacColors.Surface, Color.Transparent, 0.dp)
                 .border(1.dp, if (focused) scannerAccent else UacColors.Divider, shape)
                 .onFocusChanged {
                     if (it.isFocused && !focused) onFocus()
@@ -200,7 +200,7 @@ internal fun SniSearch(
             val short = homeText("Standard", "فهرست اصلی")
             val full = homeText("Full list", "فهرست کامل")
             Box {
-                Row(Modifier.clip(shape).background(UacColors.Surface)
+                Row(Modifier.clip(shape).glassPanel(shape, UacColors.Surface, Color.Transparent, 0.dp)
                     .border(1.dp, UacColors.Divider, shape)
                     .clickable(enabled = canChangeList, role = Role.Button) { focus.clearFocus(); expanded = true }
                     .heightIn(min = 48.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {

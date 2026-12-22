@@ -208,16 +208,22 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 }
 
 internal val ToolCardShape = RoundedCornerShape(20.dp)
+private val GlassToolCardBrush = Brush.linearGradient(
+    listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.06f), Color(0xFF3BD0E3).copy(alpha = 0.10f)),
+)
 private val DefaultToolCardBrush = Brush.linearGradient(listOf(Color(0xE6142231), Color(0xD90B1724)))
 internal val ToolCardBrush: Brush
     get() {
         val custom = UacColors.SurfaceOverride
+        if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+            return GlassToolCardBrush
+        }
         return if (custom.isSpecified) SolidColor(custom) else DefaultToolCardBrush
     }
 
 /** Our Glass theme page art: faint violet/cyan glow and the big S logo behind frosted cards. */
 @Composable
-internal fun BoxScope.GlassBackdropLayers() {
+internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.22f) {
     val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
     Box(
         modifier = Modifier.fillMaxSize().drawBehind {
@@ -241,7 +247,7 @@ internal fun BoxScope.GlassBackdropLayers() {
             .align(Alignment.Center)
             .fillMaxWidth()
             .aspectRatio(1f)
-            .graphicsLayer { scaleX = 1.3f; scaleY = 1.3f; alpha = 0.22f },
+            .graphicsLayer { scaleX = 1.3f; scaleY = 1.3f; alpha = logoAlpha },
     )
 }
 

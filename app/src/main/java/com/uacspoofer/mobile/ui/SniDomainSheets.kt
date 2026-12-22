@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.engine.sni.SniRow
@@ -63,7 +64,7 @@ private fun ScanMetric(label: String, value: String) {
 
 @Composable
 private fun SniSampleDetails(sample: SniSample, heading: String?) {
-    Column(Modifier.fillMaxWidth().background(UacColors.Surface, RoundedCornerShape(16.dp))
+    Column(Modifier.fillMaxWidth().glassPanel(RoundedCornerShape(16.dp), UacColors.Surface, Color.Transparent, 0.dp)
         .padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (heading != null) {
             Text(heading, color = scannerAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
