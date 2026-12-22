@@ -169,6 +169,21 @@ object PowCoreConfig {
         }
     }
 
+    /** Short method name shown in the connection report. */
+    fun attemptLabel(protocol: String, plan: PowOuterPlan): String =
+        if (protocol == "masque") {
+            when (plan.masqueTransport) {
+                "h2" -> "MASQUE · H2"
+                "h3" -> "MASQUE · H3"
+                NATIVE_H3_OVER_H2 -> H3_NEW_METHOD_LABEL
+                NATIVE_H3_SCOUT -> "H3 Scout"
+                NATIVE_XHOPE -> "XHope"
+                else -> "MASQUE"
+            }
+        } else {
+            outerLabel(protocol)
+        }
+
     fun outerLabel(protocol: String): String = when (protocol) {
         "masque" -> "MASQUE"
         "wireguard" -> "WireGuard"

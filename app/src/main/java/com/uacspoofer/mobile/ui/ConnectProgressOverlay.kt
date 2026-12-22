@@ -87,6 +87,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.uacspoofer.mobile.R
 import com.uacspoofer.mobile.auto.AutoBootstrapStore
 import com.uacspoofer.mobile.core.ConnectionState
+import com.uacspoofer.mobile.engine.pow.PowAttemptState
+import com.uacspoofer.mobile.engine.pow.PowAttemptStore
 import com.uacspoofer.mobile.engine.pow.PowPhase
 import com.uacspoofer.mobile.engine.pow.PowStatusStore
 import com.uacspoofer.mobile.engine.direct.DirectPhase
@@ -446,6 +448,9 @@ internal fun ConnectProgressOverlay(
                 }
             } else {
                 GenericBar(accent, done = mode != OverlayMode.CONNECTING)
+            }
+            if (engine == ConnectOverlayEngine.POW) {
+                PowAttemptRow(font)
             }
             Spacer(Modifier.height(6.dp))
             Text(
@@ -832,6 +837,64 @@ private fun PulseDot(color: Color, pulsing: Boolean) {
             )
         }
         Box(Modifier.size(8.dp).background(color, CircleShape))
+    }
+}
+
+/** One ringed chip per connection method being tried: grey waiting, spinning trying, green done, red failed. */
+@Composable
+private fun PowAttemptRow(font: FontFamily?) {
+    val attempts by PowAttemptStore.attempts.collectAsStateWithLifecycle()
+    if (attempts.isEmpty()) return
+    Spacer(Modifier.height(9.dp))
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.Top,
+    ) {
+        attempts.forEach { attempt ->
+            val ringColor = when (attempt.state) {
+                PowAttemptState.PENDING -> Color(0xFF52606F)
+                PowAttemptState.RUNNING -> UacColors.ConnectingCyan
+                PowAttemptState.FAILED -> UacColors.ErrorRed
+                PowAttemptState.DONE -> UacColors.ConnectedGreen
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+                    if (attempt.state == PowAttemptState.RUNNING) {
+                        val t = rememberInfiniteTransition(label = "attemptSpin")
+                        val angle by t.animateFloat(
+                            0f, 360f,
+                            infiniteRepeatable(tween(900, easing = androidx.compose.animation.core.LinearEasing)),
+                            label = "attemptSpinA",
+                        )
+                        Box(
+                            Modifier.size(30.dp).rotate(angle).border(
+                                2.5.dp,
+                                Brush.sweepGradient(listOf(Color.Transparent, ringColor, ringColor)),
+                                CircleShape,
+                            ),
+                        )
+                    } else {
+                        Box(
+                            Modifier.size(30.dp)
+                                .background(ringColor.copy(alpha = if (attempt.state == PowAttemptState.PENDING) 0f else 0.14f), CircleShape)
+                                .border(2.dp, ringColor, CircleShape),
+                        )
+                    }
+                    when (attempt.state) {
+                        PowAttemptState.DONE -> Text("✓", color = ringColor, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        PowAttemptState.FAILED -> Text("✕", color = ringColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        else -> Unit
+                    }
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    homeLtr(attempt.label),
+                    color = if (attempt.state == PowAttemptState.PENDING) UacColors.TextSecondary else ringColor,
+                    fontSize = 10.sp, fontFamily = font, maxLines = 1,
+                )
+            }
+        }
     }
 }
 

@@ -159,3 +159,25 @@ object PowStatusStore {
         mutableStatus.value = PowUiStatus.Idle
     }
 }
+
+enum class PowAttemptState { PENDING, RUNNING, FAILED, DONE }
+
+data class PowAttempt(val label: String, val state: PowAttemptState)
+
+/** Connection methods tried one after another, so the report can ring each one. */
+object PowAttemptStore {
+    private val flow = MutableStateFlow<List<PowAttempt>>(emptyList())
+    val attempts: StateFlow<List<PowAttempt>> = flow.asStateFlow()
+
+    fun begin(labels: List<String>) {
+        flow.value = labels.map { PowAttempt(it, PowAttemptState.PENDING) }
+    }
+
+    fun mark(label: String, state: PowAttemptState) {
+        flow.update { list -> list.map { if (it.label == label) it.copy(state = state) else it } }
+    }
+
+    fun clear() {
+        flow.value = emptyList()
+    }
+}

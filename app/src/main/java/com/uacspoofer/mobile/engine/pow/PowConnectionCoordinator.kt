@@ -870,10 +870,15 @@ class PowConnectionCoordinator(
                     when (currentSettings.exitMode) { PowEngineSettings.EXIT_WARP -> "WARP only"; PowEngineSettings.EXIT_PSIPHON -> "Psiphon only"; else -> "Psiphon chain" },
             )
         }
+        if (!silent) {
+            PowAttemptStore.begin(ordered.map { PowCoreConfig.attemptLabel(it, plan) })
+        }
         for ((offset, protocol) in ordered.withIndex()) {
             coroutineContext.ensureActive()
             if (stopRequested.get()) return null
             val label = PowCoreConfig.outerLabel(protocol)
+            val attemptName = PowCoreConfig.attemptLabel(protocol, plan)
+            if (!silent) PowAttemptStore.mark(attemptName, PowAttemptState.RUNNING)
             val scansCarriedH3 = protocol == "masque" && plan.masqueTransport == PowCoreConfig.NATIVE_H3_OVER_H2
             val attemptScan = if (!scansCarriedH3 && !retune && offset == 0 && protocol == "masque") {
                 PowCoreConfig.SCAN_THOROUGH
@@ -939,6 +944,7 @@ class PowConnectionCoordinator(
                     LogSource.POW,
                     "$label could not be prepared: ${AetherNative.lastError()}",
                 )
+                if (!silent) PowAttemptStore.mark(attemptName, PowAttemptState.FAILED)
                 if (!stopOuterLeg()) return null
                 continue
             }
@@ -990,11 +996,13 @@ class PowConnectionCoordinator(
                 wonIp = PowCoreConfig.ipScanFor(currentSettings, plan, protocol)
                 outerCommitted = true
                 AppLogRepository.success(LogSource.POW, "$label is carrying the outer leg")
+                if (!silent) PowAttemptStore.mark(attemptName, PowAttemptState.DONE)
                 return label
             }
             if (stopRequested.get()) return null
             val waitedMs = SystemClock.elapsedRealtime() - scanStartedAtMs
             AppLogRepository.warning(LogSource.POW, "$label did not come up after ${waitedMs}ms ($timeBudget)")
+            if (!silent) PowAttemptStore.mark(attemptName, PowAttemptState.FAILED)
             if (!stopOuterLeg()) return null
             if (protocol == "masque") {
                 AppLogRepository.warning(
