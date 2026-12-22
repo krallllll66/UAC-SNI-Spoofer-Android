@@ -1474,7 +1474,7 @@ private fun SettingsGroup(
             lineHeight = 23.sp,
             modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp).semantics { heading() },
         )
-        val glass = UacThemeState.palette.neon
+        val glass = UacThemeState.theme == AppTheme.GLASS
         val cyan = UacThemeState.palette.neonCyan
         val violet = UacThemeState.palette.neonViolet
         Column(

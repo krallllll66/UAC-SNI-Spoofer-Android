@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +33,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.isSpecified
@@ -64,26 +66,31 @@ internal fun ToolPageBackground(
             ),
     ) {
         val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
-        if (pal.neon) {
-            // Soft colored light behind the page so translucent cards read as frosted glass.
+        if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+            // Our own theme: pure black page, a faint colored glow and the big app logo behind frosted cards.
             Box(
                 modifier = Modifier.fillMaxSize().drawBehind {
-                    val w = size.width
-                    val h = size.height
-                    fun blob(color: Color, cx: Float, cy: Float, r: Float, a: Float) = drawCircle(
+                    val c = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height * 0.46f)
+                    val r = size.width * 0.95f
+                    drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(color.copy(alpha = a), Color.Transparent),
-                            center = androidx.compose.ui.geometry.Offset(cx, cy),
+                            colors = listOf(pal.neonViolet.copy(alpha = 0.20f), pal.neonCyan.copy(alpha = 0.08f), Color.Transparent),
+                            center = c,
                             radius = r,
                         ),
                         radius = r,
-                        center = androidx.compose.ui.geometry.Offset(cx, cy),
+                        center = c,
                     )
-                    blob(pal.neonCyan, w * 0.05f, h * 0.10f, w * 0.85f, 0.42f)
-                    blob(pal.neonViolet, w * 0.98f, h * 0.38f, w * 0.90f, 0.40f)
-                    blob(pal.neonCyan, w * 0.15f, h * 0.70f, w * 0.80f, 0.30f)
-                    blob(pal.neonViolet, w * 0.85f, h * 0.95f, w * 0.75f, 0.30f)
                 },
+            )
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.ic_uac_drawer_shield),
+                contentDescription = null,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth(0.92f)
+                    .aspectRatio(1f)
+                    .graphicsLayer { alpha = 0.16f },
             )
         } else {
             Box(
