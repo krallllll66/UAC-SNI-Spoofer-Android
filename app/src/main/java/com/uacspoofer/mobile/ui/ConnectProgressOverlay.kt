@@ -357,9 +357,7 @@ internal fun ConnectProgressOverlay(
         if (!expanded) {
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(paint.background)
-                    .border(1.dp, paint.border.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
+                    .glassPanel(RoundedCornerShape(24.dp), paint.background, paint.border.copy(alpha = 0.7f))
                     .clickable(role = androidx.compose.ui.semantics.Role.Button) {
                         setPanelMode(ConnectPanelMode.OPEN)
                     }
@@ -393,9 +391,7 @@ internal fun ConnectProgressOverlay(
             Modifier
                 .widthIn(max = 380.dp)
                 .fillMaxWidth()
-                .clip(shape)
-                .background(paint.background, shape)
-                .border(1.dp, paint.border.copy(alpha = 0.75f), shape)
+                .glassPanel(shape, paint.background, paint.border.copy(alpha = 0.75f))
                 .then(if (isDirect) Modifier else Modifier.clickable(onClick = onTap))
                 .padding(horizontal = 14.dp, vertical = 11.dp),
         ) {
@@ -574,8 +570,7 @@ private fun DirectConnectDetails(
                     )
                 } else {
                     Column(
-                        Modifier.fillMaxWidth().clip(shape).background(glass)
-                            .border(1.dp, accent.copy(alpha = 0.50f), shape)
+                        Modifier.fillMaxWidth().clip(shape).glassPanel(shape, paint.background, accent.copy(alpha = 0.50f))
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {

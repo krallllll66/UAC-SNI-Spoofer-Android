@@ -1697,8 +1697,7 @@ internal fun FeatureCard(accent: Color, compact: Boolean, modifier: Modifier = M
                 ambientColor = Color.Black.copy(alpha = 0.45f),
                 spotColor = Color.Black.copy(alpha = 0.55f),
             )
-            .background(UacColors.Surface.copy(alpha = 0.77f), shape)
-            .border(0.75.dp, UacColors.CardBorder, shape)
+            .glassPanel(shape, UacColors.Surface.copy(alpha = 0.77f), UacColors.CardBorder, 0.75.dp)
             .padding(horizontal = 5.dp, vertical = if (compact) 8.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

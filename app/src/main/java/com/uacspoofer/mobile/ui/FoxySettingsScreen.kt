@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -75,6 +76,16 @@ private fun formatBytes(value: Long): String {
 
 @Composable
 internal fun FoxySettingsScreen(onBack: () -> Unit) {
+    Box(Modifier.fillMaxSize()) {
+        if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+            GlassBackdropLayers()
+        }
+        FoxySettingsContent(onBack)
+    }
+}
+
+@Composable
+private fun FoxySettingsContent(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var signedIn by remember { mutableStateOf(false) }
@@ -372,8 +383,7 @@ private fun Card(content: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .background(UacColors.Surface, RoundedCornerShape(18.dp))
-            .border(1.dp, UacColors.CardBorder, RoundedCornerShape(18.dp))
+            .glassPanel(RoundedCornerShape(18.dp), UacColors.Surface, UacColors.CardBorder)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) { content() }

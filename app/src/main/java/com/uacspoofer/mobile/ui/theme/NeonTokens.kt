@@ -630,7 +630,7 @@ internal val GlassTokens = NeonTokens(
     ringCore = Color(0xFFFFFFFF),
     ringCoreAlpha = 0.9f,
     // Neon connect button: brighter core, vivid halo, fast bright comet while connecting.
-    ringWidth = 8.2f,
+    ringWidth = 9.4f,
     ringCoreWidth = 3.6f,
     hairlineCount = 4,
     hairlineStart = 6.5f,

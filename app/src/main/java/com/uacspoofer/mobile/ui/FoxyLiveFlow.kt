@@ -66,8 +66,7 @@ internal fun FoxyLiveFlowButton(accent: Color, modifier: Modifier = Modifier, on
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(UacColors.Surface, shape)
-            .border(1.dp, accent.copy(alpha = 0.28f), shape)
+            .glassPanel(shape, UacColors.Surface, accent.copy(alpha = 0.28f))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,

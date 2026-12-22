@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -67,31 +68,7 @@ internal fun ToolPageBackground(
     ) {
         val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
         if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
-            // Our own theme: pure black page, a faint colored glow and the big app logo behind frosted cards.
-            Box(
-                modifier = Modifier.fillMaxSize().drawBehind {
-                    val c = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height * 0.46f)
-                    val r = size.width * 0.95f
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(pal.neonViolet.copy(alpha = 0.20f), pal.neonCyan.copy(alpha = 0.08f), Color.Transparent),
-                            center = c,
-                            radius = r,
-                        ),
-                        radius = r,
-                        center = c,
-                    )
-                },
-            )
-            androidx.compose.foundation.Image(
-                painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.ic_uac_drawer_shield),
-                contentDescription = null,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .fillMaxWidth(0.92f)
-                    .aspectRatio(1f)
-                    .graphicsLayer { alpha = 0.16f },
-            )
+            GlassBackdropLayers()
         } else {
             Box(
                 modifier = Modifier
@@ -237,3 +214,65 @@ internal val ToolCardBrush: Brush
         val custom = UacColors.SurfaceOverride
         return if (custom.isSpecified) SolidColor(custom) else DefaultToolCardBrush
     }
+
+/** Our Glass theme page art: faint violet/cyan glow and the big S logo behind frosted cards. */
+@Composable
+internal fun BoxScope.GlassBackdropLayers() {
+    val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
+    Box(
+        modifier = Modifier.fillMaxSize().drawBehind {
+            val c = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height * 0.46f)
+            val r = size.width * 1.0f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(pal.neonViolet.copy(alpha = 0.24f), pal.neonCyan.copy(alpha = 0.09f), Color.Transparent),
+                    center = c,
+                    radius = r,
+                ),
+                radius = r,
+                center = c,
+            )
+        },
+    )
+    androidx.compose.foundation.Image(
+        painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.glass_bg_logo),
+        contentDescription = null,
+        modifier = Modifier
+            .align(Alignment.Center)
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .graphicsLayer { scaleX = 1.3f; scaleY = 1.3f; alpha = 0.22f },
+    )
+}
+
+/** Frosted card in our Glass theme; every other theme keeps its own fill and border. */
+@Composable
+internal fun Modifier.glassPanel(
+    shape: androidx.compose.ui.graphics.Shape,
+    fill: Color,
+    border: Color,
+    borderWidth: Dp = 1.dp,
+): Modifier {
+    if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme != com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+        return this.background(fill, shape).border(borderWidth, border, shape)
+    }
+    val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
+    return this
+        .clip(shape)
+        .background(
+            Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.17f),
+                    Color.White.copy(alpha = 0.06f),
+                    pal.neonCyan.copy(alpha = 0.10f),
+                ),
+            ),
+        )
+        .border(
+            borderWidth,
+            Brush.linearGradient(
+                listOf(Color.White.copy(alpha = 0.55f), pal.neonCyan.copy(alpha = 0.45f), pal.neonViolet.copy(alpha = 0.55f)),
+            ),
+            shape,
+        )
+}
