@@ -252,6 +252,8 @@ private fun PowSettingsPanel() {
         PowCoreConfig.RECIPE_AUTO to homeText("Automatic", "خودکار"),
         PowCoreConfig.RECIPE_MASQUE_H2 to homeLtr("MASQUE · HTTP/2"),
         PowCoreConfig.RECIPE_MASQUE_H3 to homeLtr("MASQUE · HTTP/3"),
+        PowCoreConfig.RECIPE_MASQUE_H3_SCOUT to homeLtr("MASQUE H3 Scout"),
+        PowCoreConfig.RECIPE_XHOPE to homeLtr("XHope"),
         PowCoreConfig.RECIPE_MASQUE_H3_OVER_H2 to homeLtr(PowCoreConfig.H3_NEW_METHOD_LABEL),
     ).map { (id, title) -> PowMenuChoice(id, title, recipeHint(id)) }
     val scans = listOf(
@@ -822,6 +824,14 @@ private fun recipeHint(recipe: String): String = when (recipe) {
     PowCoreConfig.RECIPE_MASQUE_H3_EXPERIMENTAL -> homeText(
         "Requires native QUIC and verifies traffic before starting Psiphon.",
         "به QUIC نیاز دارد و پیش از شروع Psiphon، عبور ترافیک را بررسی می‌کند.",
+    )
+    PowCoreConfig.RECIPE_MASQUE_H3_SCOUT -> homeText(
+        "Scans IPv4 addresses and verifies web traffic passes over HTTP/3.",
+        "آدرس‌های IPv4 را اسکن می‌کند و عبور ترافیک وب را روی HTTP/3 تأیید می‌کند.",
+    )
+    PowCoreConfig.RECIPE_XHOPE -> homeText(
+        "Before connecting, checks web traffic passes through both layers.",
+        "قبل از اتصال، عبور ترافیک وب را از هر دو لایه بررسی می‌کند.",
     )
     PowCoreConfig.RECIPE_MASQUE_H3_OVER_H2 -> homeText(
         "A new MASQUE connection method for HTTP/3.",

@@ -18,6 +18,8 @@ object PowCoreConfig {
     const val DISCOVERY_FRESH = "fresh"
     internal const val NATIVE_H3_EXPERIMENTAL = "h3-experimental"
     internal const val NATIVE_H3_OVER_H2 = "h3-over-h2"
+    internal const val NATIVE_H3_SCOUT = "h3-scout"
+    internal const val NATIVE_XHOPE = "xhope"
     internal const val H3_NEW_METHOD_LABEL = "H3 New Method"
     const val SCAN_TURBO = "turbo"
     const val SCAN_BALANCED = "balanced"
@@ -221,6 +223,8 @@ object PowCoreConfig {
     const val RECIPE_MASQUE_H3 = "masque-h3"
     const val RECIPE_MASQUE_H3_EXPERIMENTAL = "masque-h3-experimental"
     const val RECIPE_MASQUE_H3_OVER_H2 = "masque-h3-over-h2"
+    const val RECIPE_MASQUE_H3_SCOUT = "masque-h3-scout"
+    const val RECIPE_XHOPE = "xhope"
     const val RECIPE_MASQUE_H2_SPLIT = "masque-h2-split"
     const val RECIPE_MASQUE_H2_SAVED = "masque-h2-saved"
     val RECIPES = setOf(
@@ -233,6 +237,8 @@ object PowCoreConfig {
         RECIPE_MASQUE_H3,
         RECIPE_MASQUE_H3_EXPERIMENTAL,
         RECIPE_MASQUE_H3_OVER_H2,
+        RECIPE_MASQUE_H3_SCOUT,
+        RECIPE_XHOPE,
         RECIPE_MASQUE_H2_SPLIT,
         RECIPE_MASQUE_H2_SAVED,
     )
@@ -248,7 +254,8 @@ object PowCoreConfig {
     fun keyProtocols(recipe: String): List<String> = when (recipe) {
         RECIPE_WOW_V6, RECIPE_WOW_ANY -> listOf("wireguard", "gool")
         RECIPE_MASQUE_H2, RECIPE_MASQUE_H3, RECIPE_MASQUE_H3_EXPERIMENTAL,
-        RECIPE_MASQUE_H2_SPLIT, RECIPE_MASQUE_H2_SAVED, RECIPE_MASQUE_H3_OVER_H2 -> listOf("masque")
+        RECIPE_MASQUE_H2_SPLIT, RECIPE_MASQUE_H2_SAVED, RECIPE_MASQUE_H3_OVER_H2,
+        RECIPE_MASQUE_H3_SCOUT, RECIPE_XHOPE -> listOf("masque")
         RECIPE_WARP_V6, RECIPE_WARP_ANY -> listOf("wireguard")
         else -> listOf("wireguard", "gool", "masque")
     }
@@ -292,6 +299,10 @@ object PowCoreConfig {
                 PowOuterPlan(listOf("masque"), "v4", "h3", false, true, "MASQUE HTTP/3 experimental")
             RECIPE_MASQUE_H3_OVER_H2 ->
                 PowOuterPlan(listOf("masque"), "v4", NATIVE_H3_OVER_H2, false, true, H3_NEW_METHOD_LABEL)
+            RECIPE_MASQUE_H3_SCOUT ->
+                PowOuterPlan(listOf("masque"), "v4", NATIVE_H3_SCOUT, false, true, "MASQUE H3 Scout")
+            RECIPE_XHOPE ->
+                PowOuterPlan(listOf("masque"), "both", NATIVE_XHOPE, false, true, "XHope")
             RECIPE_MASQUE_H2_SPLIT -> PowOuterPlan(listOf("masque"), "v4", "h2", true, true, "MASQUE HTTP/2 split hello")
             RECIPE_MASQUE_H2_SAVED -> PowOuterPlan(listOf("masque"), "both", "h2", false, true, "MASQUE HTTP/2 saved IPs")
             else -> if (mci) {

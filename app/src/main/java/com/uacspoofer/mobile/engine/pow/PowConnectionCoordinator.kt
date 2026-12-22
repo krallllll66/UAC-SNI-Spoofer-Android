@@ -297,7 +297,9 @@ class PowConnectionCoordinator(
                 val chain = currentSettings.chainPsiphon
                 val carriedH3 = currentSettings.linkRecipe == PowCoreConfig.RECIPE_MASQUE_H3_OVER_H2
                 val experimentalH3 = carriedH3 ||
-                    currentSettings.linkRecipe == PowCoreConfig.RECIPE_MASQUE_H3_EXPERIMENTAL
+                    currentSettings.linkRecipe == PowCoreConfig.RECIPE_MASQUE_H3_EXPERIMENTAL ||
+                    currentSettings.linkRecipe == PowCoreConfig.RECIPE_MASQUE_H3_SCOUT ||
+                    currentSettings.linkRecipe == PowCoreConfig.RECIPE_XHOPE
                 val h3Path = if (carriedH3) "encapsulated H3 over H2" else "native H3"
                 if (outer == null && (!chain || (experimentalH3 && !psiphonOnly))) {
                     error("WARP did not come up")

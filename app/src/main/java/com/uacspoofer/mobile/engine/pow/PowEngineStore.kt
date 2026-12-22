@@ -27,6 +27,8 @@ internal data class PowLastConnect(
             "h2" -> "HTTP/2"
             "h3" -> "HTTP/3"
             PowCoreConfig.NATIVE_H3_OVER_H2 -> PowCoreConfig.H3_NEW_METHOD_LABEL
+            PowCoreConfig.NATIVE_H3_SCOUT -> "MASQUE H3 Scout"
+            PowCoreConfig.NATIVE_XHOPE -> "XHope"
             else -> ""
         }
         val host = peer.substringBefore('%').substringBefore(']')
