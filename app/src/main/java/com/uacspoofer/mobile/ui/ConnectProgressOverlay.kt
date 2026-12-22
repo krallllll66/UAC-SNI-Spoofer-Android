@@ -535,7 +535,7 @@ private fun DirectConnectDetails(
                 accent
             }
             val shape = RoundedCornerShape(20.dp)
-            val glass = Brush.verticalGradient(listOf(lerp(paint.background, accent, 0.035f), paint.background))
+            val glass = Brush.verticalGradient(listOf(paint.background, paint.background))
             val heading = homeText("Connection details", "جزئیات اتصال")
             val current = steps.getOrNull(ConnectProgressModel.focusIndex(steps))
             val scan = status.ipScan?.takeIf { it.total > 0 }

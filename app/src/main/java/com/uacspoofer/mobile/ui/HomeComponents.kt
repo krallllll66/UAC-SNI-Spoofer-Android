@@ -478,10 +478,16 @@ internal fun ConnectButton(
                     Modifier
                 },
             )
-            .trackHomeSlot(HomeRemoteSlot.Connect)
-            .clickable(enabled = !interactionDisabled, role = Role.Button, onClick = onClick),
+            .trackHomeSlot(HomeRemoteSlot.Connect),
         contentAlignment = Alignment.Center,
     ) {
+        // Only the round button itself reacts to touch, not the glow/halo around it.
+        Box(
+            modifier = Modifier
+                .size(diameter)
+                .clip(CircleShape)
+                .clickable(enabled = !interactionDisabled, role = Role.Button, onClick = onClick),
+        )
         val outerAwake = state == ConnectionState.CONNECTED
         if (gpuGlow && neonTokens != null && outerAwake) {
             val tuned = neonTokens
