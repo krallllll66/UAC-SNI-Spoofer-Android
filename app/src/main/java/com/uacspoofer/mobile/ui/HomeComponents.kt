@@ -423,6 +423,16 @@ internal fun ConnectButton(
         ),
         label = "connect-icon-breath",
     ) else stillOne
+    val waveTransition = rememberInfiniteTransition(label = "connect-wave")
+    val wavePhase = waveTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 2f * Math.PI.toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3_600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "connect-wave-phase",
+    )
     val cometOrbit = if (styledMotion) transition!!.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
@@ -581,13 +591,28 @@ internal fun ConnectButton(
                         tuned.hairlineAlpha3,
                         tuned.hairlineAlpha4,
                     )
-                    repeat(tuned.hairlineCount.coerceIn(0, hairAlphas.size)) { index ->
+                    // Water-like waves instead of straight hairlines, drifting slowly in the ring colours.
+                    val phase = wavePhase.value
+                    repeat(tuned.hairlineCount.coerceIn(0, hairAlphas.size).coerceAtMost(3)) { index ->
                         val gap = (tuned.hairlineStart + tuned.hairlineGap * index).dp.toPx()
-                        drawCircle(
-                            brush = ring(hairAlphas[index] * hairGain),
-                            radius = tubeRadius + gap,
-                            center = center,
-                            style = Stroke(width = tuned.hairlineWidth.dp.toPx()),
+                        val amp = (2.6f - index * 0.7f).dp.toPx()
+                        val lobes = 9 + index * 3
+                        val dir = if (index % 2 == 0) 1f else -1f
+                        val base = tubeRadius + gap
+                        val wave = androidx.compose.ui.graphics.Path()
+                        val steps = 160
+                        for (i in 0..steps) {
+                            val t = i * (2f * Math.PI.toFloat() / steps)
+                            val r = base + amp * sin(lobes * t + phase * dir)
+                            val x = center.x + r * cos(t)
+                            val y = center.y + r * sin(t)
+                            if (i == 0) wave.moveTo(x, y) else wave.lineTo(x, y)
+                        }
+                        wave.close()
+                        drawPath(
+                            path = wave,
+                            brush = ring((hairAlphas[index] * 1.5f).coerceAtMost(0.9f) * hairGain),
+                            style = Stroke(width = tuned.hairlineWidth.dp.toPx() * 0.8f),
                             blendMode = BlendMode.Plus,
                         )
                     }

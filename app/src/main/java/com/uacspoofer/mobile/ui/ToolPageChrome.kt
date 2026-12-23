@@ -259,6 +259,7 @@ internal fun Modifier.glassPanel(
     fill: Color,
     border: Color,
     borderWidth: Dp = 1.dp,
+    emphasized: Boolean = false,
 ): Modifier {
     if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme != com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
         return this.background(fill, shape).border(borderWidth, border, shape)
@@ -275,11 +276,33 @@ internal fun Modifier.glassPanel(
                 ),
             ),
         )
+        .then(if (emphasized) Modifier.background(pal.neonViolet.copy(alpha = 0.20f), shape) else Modifier)
         .border(
-            borderWidth,
+            if (emphasized) borderWidth + 0.5.dp else borderWidth,
             Brush.linearGradient(
-                listOf(Color.White.copy(alpha = 0.55f), pal.neonCyan.copy(alpha = 0.45f), pal.neonViolet.copy(alpha = 0.55f)),
+                if (emphasized) {
+                    listOf(pal.neonCyan.copy(alpha = 0.95f), pal.neonViolet.copy(alpha = 0.95f))
+                } else {
+                    listOf(Color.White.copy(alpha = 0.55f), pal.neonCyan.copy(alpha = 0.45f), pal.neonViolet.copy(alpha = 0.55f))
+                },
             ),
             shape,
         )
 }
+
+/** Progress and success ring colours: the Glass theme's own cyan and violet, other themes keep theirs. */
+@Composable
+internal fun themeProgressColor(): Color =
+    if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+        com.uacspoofer.mobile.ui.theme.UacThemeState.palette.neonCyan
+    } else {
+        UacColors.ConnectingCyan
+    }
+
+@Composable
+internal fun themeDoneColor(): Color =
+    if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+        com.uacspoofer.mobile.ui.theme.UacThemeState.palette.neonViolet
+    } else {
+        UacColors.ConnectedGreen
+    }

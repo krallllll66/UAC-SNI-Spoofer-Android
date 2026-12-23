@@ -816,6 +816,28 @@ private fun LazyListScope.directIpChecks(scan: DirectIpScan, scanning: Boolean, 
                 )
                 Box(Modifier.size(4.dp).background(color, CircleShape))
                 Text(result, color = color, fontSize = 10.5.sp, fontFamily = font, maxLines = 1)
+                val family = if (check.address.count { it == ':' } > 1) "v6" else "v4"
+                val badgeColor = when {
+                    stopped -> UacColors.TextSecondary
+                    check.stage == DirectIpStage.HTTPS_FAILED || check.stage == DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
+                    check.stage == DirectIpStage.SELECTED -> themeDoneColor()
+                    else -> themeProgressColor()
+                }
+                val tag = when (check.stage) {
+                    DirectIpStage.WIREGUARD, DirectIpStage.WIREGUARD_FAILED -> "WG"
+                    else -> "H2"
+                }
+                Box(
+                    Modifier.size(26.dp)
+                        .background(badgeColor.copy(alpha = if (check.finished || stopped) 0.10f else 0.16f), CircleShape)
+                        .border(1.8.dp, badgeColor, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(tag, color = badgeColor, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                Text(
+                    homeLtr(family), color = UacColors.TextSecondary, fontSize = 9.sp, fontFamily = font, maxLines = 1,
+                )
             }
         }
 }
@@ -849,9 +871,9 @@ private fun PowAttemptRow(font: FontFamily?) {
         attempts.forEach { attempt ->
             val ringColor = when (attempt.state) {
                 PowAttemptState.PENDING -> Color(0xFF52606F)
-                PowAttemptState.RUNNING -> UacColors.ConnectingCyan
+                PowAttemptState.RUNNING -> themeProgressColor()
                 PowAttemptState.FAILED -> UacColors.ErrorRed
-                PowAttemptState.DONE -> UacColors.ConnectedGreen
+                PowAttemptState.DONE -> themeDoneColor()
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {

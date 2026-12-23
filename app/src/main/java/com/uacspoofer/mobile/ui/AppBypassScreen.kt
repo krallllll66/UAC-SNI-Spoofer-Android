@@ -162,6 +162,9 @@ internal fun AppBypassScreen(onMenuClick: () -> Unit) {
                 ),
             ),
     ) {
+        if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+            GlassBackdropLayers()
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -272,8 +275,8 @@ internal fun AppBypassScreen(onMenuClick: () -> Unit) {
                         focusedBorderColor = UacColors.DisconnectedBlue,
                         unfocusedBorderColor = UacColors.CardBorder,
                         cursorColor = UacColors.DisconnectedBlue,
-                        focusedContainerColor = Color(0x99101C29),
-                        unfocusedContainerColor = Color(0x66101C29),
+                        focusedContainerColor = if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) Color(0x33FFFFFF) else Color(0x99101C29),
+                        unfocusedContainerColor = if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) Color(0x24FFFFFF) else Color(0x66101C29),
                     ),
                 )
                 Row(
@@ -367,12 +370,12 @@ private fun RoutingModeRadioList(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 52.dp)
-                    .clip(shape)
-                    .background(if (active) Color(0xCC0C3558) else Color(0x990B1622))
-                    .border(
-                        if (active) 1.5.dp else 1.dp,
-                        if (active) Color(0xFF2BB4FF) else UacColors.CardBorder,
+                    .glassPanel(
                         shape,
+                        if (active) Color(0xCC0C3558) else Color(0x990B1622),
+                        if (active) Color(0xFF2BB4FF) else UacColors.CardBorder,
+                        if (active) 1.5.dp else 1.dp,
+                        emphasized = active,
                     )
                     .clickable { onSelect(item.mode) }
                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -451,9 +454,12 @@ private fun AppSelectionRow(
         modifier = modifier
             .fillMaxWidth()
             .focusRequester(focusRequester)
-            .clip(shape)
-            .background(if (selected) Color(0xCC0B2940) else Color(0xA30D1926))
-            .border(1.dp, if (selected) Color(0xAA299EFF) else UacColors.CardBorder, shape)
+            .glassPanel(
+                shape,
+                if (selected) Color(0xCC0B2940) else Color(0xA30D1926),
+                if (selected) Color(0xAA299EFF) else UacColors.CardBorder,
+                emphasized = selected,
+            )
             .clickable {
                 restoreFocus = true
                 onSelectedChange(!selected)
