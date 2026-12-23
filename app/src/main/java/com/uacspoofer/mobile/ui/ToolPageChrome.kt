@@ -224,7 +224,7 @@ internal val ToolCardBrush: Brush
 
 /** Our Glass theme page art: faint violet/cyan glow and the big S logo behind frosted cards. */
 @Composable
-internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.22f) {
+internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.30f) {
     val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
     Box(
         modifier = Modifier.fillMaxSize().drawBehind {
@@ -241,14 +241,12 @@ internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.22f) {
             )
         },
     )
+    // Our logo fills the whole page background (cropped to cover), faint behind the content.
     androidx.compose.foundation.Image(
         painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.glass_bg_logo),
         contentDescription = null,
-        modifier = Modifier
-            .align(Alignment.Center)
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .graphicsLayer { scaleX = 1.3f; scaleY = 1.3f; alpha = logoAlpha },
+        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = logoAlpha },
     )
 }
 
