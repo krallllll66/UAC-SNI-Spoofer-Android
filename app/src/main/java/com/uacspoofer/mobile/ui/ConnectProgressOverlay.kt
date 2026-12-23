@@ -803,43 +803,73 @@ private fun LazyListScope.directIpChecks(scan: DirectIpScan, scanning: Boolean, 
                 DirectIpStage.HTTPS_FAILED, DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
                 DirectIpStage.SELECTED -> UacColors.ConnectedGreen
             }
-            Row(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+            val badgeColor = when {
+                stopped -> UacColors.TextSecondary
+                check.stage == DirectIpStage.HTTPS_FAILED || check.stage == DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
+                check.stage == DirectIpStage.SELECTED -> themeDoneColor()
+                else -> themeProgressColor()
+            }
+            val family = if (check.address.count { it == ':' } > 2) "IPv6" else "IPv4"
+            MethodAttemptRow(
+                badge = "H2",
+                title = "H2 · $family",
+                subtitle = check.address,
+                status = result,
+                ringColor = badgeColor,
+                filled = check.finished || stopped,
+                pingMs = check.pingMs,
+                font = font,
+            )
+        }
+}
+
+/** One method row: ringed badge, method and endpoint, status and latency (same layout as the official report). */
+@Composable
+private fun MethodAttemptRow(
+    badge: String,
+    title: String,
+    subtitle: String?,
+    status: String,
+    ringColor: Color,
+    filled: Boolean,
+    pingMs: Long?,
+    font: FontFamily?,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier.size(38.dp)
+                .background(ringColor.copy(alpha = if (filled) 0.10f else 0.16f), CircleShape)
+                .border(2.dp, ringColor, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(badge, color = ringColor, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                homeLtr(title), color = UacColors.TextPrimary, fontSize = 14.sp, fontFamily = font,
+                fontWeight = FontWeight.Bold, maxLines = 1,
+            )
+            if (subtitle != null) {
                 Text(
-                    homeLtr(check.address.substringBeforeLast(':')),
-                    color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-                )
-                Box(Modifier.size(4.dp).background(color, CircleShape))
-                Text(result, color = color, fontSize = 10.5.sp, fontFamily = font, maxLines = 1)
-                val family = if (check.address.count { it == ':' } > 1) "v6" else "v4"
-                val badgeColor = when {
-                    stopped -> UacColors.TextSecondary
-                    check.stage == DirectIpStage.HTTPS_FAILED || check.stage == DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
-                    check.stage == DirectIpStage.SELECTED -> themeDoneColor()
-                    else -> themeProgressColor()
-                }
-                val tag = when (check.stage) {
-                    DirectIpStage.WIREGUARD, DirectIpStage.WIREGUARD_FAILED -> "WG"
-                    else -> "H2"
-                }
-                Box(
-                    Modifier.size(26.dp)
-                        .background(badgeColor.copy(alpha = if (check.finished || stopped) 0.10f else 0.16f), CircleShape)
-                        .border(1.8.dp, badgeColor, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(tag, color = badgeColor, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                }
-                Text(
-                    homeLtr(family), color = UacColors.TextSecondary, fontSize = 9.sp, fontFamily = font, maxLines = 1,
+                    homeLtr(subtitle), color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(status, color = ringColor, fontSize = 11.sp, fontFamily = font, maxLines = 1)
+            if (pingMs != null) {
+                Text(
+                    homeLtr("$pingMs ms"), color = UacColors.TextPrimary, fontSize = 12.sp, fontFamily = font,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -857,17 +887,13 @@ private fun PulseDot(color: Color, pulsing: Boolean) {
     }
 }
 
-/** One ringed chip per connection method being tried: grey waiting, spinning trying, green done, red failed. */
+/** One row per connection method being tried, with a ringed badge in the theme's own colours. */
 @Composable
 private fun PowAttemptRow(font: FontFamily?) {
     val attempts by PowAttemptStore.attempts.collectAsStateWithLifecycle()
     if (attempts.isEmpty()) return
-    Spacer(Modifier.height(9.dp))
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.Top,
-    ) {
+    Spacer(Modifier.height(6.dp))
+    Column(Modifier.fillMaxWidth()) {
         attempts.forEach { attempt ->
             val ringColor = when (attempt.state) {
                 PowAttemptState.PENDING -> Color(0xFF52606F)
@@ -875,42 +901,28 @@ private fun PowAttemptRow(font: FontFamily?) {
                 PowAttemptState.FAILED -> UacColors.ErrorRed
                 PowAttemptState.DONE -> themeDoneColor()
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                    if (attempt.state == PowAttemptState.RUNNING) {
-                        val t = rememberInfiniteTransition(label = "attemptSpin")
-                        val angle by t.animateFloat(
-                            0f, 360f,
-                            infiniteRepeatable(tween(900, easing = androidx.compose.animation.core.LinearEasing)),
-                            label = "attemptSpinA",
-                        )
-                        Box(
-                            Modifier.size(30.dp).rotate(angle).border(
-                                2.5.dp,
-                                Brush.sweepGradient(listOf(Color.Transparent, ringColor, ringColor)),
-                                CircleShape,
-                            ),
-                        )
-                    } else {
-                        Box(
-                            Modifier.size(30.dp)
-                                .background(ringColor.copy(alpha = if (attempt.state == PowAttemptState.PENDING) 0f else 0.14f), CircleShape)
-                                .border(2.dp, ringColor, CircleShape),
-                        )
-                    }
-                    when (attempt.state) {
-                        PowAttemptState.DONE -> Text("✓", color = ringColor, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        PowAttemptState.FAILED -> Text("✕", color = ringColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        else -> Unit
-                    }
-                }
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    homeLtr(attempt.label),
-                    color = if (attempt.state == PowAttemptState.PENDING) UacColors.TextSecondary else ringColor,
-                    fontSize = 10.sp, fontFamily = font, maxLines = 1,
-                )
+            val badge = when {
+                attempt.label.contains("XHope") -> "XH"
+                attempt.label.contains("H3") -> "H3"
+                attempt.label.contains("H2") -> "H2"
+                else -> attempt.label.take(2).uppercase()
             }
+            val status = when (attempt.state) {
+                PowAttemptState.PENDING -> homeText("Waiting", "در انتظار")
+                PowAttemptState.RUNNING -> homeText("Trying", "در حال امتحان")
+                PowAttemptState.FAILED -> homeText("Failed", "ناموفق")
+                PowAttemptState.DONE -> homeText("Ready", "آماده")
+            }
+            MethodAttemptRow(
+                badge = badge,
+                title = attempt.label,
+                subtitle = null,
+                status = status,
+                ringColor = ringColor,
+                filled = attempt.state != PowAttemptState.RUNNING,
+                pingMs = null,
+                font = font,
+            )
         }
     }
 }
