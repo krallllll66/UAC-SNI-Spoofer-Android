@@ -89,6 +89,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** One-time system prompt so the OS stops throttling the tunnel after a few idle minutes. */
+    private fun askBatteryExemptionOnce() {
+        runCatching {
+            val prefs = getSharedPreferences("scdcor_power", MODE_PRIVATE)
+            if (prefs.getBoolean("asked", false)) return
+            val pm = getSystemService(android.os.PowerManager::class.java) ?: return
+            if (pm.isIgnoringBatteryOptimizations(packageName)) return
+            prefs.edit().putBoolean("asked", true).apply()
+            startActivity(
+                Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(android.net.Uri.parse("package:$packageName")),
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyShellOrientation()
@@ -96,6 +111,7 @@ class MainActivity : ComponentActivity() {
         NetworkGuardStore.get(this)
         MonthlyTrafficStore.get(this)
         AutoConnectCoordinator.ensureWatching(this)
+        askBatteryExemptionOnce()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
