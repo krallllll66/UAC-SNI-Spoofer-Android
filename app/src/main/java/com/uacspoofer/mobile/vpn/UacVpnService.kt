@@ -244,14 +244,6 @@ class UacVpnService : VpnService() {
         }
         MonthlyTrafficStore.get(this)
         AutoConnectCoordinator.ensureWatching(this)
-        // Keep the CPU awake while a tunnel is up or coming up. Without this, Doze and
-        // OEM power managers pause the engine timers and sockets a few minutes after the
-        // screen turns off, which shows up as drops and slow speeds in every method.
-        serviceScope.launch {
-            ConnectionStateStore.state.distinctUntilChanged().collect { st ->
-                if (st == ConnectionState.DISCONNECTED) releaseTunnelWakeLock() else acquireTunnelWakeLock()
-            }
-        }
         serviceScope.launch {
             combine(
                 ExitIpInfoRepository.get(this@UacVpnService).state,
@@ -319,26 +311,7 @@ class UacVpnService : VpnService() {
         super.onTaskRemoved(rootIntent)
     }
 
-    private var tunnelWakeLock: PowerManager.WakeLock? = null
-
-    private fun acquireTunnelWakeLock() {
-        runCatching {
-            val held = tunnelWakeLock
-            if (held?.isHeld == true) return
-            val lock = held ?: getSystemService(PowerManager::class.java)
-                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SCD-COR:tunnel")
-                ?.apply { setReferenceCounted(false) }
-            tunnelWakeLock = lock
-            lock?.acquire()
-        }
-    }
-
-    private fun releaseTunnelWakeLock() {
-        runCatching { tunnelWakeLock?.takeIf { it.isHeld }?.release() }
-    }
-
     override fun onDestroy() {
-        releaseTunnelWakeLock()
         destroyed = true
         AppLogRepository.info(LogSource.SERVICE, "Connection service stopping")
         ConnectRescueStore.hide()
