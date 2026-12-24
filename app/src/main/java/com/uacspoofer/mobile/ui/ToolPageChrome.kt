@@ -241,13 +241,17 @@ internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.30f) {
             )
         },
     )
-    // Our logo fills the whole page background (cropped to cover), faint behind the content.
-    androidx.compose.foundation.Image(
-        painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.glass_bg_logo),
-        contentDescription = null,
-        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = logoAlpha },
-    )
+    // The S shield sits centred and fully inside the screen, faint behind the content.
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.glass_bg_logo),
+            contentDescription = null,
+            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxWidth(0.86f)
+                .graphicsLayer { alpha = logoAlpha; translationY = -size.height * 0.04f },
+        )
+    }
 }
 
 /** Frosted card in our Glass theme; every other theme keeps its own fill and border. */
