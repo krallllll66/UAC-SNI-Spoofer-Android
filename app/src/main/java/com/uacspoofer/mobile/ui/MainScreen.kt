@@ -880,7 +880,7 @@ private fun HomeScreenContent(
             .homeRemoteDpad(onMenuClick),
     ) {
         if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
-            GlassBackdropLayers(logoAlpha = 0.22f)
+            GlassBackdropLayers(logoAlpha = 0.34f)
         }
         val innerHeight = maxHeight -
             safeDrawingPadding.calculateTopPadding() -
