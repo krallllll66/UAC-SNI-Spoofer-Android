@@ -92,25 +92,6 @@ internal fun SupportScreen(
             },
         ) {
                 item { SupportIntroCard() }
-                item { SectionLabel("Telegram") }
-                item {
-                    SupportLinkCard(
-                        title = homeText("Telegram Channel", "کانال ${supportLtr("Telegram")}"),
-                        address = "t.me/UacSniSpoofer",
-                        icon = Icons.Outlined.Send,
-                        accent = TelegramBlue,
-                        onClick = { openExternalLink(context, TELEGRAM_CHANNEL_URL) },
-                    )
-                }
-                item {
-                    SupportLinkCard(
-                        title = homeText("Telegram Group", "گروه ${supportLtr("Telegram")}"),
-                        address = "t.me/UacSniSpooferGroup",
-                        icon = Icons.Outlined.Forum,
-                        accent = Color(0xFF6EC8FF),
-                        onClick = { openExternalLink(context, TELEGRAM_GROUP_URL) },
-                    )
-                }
                 item { SectionLabel(homeText("Application", "برنامه")) }
                 item {
                     VersionAndUpdateCard(
@@ -162,8 +143,8 @@ private fun SupportIntroCard() {
             Spacer(Modifier.height(3.dp))
             Text(
                 homeText(
-                    "Follow releases, ask questions and join the SCD-COR community.",
-                    "خبر نسخه‌های جدید رو دنبال کن، سؤال‌هات رو بپرس و با جامعه ${supportLtr("SCD-COR")} در ارتباط باش.",
+                    "Check for new versions and see project details.",
+                    "نسخه‌های جدید رو بررسی کن و اطلاعات پروژه رو ببین.",
                 ),
                 color = UacColors.TextSecondary,
                 fontSize = 11.5.sp,
