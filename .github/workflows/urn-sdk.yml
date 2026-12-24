@@ -1,0 +1,49 @@
+name: urn-sdk
+on:
+  push:
+    branches: [urn-sdk]
+  workflow_dispatch:
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Clone URnetwork repos (siblings)
+        run: |
+          mkdir -p $HOME/urn && cd $HOME/urn
+          for r in sdk connect glog quic-go gvisor goidenticons proxy userwireguard; do
+            git clone -q --depth 1 https://github.com/urnetwork/$r.git
+          done
+          grep -E '^go ' sdk/go.mod
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ runner.temp }}/../../urn/sdk/go.mod
+          cache: false
+        continue-on-error: true
+      - name: Go toolchain
+        run: |
+          V=$(grep -E '^go ' $HOME/urn/sdk/go.mod | awk '{print $2}')
+          echo "need go $V"; go version || true
+          cd /tmp && go env GOTOOLCHAIN
+      - uses: android-actions/setup-android@v3
+      - name: NDK
+        run: |
+          sdkmanager "ndk;29.0.14206865" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> $GITHUB_ENV
+      - name: Build SDK aar
+        env:
+          WARP_VERSION: 2026.12.25-1
+          GOTOOLCHAIN: auto
+        run: |
+          export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin
+          cd $HOME/urn/sdk/build
+          make init build_android
+          ls -la android*/ || true
+      - name: Collect
+        run: |
+          mkdir -p out && cp $HOME/urn/sdk/build/android*/URnetworkSdk*.* out/ 2>/dev/null || true
+          ls -la out; unzip -l out/URnetworkSdk.aar | grep -E "\.so|classes.jar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: URnetworkSdk
+          path: out/*
