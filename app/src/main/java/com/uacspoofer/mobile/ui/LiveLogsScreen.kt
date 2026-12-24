@@ -87,6 +87,9 @@ internal fun LiveLogsScreen(onMenuClick: () -> Unit) {
             )
             .padding(WindowInsets.safeDrawing.asPaddingValues()),
     ) {
+        if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
+            GlassBackdropLayers()
+        }
         WideSplitColumn(
             headerPadding = 18.dp,
             header = {
