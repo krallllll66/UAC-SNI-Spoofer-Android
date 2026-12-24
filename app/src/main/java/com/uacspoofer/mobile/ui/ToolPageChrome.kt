@@ -258,6 +258,7 @@ internal fun Modifier.glassPanel(
     border: Color,
     borderWidth: Dp = 1.dp,
     emphasized: Boolean = false,
+    backing: Color = Color.Transparent,
 ): Modifier {
     if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme != com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
         return this.background(fill, shape).border(borderWidth, border, shape)
@@ -265,6 +266,7 @@ internal fun Modifier.glassPanel(
     val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
     return this
         .clip(shape)
+        .background(backing)
         .background(
             Brush.linearGradient(
                 listOf(

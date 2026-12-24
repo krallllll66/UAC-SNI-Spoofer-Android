@@ -104,6 +104,9 @@ import com.uacspoofer.mobile.ui.theme.UacThemeState
 import com.uacspoofer.mobile.ui.theme.styleTokens
 import kotlinx.coroutines.delay
 
+/** Near-opaque dark base so the frosted report panels stay readable over the home screen. */
+internal val ReportPanelBacking = Color(0xF2050A12)
+
 enum class ConnectOverlayEngine { TOR, POW, DIRECT, FOXY, GENERIC }
 
 private enum class OverlayMode { HIDDEN, CONNECTING, SUCCESS, FAILED }
@@ -357,7 +360,7 @@ internal fun ConnectProgressOverlay(
         if (!expanded) {
             Row(
                 modifier = Modifier
-                    .glassPanel(RoundedCornerShape(24.dp), paint.background, paint.border.copy(alpha = 0.7f))
+                    .glassPanel(RoundedCornerShape(24.dp), paint.background, paint.border.copy(alpha = 0.7f), backing = ReportPanelBacking)
                     .clickable(role = androidx.compose.ui.semantics.Role.Button) {
                         setPanelMode(ConnectPanelMode.OPEN)
                     }
@@ -391,7 +394,7 @@ internal fun ConnectProgressOverlay(
             Modifier
                 .widthIn(max = 380.dp)
                 .fillMaxWidth()
-                .glassPanel(shape, paint.background, paint.border.copy(alpha = 0.75f))
+                .glassPanel(shape, paint.background, paint.border.copy(alpha = 0.75f), backing = ReportPanelBacking)
                 .then(if (isDirect) Modifier else Modifier.clickable(onClick = onTap))
                 .padding(horizontal = 14.dp, vertical = 11.dp),
         ) {
@@ -570,7 +573,7 @@ private fun DirectConnectDetails(
                     )
                 } else {
                     Column(
-                        Modifier.fillMaxWidth().clip(shape).glassPanel(shape, paint.background, accent.copy(alpha = 0.50f))
+                        Modifier.fillMaxWidth().clip(shape).glassPanel(shape, paint.background, accent.copy(alpha = 0.50f), backing = ReportPanelBacking)
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -825,7 +828,7 @@ private fun LazyListScope.directIpChecks(scan: DirectIpScan, scanning: Boolean, 
 
 /** One method row: ringed badge, method and endpoint, status and latency (same layout as the official report). */
 @Composable
-private fun MethodAttemptRow(
+internal fun MethodAttemptRow(
     badge: String,
     title: String,
     subtitle: String?,

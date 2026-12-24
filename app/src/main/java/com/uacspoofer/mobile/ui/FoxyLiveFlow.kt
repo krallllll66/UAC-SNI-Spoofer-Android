@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.ui
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -27,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -184,6 +188,71 @@ private fun FoxyLiveFlowContent() {
             )
             status.log.asReversed().forEach { line ->
                 Text("• $line", color = UacColors.TextSecondary, fontSize = 11.5.sp, fontFamily = font)
+            }
+        }
+    }
+}
+
+/** Inline connection report for Foxy, laid out like the Direct and PoW reports on the home page. */
+@Composable
+internal fun FoxyConnectDetails(accent: Color, connecting: Boolean, modifier: Modifier = Modifier) {
+    val status by FoxyStatusStore.status.collectAsStateWithLifecycle()
+    var expanded by remember { mutableStateOf(true) }
+    LaunchedEffect(connecting) { if (!connecting) expanded = false }
+    val steps = ConnectProgressModel.foxySteps(status.index, status.failed)
+    val shape = RoundedCornerShape(20.dp)
+    val font = homeLocalizedFont()
+    Column(
+        modifier
+            .glassPanel(shape, UacColors.Surface, accent.copy(alpha = 0.5f), backing = ReportPanelBacking)
+            .animateContentSize(),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Outlined.Route, null, tint = accent, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                homeText("Connection details", "جزئیات اتصال"),
+                Modifier.weight(1f), color = UacColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+            )
+            Icon(
+                if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                null, tint = UacColors.TextSecondary, modifier = Modifier.size(22.dp),
+            )
+        }
+        if (expanded) {
+            steps.forEachIndexed { i, step ->
+                val ring = when (step.state) {
+                    MiniStepState.DONE -> themeDoneColor()
+                    MiniStepState.RUNNING -> themeProgressColor()
+                    MiniStepState.FAILED -> UacColors.ErrorRed
+                    else -> FoxyFlowPending
+                }
+                val statusText = when (step.state) {
+                    MiniStepState.DONE -> homeText("Done", "انجام شد")
+                    MiniStepState.RUNNING -> homeText("Working", "در حال انجام")
+                    MiniStepState.FAILED -> homeText("Failed", "ناموفق")
+                    else -> homeText("Waiting", "در انتظار")
+                }
+                MethodAttemptRow(
+                    badge = (i + 1).toString(),
+                    title = homeText(step.english, step.persian),
+                    subtitle = step.detail.takeIf { it.isNotBlank() && step.state == MiniStepState.RUNNING },
+                    status = statusText,
+                    ringColor = ring,
+                    filled = step.state != MiniStepState.RUNNING,
+                    pingMs = null,
+                    font = font,
+                )
+            }
+            val last = status.log.lastOrNull()
+            if (last != null) {
+                Text(
+                    last, Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                    color = UacColors.TextSecondary, fontSize = 10.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
