@@ -17,18 +17,12 @@ jobs:
           grep -E '^go ' sdk/go.mod
       - uses: actions/setup-go@v5
         with:
-          go-version-file: ${{ runner.temp }}/../../urn/sdk/go.mod
+          go-version: '1.27.4'
           cache: false
-        continue-on-error: true
-      - name: Go toolchain
-        run: |
-          V=$(grep -E '^go ' $HOME/urn/sdk/go.mod | awk '{print $2}')
-          echo "need go $V"; go version || true
-          cd /tmp && go env GOTOOLCHAIN
-      - uses: android-actions/setup-android@v3
       - name: NDK
         run: |
-          sdkmanager "ndk;29.0.14206865" >/dev/null
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;29.0.14206865" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> $GITHUB_ENV
       - name: Build SDK aar
         env:
