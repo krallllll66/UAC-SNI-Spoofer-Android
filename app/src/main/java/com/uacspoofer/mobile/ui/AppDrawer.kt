@@ -133,14 +133,15 @@ private val DrawerDivider get() = if (UacThemeState.isNeon) UacColors.Divider el
 
 internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (this) {
     DrawerDestination.SNI_MAKER,
-    DrawerDestination.ROUTE_SPEED_TEST,
-    DrawerDestination.ADVANCED_SETTINGS -> mode.isXray
+    DrawerDestination.ROUTE_SPEED_TEST -> mode.isXray
     DrawerDestination.SNI_SCANNER -> !mode.isXray && !mode.isFoxy
     DrawerDestination.CONFIGS -> !mode.isFoxy
-    DrawerDestination.POW_SETTINGS -> mode.isPow
-    DrawerDestination.TOR_SETTINGS -> mode.isTor
-    DrawerDestination.DIRECT_SETTINGS -> mode.isDirect
-    DrawerDestination.FOXY_SETTINGS -> mode.isFoxy
+    // Every method's settings page is always reachable, connected or not, whatever method is selected.
+    DrawerDestination.ADVANCED_SETTINGS,
+    DrawerDestination.POW_SETTINGS,
+    DrawerDestination.TOR_SETTINGS,
+    DrawerDestination.DIRECT_SETTINGS,
+    DrawerDestination.FOXY_SETTINGS -> true
     else -> true
 }
 
@@ -161,13 +162,11 @@ private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
     add(DrawerItem(DrawerDestination.APP_BYPASS, "App Bypass", Icons.Outlined.Block))
     add(DrawerItem(DrawerDestination.BATTERY, "Battery Management", Icons.Outlined.BatteryChargingFull))
     add(DrawerItem(DrawerDestination.SETTINGS, "General settings", Icons.Outlined.Settings))
-    when {
-        mode.isPow -> add(DrawerItem(DrawerDestination.POW_SETTINGS, "PoW settings", Icons.Outlined.Tune))
-        mode.isTor -> add(DrawerItem(DrawerDestination.TOR_SETTINGS, "Tor settings", Icons.Outlined.Tune))
-        mode.isDirect -> add(DrawerItem(DrawerDestination.DIRECT_SETTINGS, "Direct settings", Icons.Outlined.Tune))
-        mode.isFoxy -> add(DrawerItem(DrawerDestination.FOXY_SETTINGS, "Foxy settings", Icons.Outlined.Tune))
-        else -> add(DrawerItem(DrawerDestination.ADVANCED_SETTINGS, "Xray settings", Icons.Outlined.Tune))
-    }
+    add(DrawerItem(DrawerDestination.ADVANCED_SETTINGS, "Xray settings", Icons.Outlined.Tune))
+    add(DrawerItem(DrawerDestination.POW_SETTINGS, "PoW settings", Icons.Outlined.Tune))
+    add(DrawerItem(DrawerDestination.TOR_SETTINGS, "Tor settings", Icons.Outlined.Tune))
+    add(DrawerItem(DrawerDestination.DIRECT_SETTINGS, "Direct settings", Icons.Outlined.Tune))
+    add(DrawerItem(DrawerDestination.FOXY_SETTINGS, "Foxy settings", Icons.Outlined.Tune))
     // Support is always the last item, for every engine.
     add(DrawerItem(DrawerDestination.SUPPORT, "Support", Icons.Outlined.SupportAgent))
 }
