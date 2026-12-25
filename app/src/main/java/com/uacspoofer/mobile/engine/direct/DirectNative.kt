@@ -41,6 +41,7 @@ internal object DirectNative {
     fun isReady(): Boolean = nativeIsReady()
     fun lastError(): String = nativeLastError()
     fun lastLog(): String = nativeLastLog()
+    fun takeScan(): String = runCatching { nativeTakeScan() }.getOrDefault("")
 
     @JvmStatic private external fun nativeAttach(service: VpnService)
     @JvmStatic private external fun nativeDetach()
@@ -50,4 +51,5 @@ internal object DirectNative {
     @JvmStatic private external fun nativeIsReady(): Boolean
     @JvmStatic private external fun nativeLastError(): String
     @JvmStatic private external fun nativeLastLog(): String
+    @JvmStatic private external fun nativeTakeScan(): String
 }

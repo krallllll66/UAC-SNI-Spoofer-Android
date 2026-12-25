@@ -234,12 +234,18 @@ internal class DirectWireGuard(private val service: VpnService) {
             newWorker to baseline
         }
         var lastLog = previousLog
+        val takenScan = StringBuilder()
         fun collectProgress() {
             val log = DirectNative.lastLog()
             if (log == lastLog) return
             lastLog = log
             DirectIpScan.fromNativeLog(log)?.let(DirectStatusStore::updateIpScan)
-            DirectStatusStore.updateLanes(DirectLane.fromNativeLog(log))
+            val taken = DirectNative.takeScan()
+            if (taken.isNotBlank()) {
+                takenScan.append(taken).append('\n')
+                AppLogRepository.debug(LogSource.XRAY, "Direct scan data: " + taken.take(600).replace('\n', ' | '))
+            }
+            DirectStatusStore.updateLanes(DirectLane.fromNativeLog(log + "\n" + takenScan))
         }
         var budgetExpired = false
         try {

@@ -17,6 +17,7 @@ int direct_is_running();
 int direct_is_ready();
 const char* direct_last_error();
 const char* direct_last_log();
+const char* direct_take_scan();
 void direct_set_socket_protector(int (*protector)(int));
 }
 
@@ -112,6 +113,12 @@ Java_com_uacspoofer_mobile_engine_direct_DirectNative_nativeLastError(JNIEnv* en
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_uacspoofer_mobile_engine_direct_DirectNative_nativeLastLog(JNIEnv* env, jclass) {
     return env->NewStringUTF(direct_last_log());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_uacspoofer_mobile_engine_direct_DirectNative_nativeTakeScan(JNIEnv* env, jclass) {
+    const char* scan = direct_take_scan();
+    return env->NewStringUTF(scan != nullptr ? scan : "");
 }
 
 extern "C" JNIEXPORT void JNICALL
