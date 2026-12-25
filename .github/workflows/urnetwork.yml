@@ -1,0 +1,71 @@
+name: Build SCD-COR + URnetwork (test)
+on:
+  workflow_dispatch:
+  push:
+    branches: [urnetwork]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Build URnetwork core (liburnetwork.so, arm64)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          cd core
+          pin() { git clone -q https://github.com/urnetwork/$1.git $1 && git -C $1 checkout -q $2; }
+          pin sdk a9197cdc58535131442ee683b1dc32096f0245aa
+          pin connect 3514941067d8939b6d661ff9875aa773e97b259b
+          pin glog fe810311aa908259ff133ce502bbf0618dd46a0c
+          pin goidenticons e94d63579c6b9031d8e110d75cb1f0a9d15ea30a
+          pin gvisor c0783dba2eeff7b79692a7f122ffee5f8bd837c1
+          cd urnetwork
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 GOFLAGS=-mod=mod go build -trimpath -ldflags "-s -w -checklinkname=0" -o ../../app/src/main/jniLibs/arm64-v8a/liburnetwork.so .
+          ls -l ../../app/src/main/jniLibs/arm64-v8a/liburnetwork.so
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - name: Android SDK/NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;26.3.11579264" "cmake;3.22.1" >/dev/null
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: scdcor-debug-keystore }
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Stable signing key (from secrets)
+        env:
+          SCD_KS_B64: ${{ secrets.SCD_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$SCD_KS_B64" ]; then
+            echo "$SCD_KS_B64" | base64 -d > "$RUNNER_TEMP/scd.jks"
+            echo "SCD_KS_FILE=$RUNNER_TEMP/scd.jks" >> "$GITHUB_ENV"
+            echo "SCD_KS_PASS=${{ secrets.SCD_KS_PASS }}" >> "$GITHUB_ENV"
+            echo "Using the stable SCD-COR key"
+          else
+            echo "No signing secrets; falling back to a random debug key"
+          fi
+      - name: Build debug APK
+        run: chmod +x gradlew && ./gradlew --no-daemon -PscdBuild=${{ github.run_number }} assembleDebug
+      - name: Build small release APK (R8, arm64)
+        continue-on-error: true
+        run: ./gradlew --no-daemon -PscdBuild=${{ github.run_number }} assembleRelease
+      - name: Collect APK
+        run: |
+          mkdir dist
+          f=$(find app/build/outputs/apk/debug -name "*.apk" | head -1); echo "$f"; cp "$f" dist/SCD-COR-urn-debug.apk
+          r=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -1)
+          if [ -n "$r" ]; then echo "$r"; cp "$r" dist/SCD-COR-urn.apk; fi; ls -l dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: scd-cor-urn-${{ github.run_number }}
+          prerelease: true
+          name: SCD-COR + URnetwork test ${{ github.run_number }}
+          files: |
+            dist/*.apk
