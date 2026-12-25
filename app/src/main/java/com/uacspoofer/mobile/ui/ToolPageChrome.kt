@@ -249,7 +249,7 @@ internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.42f) {
             contentScale = androidx.compose.ui.layout.ContentScale.Fit,
             modifier = Modifier
                 .fillMaxWidth(1.0f)
-                .graphicsLayer { alpha = logoAlpha; scaleX = 1.3f; scaleY = 1.3f; translationY = -size.height * 0.02f },
+                .graphicsLayer { alpha = logoAlpha; translationY = -size.height * 0.03f },
         )
     }
 }
