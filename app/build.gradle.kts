@@ -361,7 +361,20 @@ val patchV2raySeqAar = tasks.register<Exec>("patchV2raySeqAar") {
     environment("POW_V2RAY_DST", out.get().asFile.absolutePath)
 }
 
+val urnetworkSdkAar = file("libs/urnetwork-sdk.aar")
+val isolateUrnetworkAar = tasks.register<Exec>("isolateUrnetworkAar") {
+    val out = generatedPowAars.map { it.file("urnetwork-isolated.aar") }
+    onlyIf { urnetworkSdkAar.isFile }
+    inputs.file(urnetworkSdkAar)
+    inputs.file(rootProject.file("scripts/isolate_urnetwork_aar.py"))
+    outputs.file(out)
+    commandLine("python3", rootProject.file("scripts/isolate_urnetwork_aar.py").absolutePath)
+    environment("UR_SDK_SRC", urnetworkSdkAar.absolutePath)
+    environment("UR_SDK_DST", out.get().asFile.absolutePath)
+}
+
 dependencies {
+    if (urnetworkSdkAar.isFile) implementation(isolateUrnetworkAar.map { it.outputs.files })
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
 
     implementation(isolatePsiphonAar.map { it.outputs.files })
