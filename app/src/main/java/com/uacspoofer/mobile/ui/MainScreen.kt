@@ -303,6 +303,7 @@ fun MainScreen(
                 DrawerDestination.TOR_SETTINGS,
                 DrawerDestination.DIRECT_SETTINGS,
                 DrawerDestination.FOXY_SETTINGS -> DrawerDestination.SETTINGS
+                DrawerDestination.URNETWORK_SETTINGS -> DrawerDestination.SETTINGS
                 else -> DrawerDestination.HOME
             }
         }
@@ -506,6 +507,7 @@ fun MainScreen(
                     onBack = { selectedDestination = torSettingsBack },
                 )
                 DrawerDestination.FOXY_SETTINGS -> FoxySettingsScreen(onBack = { selectedDestination = DrawerDestination.HOME })
+                DrawerDestination.URNETWORK_SETTINGS -> UrnetworkSettingsScreen(onMenuClick = openDrawer)
                 DrawerDestination.DIRECT_SETTINGS -> DirectSettingsScreen(
                     onBack = { selectedDestination = directSettingsBack },
                     unlocked = directOptionsUnlocked,
@@ -536,6 +538,7 @@ fun MainScreen(
                                 engineMode.isPow -> homePowCountriesVisible = true
                                 engineMode.isDirect -> homePowCountriesVisible = true
                                 engineMode.isFoxy -> selectedDestination = DrawerDestination.FOXY_SETTINGS
+                                engineMode.isUrnetwork -> selectedDestination = DrawerDestination.URNETWORK_SETTINGS
                                 else -> {
                                     val latestLibrary = profileStore.snapshot()
                                     homeConfigsLibrary = latestLibrary
@@ -556,6 +559,7 @@ fun MainScreen(
                         engineMode.isPow -> ConnectOverlayEngine.POW
                         engineMode.isDirect -> ConnectOverlayEngine.DIRECT
                         engineMode.isFoxy -> ConnectOverlayEngine.FOXY
+                        engineMode.isUrnetwork -> ConnectOverlayEngine.URNETWORK
                         else -> ConnectOverlayEngine.GENERIC
                     },
                     onOpenDetails = when {

@@ -107,7 +107,7 @@ import kotlinx.coroutines.delay
 /** Near-opaque dark base so the frosted report panels stay readable over the home screen. */
 internal val ReportPanelBacking = Color(0xF2050A12)
 
-enum class ConnectOverlayEngine { TOR, POW, DIRECT, FOXY, GENERIC }
+enum class ConnectOverlayEngine { TOR, POW, DIRECT, FOXY, URNETWORK, GENERIC }
 
 private enum class OverlayMode { HIDDEN, CONNECTING, SUCCESS, FAILED }
 
@@ -246,6 +246,31 @@ internal fun ConnectProgressOverlay(
                     status.startedAt,
                 )
             }
+            ConnectOverlayEngine.URNETWORK -> {
+                val status by com.uacspoofer.mobile.engine.urnetwork.UrnetworkStatusStore.status.collectAsStateWithLifecycle()
+                val failed = mode == OverlayMode.FAILED
+                val index = when {
+                    status.added > 0 -> 3
+                    status.listening -> 2
+                    status.stage.isNotEmpty() -> 1
+                    else -> 0
+                }
+                val labels = listOf(
+                    Triple("account", "Account", "حساب"),
+                    Triple("core", "Start core", "راه‌اندازی هسته"),
+                    Triple("providers", "Find providers", "یافتن ارائه‌دهنده"),
+                )
+                val steps = labels.mapIndexed { i, (k, en, fa) ->
+                    val st = when {
+                        i < index -> MiniStepState.DONE
+                        i == index && failed -> MiniStepState.FAILED
+                        i == index -> MiniStepState.RUNNING
+                        else -> MiniStepState.PENDING
+                    }
+                    MiniStep(k, en, fa, st)
+                }
+                OverlayData(steps, status.error ?: status.log.lastOrNull().orEmpty(), 0L)
+            }
             ConnectOverlayEngine.DIRECT -> {
                 val status = checkNotNull(directStatus)
                 OverlayData(
@@ -314,6 +339,7 @@ internal fun ConnectProgressOverlay(
             ConnectOverlayEngine.POW -> "SCD-COR PoW"
             ConnectOverlayEngine.DIRECT -> "SCD-COR Direct"
             ConnectOverlayEngine.FOXY -> "Foxy"
+            ConnectOverlayEngine.URNETWORK -> "URnetwork"
             ConnectOverlayEngine.GENERIC -> if (data.bootstrapping) "Auto" else ""
         }
         val detail = when {

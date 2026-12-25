@@ -62,6 +62,7 @@ object LogExport {
         EngineMode.UAC_POW -> "Engine 3 - SCD-COR PoW"
         EngineMode.UAC_DIRECT -> "Engine 4 - SCD-COR Direct"
         EngineMode.FOXY -> "Engine 5 - Foxy"
+        EngineMode.URNETWORK -> "Engine 6 - URnetwork"
     }
 
     /** Writes the text to the place the user picked in the system file dialog. */

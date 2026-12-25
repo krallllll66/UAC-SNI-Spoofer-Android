@@ -1,12 +1,4 @@
-// SCD-COR Direct integration additions.
-// Copyright (c) 2026 Floxu1 (behroozuac) - SCD-COR Direct contributions only.
-// SPDX-License-Identifier: AGPL-3.0-only
-// The license identifier and additional terms cover SCD-COR Direct contributions only.
-// Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
-// Pre-existing and third-party authorship, rights, and licenses are preserved.
-
-package com.uacspoofer.mobile.ui
-
+// Connection method page.
 package com.uacspoofer.mobile.ui
 
 import androidx.compose.foundation.background
@@ -117,6 +109,7 @@ internal fun EnginePickerScreen(onMenuClick: () -> Unit) {
                                     EngineMode.UAC_POW -> homeText("PoW (auto)", "PoW (خودکار)")
                                     EngineMode.UAC_DIRECT -> homeText("Direct", "Direct")
                                     EngineMode.FOXY -> homeText("Foxy", "Foxy")
+                                    EngineMode.URNETWORK -> homeText("URnetwork (providers)", "URnetwork (ارائه‌دهندگان)")
                                 },
                                 color = if (on) accent else UacColors.TextPrimary,
                                 fontSize = 14.sp,

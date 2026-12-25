@@ -169,6 +169,7 @@ class UacVpnService : VpnService() {
     private lateinit var torEngineStore: TorEngineStore
     private lateinit var torCoordinator: TorConnectionCoordinator
     private lateinit var foxyCoordinator: com.uacspoofer.mobile.engine.foxy.FoxyConnectionCoordinator
+    private lateinit var urnetworkCoordinator: com.uacspoofer.mobile.engine.urnetwork.UrnetworkConnectionCoordinator
     private lateinit var powEngineStore: PowEngineStore
     private lateinit var powCoordinator: PowConnectionCoordinator
     private lateinit var directCoordinator: DirectConnectionCoordinator
@@ -200,6 +201,7 @@ class UacVpnService : VpnService() {
             engineStore = torEngineStore,
             fingerprintResolver = fingerprintResolver,
         )
+        urnetworkCoordinator = com.uacspoofer.mobile.engine.urnetwork.UrnetworkConnectionCoordinator(this)
         foxyCoordinator = com.uacspoofer.mobile.engine.foxy.FoxyConnectionCoordinator(
             this,
             object : com.uacspoofer.mobile.engine.foxy.FoxyWarpCarrier {
@@ -582,7 +584,7 @@ class UacVpnService : VpnService() {
         activeConnectionMode = settings.connectionMode
         activeEngine = engineModeStore.snapshot()
         sessionTunBackend = TunBackendStore(this).selected()
-        if (!isProxyMode() && !activeEngine.isDirect && !activeEngine.isFoxy) {
+        if (!isProxyMode() && !activeEngine.isDirect && !activeEngine.isFoxy && !activeEngine.isUrnetwork) {
             AppLogRepository.info(LogSource.TUN, "[TUN] Selected backend: ${sessionTunBackend.label}")
         }
         ConnectRescueStore.hide()
@@ -619,6 +621,7 @@ class UacVpnService : VpnService() {
                         activeEngine.isPow -> connectPowEngine(token, settings)
                         activeEngine.isDirect -> connectDirectEngine(token, settings)
                         activeEngine.isFoxy -> connectFoxyEngine(token, settings)
+                        activeEngine.isUrnetwork -> connectUrnetworkEngine(token, settings)
                         else -> {
                             val profile = profileStore.selectedProfile()
                             connectXray(token, settings, profile)
@@ -700,7 +703,7 @@ class UacVpnService : VpnService() {
         PowSocksConnectOnly.setTrafficPaused(paused)
         DomesticSocksSplit.setTrafficPaused(paused)
         when {
-            activeEngine.isPow || activeEngine.isTor || activeEngine.isFoxy -> {
+            activeEngine.isPow || activeEngine.isTor || activeEngine.isFoxy || activeEngine.isUrnetwork -> {
                 // SOCKS split already honors the flag; live sockets were dropped in setTrafficPaused.
                 AppLogRepository.info(
                     LogSource.SERVICE,
@@ -772,7 +775,7 @@ class UacVpnService : VpnService() {
             "Applying direct whitelist (${hosts.size}): ${hosts.take(8).joinToString()}",
         )
         when {
-            activeEngine.isPow || activeEngine.isTor || activeEngine.isFoxy -> {
+            activeEngine.isPow || activeEngine.isTor || activeEngine.isFoxy || activeEngine.isUrnetwork -> {
                 // SOCKS match is live; nothing to rebuild.
                 AppLogRepository.info(LogSource.SERVICE, "Whitelist live for PoW/Tor SOCKS (no reload)")
             }
@@ -899,7 +902,7 @@ class UacVpnService : VpnService() {
     }
 
     private fun requestSwitchProfile() {
-        if (engineModeStore.snapshot().isTor || engineModeStore.snapshot().isPow || engineModeStore.snapshot().isFoxy) {
+        if (engineModeStore.snapshot().isTor || engineModeStore.snapshot().isPow || engineModeStore.snapshot().isFoxy || engineModeStore.snapshot().isUrnetwork) {
             AppLogRepository.info(LogSource.SERVICE, "Profile switch ignored while a dedicated engine is selected")
             return
         }
@@ -1572,6 +1575,35 @@ class UacVpnService : VpnService() {
         AppLogRepository.success(LogSource.FOXY, "Foxy engine is active")
     }
 
+    private suspend fun connectUrnetworkEngine(token: Long, settings: AdvancedSettingsData) {
+        coroutineContext.ensureActive()
+        if (token != generation.get()) throw CancellationException("stale connect generation")
+        activeEngine = EngineMode.URNETWORK
+        runCatching { torCoordinator.stop() }
+        runCatching { foxyCoordinator.stop() }
+        runCatching { powCoordinator.stop() }
+        runCatching { directCoordinator.stop() }
+        runCatching { nativeTunEngine.stop() }
+        runCatching { proxyCore.stop() }
+        urnetworkCoordinator.connect(settings, sessionTunBackend) { candidateSettings ->
+            establishTun(candidateSettings)
+        }
+        coroutineContext.ensureActive()
+        if (token != generation.get()) throw CancellationException("stale connect generation")
+        resourcesActive = true
+        if (!ConnectionStateStore.markConnected()) {
+            cleanupRoute()
+            resourcesActive = false
+            return
+        }
+        runCatching { updateNotification(connected = true) }
+            .onFailure { Log.w(TAG, "connected notification update failed", it) }
+        if (!isProxyMode()) startStatsMonitor(token)
+        startHealthMonitor(token)
+        onSessionUp()
+        AppLogRepository.success(LogSource.URNETWORK, "URnetwork engine is active")
+    }
+
     private suspend fun connectPowEngine(token: Long, settings: AdvancedSettingsData) {
         coroutineContext.ensureActive()
         if (token != generation.get()) throw CancellationException("stale connect generation")
@@ -1703,7 +1735,7 @@ class UacVpnService : VpnService() {
         settings: AdvancedSettingsData,
     ): android.os.ParcelFileDescriptor? {
         val routing = AppRoutingPreferences.snapshot(this)
-        val torRelay = activeEngine.isTor || activeEngine.isFoxy
+        val torRelay = activeEngine.isTor || activeEngine.isFoxy || activeEngine.isUrnetwork
         val openRung = activeEngine.isDirect && directCoordinator.usingOpenRung
         val dns = if (torRelay) TorTunRelayConfig.MAP_DNS else settings.nativeDns
         AppLogRepository.debug(
@@ -1810,6 +1842,7 @@ class UacVpnService : VpnService() {
         latencyJob = null
         runCatching { torCoordinator.stop() }
         runCatching { foxyCoordinator.stop() }
+        runCatching { urnetworkCoordinator.stop() }
         runCatching { directCoordinator.stop() }
         runCatching { powCoordinator.stop() }
         nativeTunEngine.stop()
@@ -1835,6 +1868,7 @@ class UacVpnService : VpnService() {
         activeEngine.isPow -> powCoordinator.tunStats()
         activeEngine.isDirect -> directCoordinator.tunStats()
         activeEngine.isFoxy -> foxyCoordinator.tunStats()
+        activeEngine.isUrnetwork -> urnetworkCoordinator.tunStats()
         else -> nativeTunEngine.stats()
     }
 
@@ -1844,6 +1878,7 @@ class UacVpnService : VpnService() {
         activeEngine.isPow -> TunStats.ZERO
         activeEngine.isDirect -> TunStats.ZERO
         activeEngine.isFoxy -> TunStats.ZERO
+        activeEngine.isUrnetwork -> TunStats.ZERO
         else -> nativeTunEngine.probeStats()
     }
 
@@ -1855,6 +1890,8 @@ class UacVpnService : VpnService() {
         activeEngine.isDirect -> directCoordinator.isRunning()
         activeEngine.isFoxy && isProxyMode() -> foxyCoordinator.isRunning()
         activeEngine.isFoxy -> foxyCoordinator.isRunning() && foxyCoordinator.isRelayRunning()
+        activeEngine.isUrnetwork && isProxyMode() -> urnetworkCoordinator.isRunning()
+        activeEngine.isUrnetwork -> urnetworkCoordinator.isRunning() && urnetworkCoordinator.isRelayRunning()
         isProxyMode() -> proxyCore.isRunning()
         else -> nativeTunEngine.isRunning()
     }
@@ -2086,7 +2123,7 @@ class UacVpnService : VpnService() {
 
     private fun maybePrewarm(reason: String) {
         if (!resourcesActive || ConnectionStateStore.state.value != ConnectionState.CONNECTED) return
-        if (activeEngine.isTor || activeEngine.isPow || activeEngine.isDirect || activeEngine.isFoxy) return
+        if (activeEngine.isTor || activeEngine.isPow || activeEngine.isDirect || activeEngine.isFoxy || activeEngine.isUrnetwork) return
         if (!advancedSettingsStore.snapshot().prewarm) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastPrewarmAt < PREWARM_MIN_GAP_MS) return
@@ -2335,6 +2372,7 @@ class UacVpnService : VpnService() {
                         activeEngine.isPow -> connectPowEngine(recoveryToken, settings)
                         activeEngine.isDirect -> connectDirectEngine(recoveryToken, settings)
                         activeEngine.isFoxy -> connectFoxyEngine(recoveryToken, settings)
+                        activeEngine.isUrnetwork -> connectUrnetworkEngine(recoveryToken, settings)
                         else -> connectXray(recoveryToken, settings, profile, recovering = true)
                     }
                 }
@@ -2451,6 +2489,7 @@ class UacVpnService : VpnService() {
         activeEngine.isPow -> powCoordinator.socksPort().takeIf { it > 0 } ?: PowCoreConfig.SOCKS_PORT
         activeEngine.isDirect -> directCoordinator.socksPort()
         activeEngine.isFoxy -> foxyCoordinator.publicSocksPort()
+        activeEngine.isUrnetwork -> urnetworkCoordinator.publicSocksPort()
         activeEngine.isTor -> torCoordinator.publicSocksPort().takeIf { it > 0 }
             ?: torEngineStore.snapshot().socksPort
         else -> advancedSettingsStore.snapshot().socksPort
@@ -2714,6 +2753,7 @@ class UacVpnService : VpnService() {
             engine.isPow -> "PoW"
             engine.isDirect -> "Direct"
             engine.isFoxy -> "Foxy"
+            engine.isUrnetwork -> "URnetwork"
             else -> "Xray"
         }
     }
@@ -2747,7 +2787,7 @@ class UacVpnService : VpnService() {
                 powEngineStore.snapshot().exitCountryCode
             }
             engine.isTor -> torEngineStore.snapshot().exitCountryCode
-            engine.isDirect || engine.isFoxy -> ""
+            engine.isDirect || engine.isFoxy || engine.isUrnetwork -> ""
             else -> profileStore.selectedProfile().country.countryCode
         }
         return CountryMetadata.resolve(raw, null).takeIf { it.isKnown }

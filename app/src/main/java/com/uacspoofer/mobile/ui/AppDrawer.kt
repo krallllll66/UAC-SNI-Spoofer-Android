@@ -112,6 +112,7 @@ internal enum class DrawerDestination {
     TOR_SETTINGS,
     DIRECT_SETTINGS,
     FOXY_SETTINGS,
+    URNETWORK_SETTINGS,
     SUPPORT,
 }
 
@@ -142,6 +143,7 @@ internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (thi
     DrawerDestination.TOR_SETTINGS,
     DrawerDestination.DIRECT_SETTINGS,
     DrawerDestination.FOXY_SETTINGS -> true
+    DrawerDestination.URNETWORK_SETTINGS -> true
     else -> true
 }
 
@@ -167,6 +169,7 @@ private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
     add(DrawerItem(DrawerDestination.TOR_SETTINGS, "Tor settings", Icons.Outlined.Tune))
     add(DrawerItem(DrawerDestination.DIRECT_SETTINGS, "Direct settings", Icons.Outlined.Tune))
     add(DrawerItem(DrawerDestination.FOXY_SETTINGS, "Foxy settings", Icons.Outlined.Tune))
+    add(DrawerItem(DrawerDestination.URNETWORK_SETTINGS, "URnetwork settings", Icons.Outlined.Tune))
     // Support is always the last item, for every engine.
     add(DrawerItem(DrawerDestination.SUPPORT, "Support", Icons.Outlined.SupportAgent))
 }
@@ -502,6 +505,7 @@ private fun DrawerNavItem(
                         DrawerDestination.TOR_SETTINGS -> "تنظیمات Tor"
                         DrawerDestination.DIRECT_SETTINGS -> "تنظیمات Direct"
                         DrawerDestination.FOXY_SETTINGS -> "تنظیمات Foxy"
+                        DrawerDestination.URNETWORK_SETTINGS -> "تنظیمات URnetwork"
                         DrawerDestination.SUPPORT -> "پشتیبانی"
                     },
                 ),
