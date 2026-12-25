@@ -880,7 +880,8 @@ private fun HomeScreenContent(
             .homeRemoteDpad(onMenuClick),
     ) {
         if (com.uacspoofer.mobile.ui.theme.UacThemeState.theme == com.uacspoofer.mobile.ui.theme.AppTheme.GLASS) {
-            GlassBackdropLayers(logoAlpha = 0.34f)
+            // Home stays plain black: no logo, no glow.
+            Box(Modifier.fillMaxSize().background(Color(0xFF000000)))
         }
         val innerHeight = maxHeight -
             safeDrawingPadding.calculateTopPadding() -
