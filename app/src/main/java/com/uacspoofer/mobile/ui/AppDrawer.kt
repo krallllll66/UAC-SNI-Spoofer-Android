@@ -98,6 +98,7 @@ import kotlinx.coroutines.delay
 
 internal enum class DrawerDestination {
     HOME,
+    ENGINE_PICKER,
     CONFIGS,
     SNI_SCANNER,
     SNI_MAKER,
@@ -145,6 +146,7 @@ internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (thi
 
 private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
     add(DrawerItem(DrawerDestination.HOME, "Home", Icons.Outlined.Home))
+    add(DrawerItem(DrawerDestination.ENGINE_PICKER, "Connection method", Icons.Outlined.Public))
     if (mode.isFoxy) {
         // Foxy: country and account live in its own settings page.
     } else if (!mode.isXray) {
@@ -487,6 +489,7 @@ private fun DrawerNavItem(
                     item.label,
                     when (item.destination) {
                         DrawerDestination.HOME -> "خانه"
+                        DrawerDestination.ENGINE_PICKER -> "روش اتصال"
                         DrawerDestination.CONFIGS -> if (engineMode.isXray) "کانفیگ‌ها" else "انتخاب کشور"
                         DrawerDestination.SNI_SCANNER -> "SNI Scanner"
                         DrawerDestination.SNI_MAKER -> "ساخت کانفیگ"

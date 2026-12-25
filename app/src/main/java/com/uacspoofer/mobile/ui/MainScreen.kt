@@ -468,6 +468,7 @@ fun MainScreen(
                     controller = routeSpeedTestController,
                     onBackClick = { selectedDestination = DrawerDestination.HOME },
                 )
+                DrawerDestination.ENGINE_PICKER -> EnginePickerScreen(onMenuClick = openDrawer)
                 DrawerDestination.LIVE_LOGS -> LiveLogsScreen(onMenuClick = openDrawer)
                 DrawerDestination.APP_BYPASS -> AppBypassScreen(onMenuClick = openDrawer)
                 DrawerDestination.BATTERY -> BatteryManagementScreen(engineMode, onMenuClick = openDrawer)
@@ -838,7 +839,7 @@ private fun HomeScreenContent(
         guideReady = true
     }
     LaunchedEffect(engineMode.isTor, engineMode.isPow) {
-        if ((engineMode.isTor || engineMode.isPow) && !engineSeen) {
+        if (!engineSeen) {
             guideStore.markEngineSeen()
             engineSeen = true
         }
@@ -930,7 +931,7 @@ private fun HomeScreenContent(
                 accent = stateColors.accent,
                 compact = compact,
                 onMenuClick = onMenuClick,
-                engineToggleEnabled = true,
+                engineToggleEnabled = false,
                 onEngineLaidOut = { engineLayout = it },
                 modifier = Modifier
                     .fillMaxWidth()

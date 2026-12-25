@@ -150,6 +150,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** The water-like waves around the connect ring are off: the home page is a plain connect button. */
+private const val SHOW_HOME_WAVES = false
+
 @Composable
 internal fun HomeHeader(
     accent: Color,
@@ -594,7 +597,7 @@ internal fun ConnectButton(
                     )
                     // Water-like waves instead of straight hairlines, drifting slowly in the ring colours.
                     val phase = wavePhase.value
-                    repeat(tuned.hairlineCount.coerceIn(0, hairAlphas.size).coerceAtMost(3)) { index ->
+                    repeat(tuned.hairlineCount.coerceIn(0, hairAlphas.size).coerceAtMost(0)) { index ->
                         val gap = (tuned.hairlineStart + tuned.hairlineGap * index).dp.toPx()
                         val amp = (2.6f - index * 0.7f).dp.toPx()
                         val lobes = 9 + index * 3
@@ -617,7 +620,7 @@ internal fun ConnectButton(
                             blendMode = BlendMode.Plus,
                         )
                     }
-                    if (state == ConnectionState.CONNECTED) {
+                    if (SHOW_HOME_WAVES && state == ConnectionState.CONNECTED) {
                         // Once connected the same waves keep spreading outward, fading, to the edge of the screen.
                         val lastGap = (tuned.hairlineStart + tuned.hairlineGap * 2f).dp.toPx()
                         val step = 30.dp.toPx()
