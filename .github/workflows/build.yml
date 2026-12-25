@@ -10,6 +10,24 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Build URnetwork core (liburnetwork.so, arm64)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          cd core
+          pin() { git clone -q https://github.com/urnetwork/$1.git $1 && git -C $1 checkout -q $2; }
+          pin sdk a9197cdc58535131442ee683b1dc32096f0245aa
+          pin connect 3514941067d8939b6d661ff9875aa773e97b259b
+          pin glog fe810311aa908259ff133ce502bbf0618dd46a0c
+          pin goidenticons e94d63579c6b9031d8e110d75cb1f0a9d15ea30a
+          pin gvisor c0783dba2eeff7b79692a7f122ffee5f8bd837c1
+          cd urnetwork
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 GOFLAGS=-mod=mod go build -trimpath -ldflags "-s -w -checklinkname=0" -o ../../app/src/main/jniLibs/arm64-v8a/liburnetwork.so .
+          ls -l ../../app/src/main/jniLibs/arm64-v8a/liburnetwork.so
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - name: Android SDK/NDK
