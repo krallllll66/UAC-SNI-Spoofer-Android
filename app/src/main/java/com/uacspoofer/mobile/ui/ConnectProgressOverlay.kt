@@ -94,7 +94,6 @@ import com.uacspoofer.mobile.engine.pow.PowStatusStore
 import com.uacspoofer.mobile.engine.direct.DirectPhase
 import com.uacspoofer.mobile.engine.direct.DirectIpScan
 import com.uacspoofer.mobile.engine.direct.DirectIpStage
-import com.uacspoofer.mobile.engine.direct.DirectLaneState
 import com.uacspoofer.mobile.engine.direct.DirectStatusStore
 import com.uacspoofer.mobile.engine.direct.DirectStatus
 import com.uacspoofer.mobile.engine.tor.TorFlowState
@@ -634,45 +633,6 @@ private fun DirectConnectDetails(
                                         Icons.Outlined.Public, homeText("Selected DNS", "DNS منتخب"), label,
                                         homeText("Response time", "زمان پاسخ"), status.selectedDnsLatencyMs, font, resultAccent,
                                     )
-                                }
-                            }
-                            if (status.lanes.isNotEmpty()) {
-                                item("direct-lanes") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(homeText("Route lanes", "مسیرهای بررسی‌شده"), color = UacColors.TextSecondary,
-                                            fontSize = 11.sp, fontFamily = font)
-                                        status.lanes.forEach { lane ->
-                                            val ring = when (lane.state) {
-                                                DirectLaneState.OK -> UacColors.ConnectedGreen
-                                                DirectLaneState.FAILED -> UacColors.ErrorRed
-                                                DirectLaneState.CHECKING -> accent
-                                            }
-                                            MethodAttemptRow(
-                                                badge = when {
-                                                    lane.name.startsWith("h3") -> "H3"
-                                                    lane.name.startsWith("h2") -> "H2"
-                                                    lane.name.startsWith("x") -> "X"
-                                                    else -> "•"
-                                                },
-                                                title = when (lane.name) {
-                                                    "h3_scout" -> "H3 Scout"
-                                                    "h2_v6" -> "H2 IPv6"
-                                                    "h2_v4" -> "H2 IPv4"
-                                                    else -> lane.name
-                                                },
-                                                subtitle = homeLtr(lane.address),
-                                                status = when (lane.state) {
-                                                    DirectLaneState.OK -> homeText("Verified", "تأیید شد")
-                                                    DirectLaneState.FAILED -> homeText("Failed", "ناموفق")
-                                                    DirectLaneState.CHECKING -> homeText("Checking", "در حال بررسی")
-                                                },
-                                                ringColor = ring,
-                                                filled = lane.state != DirectLaneState.CHECKING,
-                                                pingMs = lane.handshakeMs,
-                                                font = font,
-                                            )
-                                        }
-                                    }
                                 }
                             }
                             if (scan != null) {
