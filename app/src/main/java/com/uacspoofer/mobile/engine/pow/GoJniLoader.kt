@@ -6,8 +6,6 @@ import java.io.File
 object GoJniLoader {
     const val XRAY_LIBRARY = "gojni"
     const val POW_LIBRARY = "gopsi"
-    const val UR_LIBRARY = "gourn"
-    const val UR_PROCESS_SUFFIX = ":urnet"
     const val POW_PROCESS_SUFFIX = ":uacpow"
     const val POW_SIDECAR_PROCESS_SUFFIX = ":uacpow2"
 
@@ -21,17 +19,8 @@ object GoJniLoader {
 
     @JvmStatic
     fun load() {
-        System.loadLibrary(
-            forcedLibrary ?: when {
-                isUrProcess() -> UR_LIBRARY
-                isPowProcess() -> POW_LIBRARY
-                else -> XRAY_LIBRARY
-            },
-        )
+        System.loadLibrary(forcedLibrary ?: if (isPowProcess()) POW_LIBRARY else XRAY_LIBRARY)
     }
-
-    @JvmStatic
-    fun isUrProcess(): Boolean = processName().endsWith(UR_PROCESS_SUFFIX)
 
     @JvmStatic
     fun isPowProcess(): Boolean = isPowProcessName(processName())
