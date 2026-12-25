@@ -223,29 +223,33 @@ internal fun FoxyConnectDetails(accent: Color, connecting: Boolean, modifier: Mo
             )
         }
         if (expanded) {
-            steps.forEachIndexed { i, step ->
-                val ring = when (step.state) {
-                    MiniStepState.DONE -> themeDoneColor()
-                    MiniStepState.RUNNING -> themeProgressColor()
-                    MiniStepState.FAILED -> UacColors.ErrorRed
-                    else -> FoxyFlowPending
+            // Top: only the stages the connection has passed through (plain rows, no rings).
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                steps.forEach { step ->
+                    val dot = when (step.state) {
+                        MiniStepState.DONE -> themeDoneColor()
+                        MiniStepState.RUNNING -> themeProgressColor()
+                        MiniStepState.FAILED -> UacColors.ErrorRed
+                        else -> FoxyFlowPending
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        PulseDot(dot, step.state == MiniStepState.RUNNING)
+                        Column(Modifier.weight(1f)) {
+                            Text(homeText(step.english, step.persian), color = UacColors.TextPrimary,
+                                fontSize = 12.sp, fontWeight = FontWeight.Medium, fontFamily = font)
+                            if (step.state == MiniStepState.RUNNING && step.detail.isNotBlank()) {
+                                Text(step.detail, color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font)
+                            }
+                        }
+                        if (step.state == MiniStepState.DONE) {
+                            Text(homeText("Done", "انجام شد"), color = UacColors.ConnectedGreen, fontSize = 10.sp, fontFamily = font)
+                        }
+                    }
                 }
-                val statusText = when (step.state) {
-                    MiniStepState.DONE -> homeText("Done", "انجام شد")
-                    MiniStepState.RUNNING -> homeText("Working", "در حال انجام")
-                    MiniStepState.FAILED -> homeText("Failed", "ناموفق")
-                    else -> homeText("Waiting", "در انتظار")
-                }
-                MethodAttemptRow(
-                    badge = (i + 1).toString(),
-                    title = homeText(step.english, step.persian),
-                    subtitle = step.detail.takeIf { it.isNotBlank() && step.state == MiniStepState.RUNNING },
-                    status = statusText,
-                    ringColor = ring,
-                    filled = step.state != MiniStepState.RUNNING,
-                    pingMs = null,
-                    font = font,
-                )
             }
             val last = status.log.lastOrNull()
             if (last != null) {

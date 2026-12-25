@@ -876,7 +876,7 @@ internal fun MethodAttemptRow(
 }
 
 @Composable
-private fun PulseDot(color: Color, pulsing: Boolean) {
+internal fun PulseDot(color: Color, pulsing: Boolean) {
     Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
         if (pulsing) {
             val t = rememberInfiniteTransition(label = "cpPulse")

@@ -464,6 +464,7 @@ internal fun ConnectButton(
     val neonTokens = styledTokens
     val gpuGlow = neonTokens != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val density = LocalDensity.current
+    val screenReachDp = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
     val outerGlow = remember { NeonGlowBuffer() }
     val innerGlow = remember { NeonGlowBuffer() }
     val buttonAlpha = neonTokens?.buttonAlpha ?: 1f
@@ -615,6 +616,36 @@ internal fun ConnectButton(
                             style = Stroke(width = tuned.hairlineWidth.dp.toPx() * 0.8f),
                             blendMode = BlendMode.Plus,
                         )
+                    }
+                    if (state == ConnectionState.CONNECTED) {
+                        // Once connected the same waves keep spreading outward, fading, to the edge of the screen.
+                        val lastGap = (tuned.hairlineStart + tuned.hairlineGap * 2f).dp.toPx()
+                        val step = 30.dp.toPx()
+                        val maxR = screenReachDp.dp.toPx()
+                        var k = 1
+                        while (k <= 16) {
+                            val base = tubeRadius + lastGap + k * step
+                            if (base > maxR) break
+                            val fade = (1f - base / maxR).coerceIn(0f, 1f)
+                            val wave = androidx.compose.ui.graphics.Path()
+                            val lobes = 12 + k
+                            val dir = if (k % 2 == 0) 1f else -1f
+                            for (i in 0..200) {
+                                val t = i * (2f * Math.PI.toFloat() / 200)
+                                val r = base + 3.dp.toPx() * sin(lobes * t + phase * dir)
+                                val x = center.x + r * cos(t)
+                                val y = center.y + r * sin(t)
+                                if (i == 0) wave.moveTo(x, y) else wave.lineTo(x, y)
+                            }
+                            wave.close()
+                            drawPath(
+                                path = wave,
+                                brush = ring((0.42f * fade).coerceIn(0.04f, 0.42f) * hairGain),
+                                style = Stroke(width = 1.2.dp.toPx()),
+                                blendMode = BlendMode.Plus,
+                            )
+                            k++
+                        }
                     }
                 }
             } else {
