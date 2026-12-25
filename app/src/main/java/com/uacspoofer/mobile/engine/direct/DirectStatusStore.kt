@@ -24,6 +24,58 @@ data class DirectIpCheck(
     val finished: Boolean get() = stage != DirectIpStage.HTTPS && stage != DirectIpStage.WIREGUARD
 }
 
+enum class DirectLaneState { CHECKING, OK, FAILED }
+
+/** One route lane the Direct core raced (h2_v4, h2_v6, h3_scout, xhope), read from its log. */
+data class DirectLane(
+    val name: String,
+    val address: String,
+    val state: DirectLaneState,
+    val handshakeMs: Long? = null,
+    val dataMs: Long? = null,
+) {
+    companion object {
+        private val CHECKING = Regex("Direct lane (\\S+) checking WireGuard over (\\S+)")
+        private val VERIFIED = Regex("Direct WireGuard HTTPS verified via \\S+ over (\\S+)(.*)")
+        private val HANDSHAKE = Regex("handshake_ms=(\\d+)")
+        private val DATA = Regex("data_ms=(\\d+)")
+
+        internal fun fromNativeLog(log: String): List<DirectLane> {
+            val lanes = linkedMapOf<String, DirectLane>()
+            for (raw in log.lineSequence()) {
+                val at = raw.indexOf("Direct ")
+                if (at < 0) continue
+                val line = raw.substring(at)
+                val checking = CHECKING.find(line)
+                if (checking != null) {
+                    lanes[checking.groupValues[1]] =
+                        DirectLane(checking.groupValues[1], checking.groupValues[2], DirectLaneState.CHECKING)
+                    continue
+                }
+                if (line.startsWith("Direct probe ") && "reason=" in line) {
+                    for ((k, v) in lanes.entries.toList()) {
+                        if (v.state == DirectLaneState.CHECKING && line.contains(v.address)) {
+                            lanes[k] = v.copy(
+                                state = DirectLaneState.FAILED,
+                                handshakeMs = HANDSHAKE.find(line)?.groupValues?.get(1)?.toLongOrNull(),
+                            )
+                        }
+                    }
+                    continue
+                }
+                val verified = VERIFIED.find(line) ?: continue
+                val hit = lanes.entries.lastOrNull { it.value.address == verified.groupValues[1] } ?: continue
+                lanes[hit.key] = hit.value.copy(
+                    state = DirectLaneState.OK,
+                    handshakeMs = HANDSHAKE.find(verified.groupValues[2])?.groupValues?.get(1)?.toLongOrNull(),
+                    dataMs = DATA.find(verified.groupValues[2])?.groupValues?.get(1)?.toLongOrNull(),
+                )
+            }
+            return lanes.values.toList()
+        }
+    }
+}
+
 data class DirectIpScan(
     val total: Int = 0,
     val checks: List<DirectIpCheck> = emptyList(),
@@ -108,6 +160,7 @@ data class DirectStatus(
     val openRung: Boolean = false,
     val exitCountryCode: String = "",
     val ipScan: DirectIpScan? = null,
+    val lanes: List<DirectLane> = emptyList(),
     val selectedDnsLabel: String? = null,
     val selectedDnsUrl: String? = null,
     val selectedDnsLatencyMs: Long? = null,
@@ -175,6 +228,10 @@ object DirectStatusStore {
     internal fun updateIpScan(scan: DirectIpScan) = mutable.update {
         if (it.ipScan == null || (it.phase != DirectPhase.BUILDING && it.phase != DirectPhase.SCANNING)) it
         else it.copy(phase = DirectPhase.SCANNING, progressPercent = 25, ipScan = scan, lastActivePhase = DirectPhase.SCANNING)
+    }
+
+    internal fun updateLanes(lanes: List<DirectLane>) = mutable.update {
+        if (it.lanes == lanes) it else it.copy(lanes = lanes)
     }
 
     fun reset() {

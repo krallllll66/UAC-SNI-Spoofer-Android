@@ -239,6 +239,7 @@ internal class DirectWireGuard(private val service: VpnService) {
             if (log == lastLog) return
             lastLog = log
             DirectIpScan.fromNativeLog(log)?.let(DirectStatusStore::updateIpScan)
+            DirectStatusStore.updateLanes(DirectLane.fromNativeLog(log))
         }
         var budgetExpired = false
         try {
