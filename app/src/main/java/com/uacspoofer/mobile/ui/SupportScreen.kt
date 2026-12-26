@@ -3,6 +3,14 @@ package com.uacspoofer.mobile.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.material.icons.outlined.OpenInNew
@@ -43,16 +52,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -60,10 +73,17 @@ import androidx.compose.ui.window.DialogProperties
 import com.uacspoofer.mobile.BuildConfig
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import com.uacspoofer.mobile.logging.AppLogRepository
+import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.platform.CAN_SHOW_DOWNLOADED_UPDATE
+import com.uacspoofer.mobile.platform.platformText
+import com.uacspoofer.mobile.platform.showDownloadedUpdate
 import com.uacspoofer.mobile.ui.theme.UacColors
 import com.uacspoofer.mobile.update.AppRelease
 import com.uacspoofer.mobile.update.AppUpdateManager
 import com.uacspoofer.mobile.update.UpdateUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 private val SupportPurple = Color(0xFF9A72FF)
 private val TelegramBlue = Color(0xFF37AEE2)
@@ -76,12 +96,13 @@ internal fun SupportScreen(
     onUpdate: (AppRelease) -> Unit,
 ) {
     val context = LocalContext.current
-    val baseTextStyle = LocalTextStyle.current
-    val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
-    CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
+    val direction = if (LocalHomePersian.current) LayoutDirection.Rtl else LayoutDirection.Ltr
+    CompositionLocalProvider(LocalLayoutDirection provides direction) {
         ToolPageScaffold(
             accent = SupportPurple,
+            textStyle = homeLocalizedTextStyle().copy(textAlign = TextAlign.Start),
             header = {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                 ToolPageHeader(
                     title = homeText("Support", "پشتیبانی"),
                     subtitle = homeText("Community, updates and project links", "ارتباط با ما، به‌روزرسانی‌ها و لینک‌های پروژه"),
@@ -89,10 +110,11 @@ internal fun SupportScreen(
                     accent = SupportPurple,
                     onMenuClick = onMenuClick,
                 )
+                }
             },
         ) {
                 item { SupportIntroCard() }
-                item { SectionLabel("Telegram") }
+                item { SupportSectionLabel(homeText("Telegram", "تلگرام")) }
                 item {
                     SupportLinkCard(
                         title = homeText("Telegram Channel", "کانال ${supportLtr("Telegram")}"),
@@ -111,7 +133,7 @@ internal fun SupportScreen(
                         onClick = { openExternalLink(context, TELEGRAM_GROUP_URL) },
                     )
                 }
-                item { SectionLabel(homeText("Application", "برنامه")) }
+                item { SupportSectionLabel(homeText("Application", "برنامه")) }
                 item {
                     VersionAndUpdateCard(
                         state = updateState,
@@ -122,7 +144,7 @@ internal fun SupportScreen(
                 item {
                     SupportLinkCard(
                         title = homeText("GitHub Project", "پروژه ${supportLtr("GitHub")}"),
-                        address = "Floxu1/UAC-SNI-Spoofer-Android",
+                        address = platformText("Floxu1/UAC-SNI-Spoofer-Android"),
                         icon = Icons.Outlined.NewReleases,
                         accent = SupportPurple,
                         onClick = { openExternalLink(context, AppUpdateManager.REPOSITORY_URL) },
@@ -132,6 +154,33 @@ internal fun SupportScreen(
         }
     }
 }
+
+@Composable
+private fun SupportSectionLabel(text: String) {
+    val persian = LocalHomePersian.current
+    Text(
+        text = if (persian) text else text.uppercase(),
+        color = UacColors.TextSecondary,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = if (persian) 0.sp else 1.2.sp,
+        textAlign = TextAlign.Start,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 3.dp),
+    )
+}
+
+@Composable
+private fun UpdateErrorToLog(state: UpdateUiState) {
+    if (state !is UpdateUiState.Error) return
+    LaunchedEffect(state) {
+        if (loggedUpdateError !== state) {
+            loggedUpdateError = state
+            AppLogRepository.warning(LogSource.APP, "Update failed: ${state.message}")
+        }
+    }
+}
+
+private var loggedUpdateError: UpdateUiState.Error? = null
 
 @Composable
 private fun SupportIntroCard() {
@@ -239,21 +288,32 @@ private fun VersionAndUpdateCard(
         is UpdateUiState.Downloading -> state.progress?.let {
             homeText("Downloading update… $it%", "در حال دانلود به‌روزرسانی… ${supportLtr("$it%")}")
         } ?: homeText("Downloading update…", "در حال دانلود به‌روزرسانی…")
-        is UpdateUiState.Ready -> localizedUpdateMessage(state.message)
-        is UpdateUiState.Error -> localizedUpdateMessage(state.message)
+        is UpdateUiState.Ready -> homeText(
+            "Downloaded. Open your Downloads folder and install the file.",
+            "دانلود شد. به پوشهٔ دانلودها برو و فایل رو نصب کن.",
+        )
+        is UpdateUiState.Error -> updateErrorText(state.message, LocalHomePersian.current)
     }
-    val statusColor = when (state) {
-        UpdateUiState.UpToDate -> UacColors.ConnectedGreen
-        is UpdateUiState.Available -> SupportPurple
-        is UpdateUiState.Error -> UacColors.ErrorRed
-        else -> UacColors.TextSecondary
-    }
+    UpdateErrorToLog(state)
+    val readyFile = (state as? UpdateUiState.Ready)?.fileName?.takeIf { CAN_SHOW_DOWNLOADED_UPDATE }
+    val scope = rememberCoroutineScope()
+    val statusColor by animateColorAsState(
+        targetValue = when (state) {
+            UpdateUiState.UpToDate -> UacColors.ConnectedGreen
+            is UpdateUiState.Available -> SupportPurple
+            is UpdateUiState.Error -> UacColors.ErrorRed
+            else -> UacColors.TextSecondary
+        },
+        animationSpec = UacMotion.standard(),
+        label = "updateStatusColor",
+    )
     val shape = RoundedCornerShape(21.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(ToolCardBrush, shape)
             .border(1.dp, Color.White.copy(alpha = 0.08f), shape)
+            .animateContentSize(UacMotion.size)
             .padding(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -266,7 +326,12 @@ private fun VersionAndUpdateCard(
             Spacer(Modifier.size(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(homeText("Current version", "نسخه فعلی"), color = UacColors.TextSecondary, fontSize = 10.5.sp)
-                Text("v${BuildConfig.VERSION_NAME}", color = UacColors.TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    homeLatinDigits(homeLtr("v${BuildConfig.VERSION_NAME}")),
+                    color = UacColors.TextPrimary,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
             if (state == UpdateUiState.Checking) {
                 CircularProgressIndicator(modifier = Modifier.size(21.dp), color = SupportPurple, strokeWidth = 2.dp)
@@ -285,21 +350,34 @@ private fun VersionAndUpdateCard(
         )
         Spacer(Modifier.height(12.dp))
         Button(
-            onClick = { if (availableRelease != null) onUpdate(availableRelease) else onCheckForUpdate() },
+            onClick = {
+                when {
+                    readyFile != null -> scope.launch(Dispatchers.IO) { showDownloadedUpdate(readyFile) }
+                    availableRelease != null -> onUpdate(availableRelease)
+                    else -> onCheckForUpdate()
+                }
+            },
             enabled = state !is UpdateUiState.Downloading && state != UpdateUiState.Checking,
             modifier = Modifier.fillMaxWidth().height(43.dp),
             shape = RoundedCornerShape(13.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6B49C7), contentColor = Color.White),
         ) {
             Icon(
-                if (availableRelease != null) Icons.Outlined.Download else Icons.Outlined.NewReleases,
+                when {
+                    readyFile != null -> Icons.Outlined.FolderOpen
+                    availableRelease != null -> Icons.Outlined.Download
+                    else -> Icons.Outlined.NewReleases
+                },
                 null,
                 modifier = Modifier.size(18.dp),
             )
             Spacer(Modifier.size(7.dp))
             Text(
-                if (availableRelease != null) homeText("Update now", "همین حالا به‌روزرسانی کن")
-                else homeText("Check for updates", "بررسی نسخه جدید"),
+                when {
+                    readyFile != null -> homeText("Open folder", "باز کردن پوشه")
+                    availableRelease != null -> homeText("Update now", "همین حالا به‌روزرسانی کن")
+                    else -> homeText("Check for updates", "بررسی نسخه جدید")
+                },
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -311,7 +389,6 @@ private fun VersionAndUpdateCard(
 internal fun AppUpdateDialog(
     state: UpdateUiState,
     onUpdate: (AppRelease) -> Unit,
-    onInstall: (UpdateUiState.Ready) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val release = when (state) {
@@ -324,7 +401,7 @@ internal fun AppUpdateDialog(
     val downloading = state is UpdateUiState.Downloading
     val title = when (state) {
         is UpdateUiState.Downloading -> homeText("Downloading update", "در حال دانلود به‌روزرسانی")
-        is UpdateUiState.Ready -> homeText("Ready to install", "آماده نصب")
+        is UpdateUiState.Ready -> homeText("Download complete", "دانلود کامل شد")
         is UpdateUiState.Error -> homeText("Update interrupted", "به‌روزرسانی متوقف شد")
         else -> homeText("A new update is ready", "نسخه جدید آماده‌ست")
     }
@@ -333,16 +410,28 @@ internal fun AppUpdateDialog(
             "The APK will be saved in Downloads.",
             "فایل نصب در پوشهٔ دانلودها ذخیره می‌شود.",
         )
-        is UpdateUiState.Ready -> localizedUpdateMessage(state.message)
-        is UpdateUiState.Error -> localizedUpdateMessage(state.message)
+        is UpdateUiState.Ready -> homeText(
+            "To finish the update, open the Downloads folder on your phone and install this file:",
+            "برای نصب نسخهٔ جدید، به پوشهٔ دانلودهای گوشی (${supportLtr("Downloads")}) برو و این فایل رو نصب کن:",
+        )
+        is UpdateUiState.Error -> updateErrorText(state.message, LocalHomePersian.current)
         else -> homeText(
             "Version ${release.version} is available. Download it securely from the official GitHub release.",
             "نسخه ${supportLtr(release.version)} آماده‌ست. فایل از ${supportLtr("Release")} رسمی ${supportLtr("GitHub")} به‌صورت امن دانلود می‌شه.",
         )
     }
 
-    val baseTextStyle = LocalTextStyle.current
-    val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
+    UpdateErrorToLog(state)
+    val readyFile = (state as? UpdateUiState.Ready)?.fileName?.takeIf { CAN_SHOW_DOWNLOADED_UPDATE }
+    val scope = rememberCoroutineScope()
+    val shownProgress by animateFloatAsState(
+        targetValue = ((state as? UpdateUiState.Downloading)?.progress ?: 0).coerceIn(0, 100) / 100f,
+        animationSpec = UacMotion.standard(),
+        label = "updateProgress",
+    )
+    val appeared = remember { MutableTransitionState(false).apply { targetState = true } }
+    val direction = if (LocalHomePersian.current) LayoutDirection.Rtl else LayoutDirection.Ltr
+    val localizedTextStyle = homeLocalizedTextStyle().copy(textAlign = TextAlign.Start)
     CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
     Dialog(
         onDismissRequest = { if (!downloading) onDismiss() },
@@ -356,6 +445,12 @@ internal fun AppUpdateDialog(
             modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.70f)).padding(22.dp),
             contentAlignment = Alignment.Center,
         ) {
+            CompositionLocalProvider(LocalLayoutDirection provides direction, LocalTextStyle provides localizedTextStyle) {
+            AnimatedVisibility(
+                visibleState = appeared,
+                enter = fadeIn(tween(UacMotion.PAGE_MS, easing = UacMotion.Enter)) +
+                    scaleIn(tween(UacMotion.PAGE_MS, easing = UacMotion.Enter), initialScale = 0.94f),
+            ) {
             Surface(
                 modifier = Modifier.fillMaxWidth().widthIn(max = 410.dp),
                 shape = RoundedCornerShape(28.dp),
@@ -363,7 +458,10 @@ internal fun AppUpdateDialog(
                 border = BorderStroke(1.dp, SupportPurple.copy(alpha = 0.38f)),
                 shadowElevation = 22.dp,
             ) {
-                Column(Modifier.padding(21.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    Modifier.animateContentSize(UacMotion.size).padding(21.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Box(
                         modifier = Modifier
                             .size(58.dp)
@@ -394,10 +492,14 @@ internal fun AppUpdateDialog(
                     Spacer(Modifier.height(14.dp))
                     Surface(color = SupportPurple.copy(alpha = 0.10f), shape = RoundedCornerShape(12.dp)) {
                         Text(
-                            "v${BuildConfig.VERSION_NAME}  →  v${release.version}",
+                            homeLatinDigits(
+                                if (state is UpdateUiState.Ready) supportLtr(state.fileName)
+                                else homeLtr("v${BuildConfig.VERSION_NAME}  →  v${release.version}"),
+                            ),
                             color = Color(0xFFD7CAFF),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
                         )
                     }
@@ -411,81 +513,65 @@ internal fun AppUpdateDialog(
                             )
                         } else {
                             LinearProgressIndicator(
-                                progress = { state.progress.coerceIn(0, 100) / 100f },
+                                progress = { shownProgress },
                                 modifier = Modifier.fillMaxWidth().height(4.dp),
                                 color = SupportPurple,
                                 trackColor = Color.White.copy(alpha = 0.08f),
                             )
                         }
                         Spacer(Modifier.height(7.dp))
-                        Text("${state.progress ?: 0}%", color = Color(0xFFD7CAFF), fontSize = 10.5.sp)
+                        Text(homeLtr("${state.progress ?: 0}%"), color = Color(0xFFD7CAFF), fontSize = 10.5.sp)
                     } else {
                         Spacer(Modifier.height(18.dp))
                         Button(
                             onClick = {
-                                if (state is UpdateUiState.Ready) onInstall(state) else onUpdate(release)
+                                when {
+                                    readyFile != null -> scope.launch(Dispatchers.IO) { showDownloadedUpdate(readyFile) }
+                                    state is UpdateUiState.Ready -> onDismiss()
+                                    else -> onUpdate(release)
+                                }
                             },
                             modifier = Modifier.fillMaxWidth().height(47.dp),
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7652D5), contentColor = Color.White),
                         ) {
-                            Icon(Icons.Outlined.Download, null, modifier = Modifier.size(19.dp))
-                            Spacer(Modifier.size(8.dp))
+                            if (readyFile != null) {
+                                Icon(Icons.Outlined.FolderOpen, null, modifier = Modifier.size(19.dp))
+                                Spacer(Modifier.size(8.dp))
+                            } else if (state !is UpdateUiState.Ready) {
+                                Icon(Icons.Outlined.Download, null, modifier = Modifier.size(19.dp))
+                                Spacer(Modifier.size(8.dp))
+                            }
                             Text(
-                                when (state) {
-                                    is UpdateUiState.Ready -> homeText("Install", "نصب")
-                                    is UpdateUiState.Error -> homeText("Try again", "دوباره امتحان کن")
-                                    else -> homeText("Download & install", "دانلود و نصب")
+                                when {
+                                    readyFile != null -> homeText("Open folder", "باز کردن پوشه")
+                                    state is UpdateUiState.Ready -> homeText("Got it", "متوجه شدم")
+                                    state is UpdateUiState.Error -> homeText("Try again", "دوباره امتحان کن")
+                                    else -> homeText("Download", "دانلود")
                                 },
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
-                        TextButton(onClick = onDismiss) {
-                            Text(
-                                if (state is UpdateUiState.Ready) homeText("Close", "بستن") else homeText("Later", "بعداً"),
-                                color = UacColors.TextSecondary,
-                            )
+                        if (state !is UpdateUiState.Ready) {
+                            TextButton(onClick = onDismiss) {
+                                Text(homeText("Later", "بعداً"), color = UacColors.TextSecondary)
+                            }
+                        } else if (readyFile != null) {
+                            TextButton(onClick = onDismiss) {
+                                Text(homeText("Got it", "متوجه شدم"), color = UacColors.TextSecondary)
+                            }
                         }
                     }
                 }
+            }
+            }
             }
         }
     }
     }
 }
 
-@Composable
-private fun localizedUpdateMessage(message: String): String {
-    if (!LocalHomePersian.current) return message
-    return when {
-        message == "Android installer opened. Confirm the update to finish." ->
-            "نصب‌کننده ${supportLtr("Android")} باز شد. برای تکمیل به‌روزرسانی، نصب رو تأیید کن."
-        message == "Allow installs from this app; the installer will open when you return." ->
-            "اجازه نصب از این برنامه رو فعال کن؛ وقتی برگردی نصب‌کننده باز می‌شه."
-        message == "Android installer is unavailable" -> "نصب‌کننده ${supportLtr("Android")} در دسترس نیست"
-        message == "The APK was saved to Downloads. Tap Install to continue." ->
-            "فایل نصب در پوشهٔ دانلودها ذخیره شد. برای ادامه «نصب» را بزنید."
-        message == "The installer could not open this APK. Open it from Downloads." ->
-            "نصب‌کننده فایل را باز نکرد. فایل نصب را از پوشهٔ دانلودها باز کنید."
-        message == "Allow storage access to save the APK in Downloads." ->
-            "برای ذخیرهٔ فایل نصب در پوشهٔ دانلودها، اجازهٔ دسترسی به حافظه را بدهید."
-        message == "Could not check GitHub Releases" -> "بررسی نسخه‌های جدید ${supportLtr("GitHub")} انجام نشد"
-        message == "The update could not be downloaded" -> "به‌روزرسانی دانلود نشد"
-        message.startsWith("GitHub Releases returned HTTP ") ->
-            "${supportLtr("GitHub Releases")} با خطای ${supportLtr("HTTP ${message.substringAfterLast(' ')}")} پاسخ داد"
-        message.startsWith("Download failed (code ") ->
-            "دانلود انجام نشد ${supportLtr(message.substringAfter("Download failed "))}"
-        message == "Download stopped unexpectedly" -> "دانلود ناگهان متوقف شد"
-        message == "The downloaded APK could not be opened" -> "فایل ${supportLtr("APK")} دانلودشده باز نشد"
-        message == "Downloaded APK URI is unavailable" -> "آدرس فایل ${supportLtr("APK")} دانلودشده در دسترس نیست"
-        message == "The latest release has no readable version" -> "نسخه ${supportLtr("Release")} جدید قابل تشخیص نیست"
-        message.startsWith("Release ") && "does not include a signed APK" in message ->
-            "این ${supportLtr("Release")} فایل ${supportLtr("APK")} امضاشده‌ی همین معماری رو نداره"
-        else -> "به‌روزرسانی انجام نشد. دوباره امتحان کن."
-    }
-}
-
-private fun supportLtr(value: String): String = "\u2066$value\u2069"
+internal fun supportLtr(value: String): String = "\u2066$value\u2069"
 
 internal fun openExternalLink(context: Context, url: String) {
     runCatching {

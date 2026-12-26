@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.uacspoofer.mobile.core.ConnectionState
 import com.uacspoofer.mobile.core.ConnectionStateStore
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 import com.uacspoofer.mobile.mci.MciEdge
@@ -210,6 +211,8 @@ internal fun filterRestorableFinalRows(
     val valid = validCandidateIds.toHashSet()
     return rows.filter { it.candidateId in valid }
 }
+
+private fun mtuPart(mtu: Int): String = if (PlatformFeatures.TUN_INTERFACE) "  •  MTU $mtu" else ""
 
 private fun routeEndpointSubnet(endpoint: String): String? {
     val address = if (endpoint.startsWith('[')) {
@@ -1458,7 +1461,7 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         val transferRate = if (measurableTransfers == 0) 0.5 else {
             (row.transferSuccessCount.toDouble() / measurableTransfers).coerceIn(0.0, 1.0)
         }
-        val nativeQuality = if (row.stageReached >= RouteTournamentStage.MTU_VALIDATION) {
+        val nativeQuality = if (PlatformFeatures.TUN_INTERFACE && row.stageReached >= RouteTournamentStage.MTU_VALIDATION) {
             if (row.mtuValidated) 1.0 else 0.0
         } else {
             0.5
@@ -1581,7 +1584,7 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         return RouteSpeedRow(
             candidateId = candidate.id,
             label = candidate.label,
-            route = "${candidate.edge.address}:${candidate.edge.port}  •  $resolver  •  $fragment  •  MTU ${candidate.settings.tunMtu}",
+            route = "${candidate.edge.address}:${candidate.edge.port}  •  $resolver  •  $fragment${mtuPart(candidate.settings.tunMtu)}",
             edgeKey = "${candidate.edge.address}:${candidate.edge.port}",
             resolverKey = resolver,
             fragmentKey = fragment,
@@ -1637,7 +1640,9 @@ internal class RouteSpeedTestController private constructor(context: Context) {
             preferences.getString(KEY_STAGE, RouteTournamentStage.QUALIFIER.name)
                 ?: RouteTournamentStage.QUALIFIER.name,
         )
-    }.getOrDefault(RouteTournamentStage.QUALIFIER)
+    }.getOrDefault(RouteTournamentStage.QUALIFIER).let { stage ->
+        if (!PlatformFeatures.TUN_INTERFACE && stage == RouteTournamentStage.MTU_VALIDATION) stage.next() else stage
+    }
 
     private fun restoreStageIds(stage: RouteTournamentStage): List<String>? =
         preferences.getString(stageIdsKey(stage), null)
@@ -1896,7 +1901,7 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         return RouteSpeedRow(
             candidateId = saved.id,
             label = saved.label,
-            route = "${saved.address}:${saved.port}  •  $resolver  •  $fragment  •  MTU ${saved.tunMtu}",
+            route = "${saved.address}:${saved.port}  •  $resolver  •  $fragment${mtuPart(saved.tunMtu)}",
             edgeKey = "${saved.address}:${saved.port}",
             resolverKey = resolver,
             fragmentKey = fragment,
@@ -1924,7 +1929,7 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         return RouteSpeedRow(
             candidateId = details.id,
             label = details.label,
-            route = "${details.edge}  •  ${details.resolver}  •  ${details.fragment}  •  MTU ${details.mtu}",
+            route = "${details.edge}  •  ${details.resolver}  •  ${details.fragment}${mtuPart(details.mtu)}",
             edgeKey = details.edge,
             resolverKey = details.resolver,
             fragmentKey = details.fragment,
@@ -2013,7 +2018,7 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         val base = candidate?.let(::initialRow) ?: RouteSpeedRow(
             candidateId = details.id,
             label = details.label,
-            route = "${details.edge}  •  ${details.resolver}  •  ${details.fragment}  •  MTU ${details.mtu}",
+            route = "${details.edge}  •  ${details.resolver}  •  ${details.fragment}${mtuPart(details.mtu)}",
             edgeKey = details.edge,
             resolverKey = details.resolver,
             fragmentKey = details.fragment,
@@ -2052,7 +2057,7 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         val base = candidate?.let(::initialRow) ?: RouteSpeedRow(
             candidateId = saved.id,
             label = saved.label,
-            route = "${saved.address}:${saved.port}  •  $resolver  •  $fragment  •  MTU ${saved.tunMtu}",
+            route = "${saved.address}:${saved.port}  •  $resolver  •  $fragment${mtuPart(saved.tunMtu)}",
             edgeKey = "${saved.address}:${saved.port}",
             resolverKey = resolver,
             fragmentKey = fragment,
@@ -2688,7 +2693,8 @@ internal class RouteSpeedTestController private constructor(context: Context) {
 
     private fun RouteTournamentStage.next(): RouteTournamentStage = when (this) {
         RouteTournamentStage.QUALIFIER -> RouteTournamentStage.VERIFICATION
-        RouteTournamentStage.VERIFICATION -> RouteTournamentStage.MTU_VALIDATION
+        RouteTournamentStage.VERIFICATION ->
+            if (PlatformFeatures.TUN_INTERFACE) RouteTournamentStage.MTU_VALIDATION else RouteTournamentStage.STABILITY
         RouteTournamentStage.MTU_VALIDATION -> RouteTournamentStage.STABILITY
         RouteTournamentStage.STABILITY -> RouteTournamentStage.STRESS
         RouteTournamentStage.STRESS -> RouteTournamentStage.CHAMPIONSHIP
@@ -2700,7 +2706,8 @@ internal class RouteSpeedTestController private constructor(context: Context) {
         RouteTournamentStage.QUALIFIER -> null
         RouteTournamentStage.VERIFICATION -> RouteTournamentStage.QUALIFIER
         RouteTournamentStage.MTU_VALIDATION -> RouteTournamentStage.VERIFICATION
-        RouteTournamentStage.STABILITY -> RouteTournamentStage.MTU_VALIDATION
+        RouteTournamentStage.STABILITY ->
+            if (PlatformFeatures.TUN_INTERFACE) RouteTournamentStage.MTU_VALIDATION else RouteTournamentStage.VERIFICATION
         RouteTournamentStage.STRESS -> RouteTournamentStage.STABILITY
         RouteTournamentStage.CHAMPIONSHIP -> RouteTournamentStage.STRESS
         RouteTournamentStage.COMPLETE -> RouteTournamentStage.CHAMPIONSHIP

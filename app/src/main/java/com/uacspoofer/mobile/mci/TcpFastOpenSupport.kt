@@ -1,9 +1,5 @@
 package com.uacspoofer.mobile.mci
 
-/**
- * Xray fails the dial when TCP_FASTOPEN_CONNECT cannot be set, so TFO is only emitted on Linux
- * kernels 4.11+ (where that option exists). Older kernels and non-Android test JVMs get nothing.
- */
 internal object TcpFastOpenSupport {
     val kernelSupports: Boolean by lazy { supports(System.getProperty("os.name"), System.getProperty("os.version")) }
 

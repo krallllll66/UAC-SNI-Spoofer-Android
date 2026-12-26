@@ -7,6 +7,7 @@
 
 package com.uacspoofer.mobile.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -91,12 +92,23 @@ internal fun BatteryManagementScreen(engineMode: EngineMode, onMenuClick: () -> 
                                 val selected = settings == preset.forEngine(settings, engineMode.isDirect) &&
                                     (!maxSaver || powOptimized != false)
                                 val shape = RoundedCornerShape(10.dp)
+                                // The mark moves softly from one mode to the other.
+                                val fill by animateColorAsState(
+                                    targetValue = if (selected) accent.copy(alpha = 0.15f) else UacColors.Surface,
+                                    animationSpec = UacMotion.quick(),
+                                    label = "battery-mode-fill",
+                                )
+                                val edge by animateColorAsState(
+                                    targetValue = if (selected) accent else UacColors.CardBorder,
+                                    animationSpec = UacMotion.quick(),
+                                    label = "battery-mode-edge",
+                                )
                                 Box(
                                     modifier = Modifier.weight(1f)
                                         .heightIn(min = 48.dp)
                                         .clip(shape)
-                                        .background(if (selected) accent.copy(alpha = 0.15f) else UacColors.Surface)
-                                        .border(1.dp, if (selected) accent else UacColors.CardBorder, shape)
+                                        .background(fill)
+                                        .border(1.dp, edge, shape)
                                         .selectable(selected, role = Role.RadioButton) {
                                             store.save(preset.forEngine(store.snapshot(), engineMode.isDirect))
                                             if (maxSaver && powStore != null && powOptimized == false) {

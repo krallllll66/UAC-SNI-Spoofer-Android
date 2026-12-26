@@ -1,13 +1,12 @@
 package com.uacspoofer.mobile.auto
 
+import com.uacspoofer.mobile.profiles.ProfileLink
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
-/** How the network filters TLS: by SNI (MCI-like, needs ECH) or by IP (Irancell/Rightel-like). */
 enum class DpiType { SNI, IP, UNKNOWN }
 
-/** The three Patterniha shapes of one node, plus anything else. */
 enum class AutoVariant { ECH, FM, IPV6, OTHER }
 
 data class AutoCandidate(
@@ -15,11 +14,9 @@ data class AutoCandidate(
     val variant: AutoVariant,
     val address: String,
     val nodeKey: String,
-    /** Set when this is a clean-IP copy of a Cloudflare config. */
     val cleanIp: Boolean = false,
 )
 
-/** Source for Engine 1 Auto; kept separate from manually imported Patterniha URLs. */
 object AutoConfigFeed {
     const val ID = "freeport-alive-v1"
     const val RAW_URL = "https://raw.githubusercontent.com/mhammaddawudi/freeport/configs/alive.txt"
@@ -32,7 +29,6 @@ object AutoConfigFeed {
     )
 }
 
-/** Pure parsing/ordering of Auto config lists (also used for Patterniha imports). */
 object PatternihaList {
     const val RAW_URL = "https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt"
     const val JSDELIVR_URL = "https://cdn.jsdelivr.net/gh/patterniha/Free-Configs@main/configs.txt"
@@ -41,7 +37,6 @@ object PatternihaList {
 
     private val ECH_KEYS = setOf("ech", "echcl", "echconfiglist")
 
-    /** The URL itself first; Patterniha URLs fall back to the other mirrors. */
     fun mirrorsFor(url: String): List<String> {
         val clean = url.trim()
         if (!clean.contains("patterniha/Free-Configs", ignoreCase = true)) return listOf(clean)
@@ -51,7 +46,7 @@ object PatternihaList {
     fun parse(text: String): List<AutoCandidate> = text.lineSequence()
         .map(String::trim)
         .filter { it.startsWith("vless://", ignoreCase = true) || it.startsWith("trojan://", ignoreCase = true) }
-        .distinct()
+        .distinctBy { it.substringBefore('#') }
         .mapNotNull(::classify)
         .toList()
 
@@ -76,18 +71,12 @@ object PatternihaList {
         return ECH_KEYS.firstNotNullOfOrNull { query[it]?.takeIf(String::isNotBlank) }.orEmpty().replace(' ', '+')
     }
 
-    /**
-     * MCI-like (SNI filtering): ECH first, then the fragment (fm) variant.
-     * Irancell/Rightel-like (IP filtering): fm first (clean-IP copies lead), then ECH.
-     * IPv6 only when the network has IPv6. Unknown interleaves ECH and fm.
-     */
     fun order(candidates: List<AutoCandidate>, dpi: DpiType, hasIpv6: Boolean, limit: Int): List<AutoCandidate> {
         val pool = candidates.filter { hasIpv6 || it.variant != AutoVariant.IPV6 }
         val groups = pool.groupBy(AutoCandidate::variant).mapValues { (_, list) -> diversify(list) }
         fun g(v: AutoVariant) = groups[v].orEmpty()
         val fm = g(AutoVariant.FM).sortedByDescending { if (dpi == DpiType.IP) it.cleanIp else false }
         val ordered = when (dpi) {
-            // Never let one variant fill the whole capped test: interleave, preferred variant first.
             DpiType.SNI -> interleave(g(AutoVariant.ECH), fm) + g(AutoVariant.OTHER) + g(AutoVariant.IPV6)
             DpiType.IP -> interleave(fm, g(AutoVariant.ECH)) + g(AutoVariant.OTHER) + g(AutoVariant.IPV6)
             DpiType.UNKNOWN -> interleave(g(AutoVariant.ECH), fm) + g(AutoVariant.OTHER) + g(AutoVariant.IPV6)
@@ -95,7 +84,8 @@ object PatternihaList {
         return ordered.distinctBy(AutoCandidate::uri).take(limit)
     }
 
-    /** Round-robin across servers so one host cannot fill a whole batch. */
+    fun usesDpi(candidates: List<AutoCandidate>): Boolean = candidates.any { it.variant == AutoVariant.FM }
+
     internal fun diversify(list: List<AutoCandidate>): List<AutoCandidate> {
         val byServer = list.groupBy { it.nodeKey.split('|').getOrElse(2) { "" } }.values.map { ArrayDeque(it) }
         val out = ArrayList<AutoCandidate>(list.size)
@@ -124,7 +114,6 @@ object PatternihaList {
         }
     }
 
-    /** Same link dialing [address] instead (clean-IP copy). */
     fun withAddress(uri: String, address: String): String {
         val scheme = uri.substringBefore("://")
         val rest = uri.substringAfter("://")
@@ -138,7 +127,6 @@ object PatternihaList {
         return "$scheme://$prefix$host$port${rest.substring(authorityEnd)}"
     }
 
-    /** Swaps the ECH value (domain+resolver form) for a fetched base64 ECHConfigList. */
     fun withEchKey(uri: String, key: String): String {
         val encoded = URLEncoder.encode(key, StandardCharsets.UTF_8.name())
         return Regex("([?&])(?i:ech|echcl|echconfiglist)=[^&#]*").replace(uri) { m -> "${m.groupValues[1]}ech=$encoded" }
@@ -158,38 +146,35 @@ object PatternihaList {
     }
 
     fun displayName(uri: String): String =
-        decode(uri.substringAfter('#', "")).trim().ifBlank { addressOf(uri).orEmpty() }.take(60)
+        ProfileLink.shorten(ProfileLink.decodeName(uri.substringAfter('#', "")).ifBlank { addressOf(uri).orEmpty() }, 60)
 
     private fun decode(value: String): String =
         runCatching { URLDecoder.decode(value, StandardCharsets.UTF_8.name()) }.getOrDefault(value)
 }
 
-/** One tested config remembered for a network. [uri] keeps the ECH domain form; keys are fetched at connect. */
 data class AutoRankedEntry(
     val uri: String,
     val delayMs: Long,
     val testedAt: Long,
     val failures: Int = 0,
-    /** Measured throughput after a connect (0 = not measured yet). */
     val kbps: Long = 0,
 )
 
-/** Pure per-network ranking cache logic (unit-tested). */
 object AutoRanking {
     const val KEEP = 10
     const val STALE_MS = 24L * 60 * 60 * 1000
     const val MAX_FAILURES = 2
 
-    fun healthy(entries: List<AutoRankedEntry>, now: Long): List<AutoRankedEntry> = entries
-        .filter { now - it.testedAt in 0..STALE_MS && it.failures < MAX_FAILURES }
-        .sortedBy(::score)
+    fun healthy(entries: List<AutoRankedEntry>, now: Long): List<AutoRankedEntry> {
+        val kept = entries.filter { now - it.testedAt in 0..STALE_MS && it.failures < MAX_FAILURES }
+        val typical = typicalKbps(kept)
+        return kept.sortedBy { score(it, typical) }
+    }
 
-    /**
-     * Expected time to first byte plus a 256 KB transfer: combines real delay and real speed.
-     * Unmeasured entries assume an average link so fresh results still compete.
-     */
-    fun score(e: AutoRankedEntry): Long =
-        e.delayMs + if (e.kbps > 0) SPEED_SAMPLE_KBIT * 1000 / e.kbps else UNMEASURED_TRANSFER_MS
+    fun score(e: AutoRankedEntry, typicalKbps: Long = 0L): Long {
+        val kbps = if (e.kbps > 0) e.kbps else typicalKbps
+        return e.delayMs + if (kbps > 0) SPEED_SAMPLE_KBIT * 1000 / kbps else UNMEASURED_TRANSFER_MS
+    }
 
     const val SPEED_SAMPLE_KBIT = 2048L
     const val UNMEASURED_TRANSFER_MS = 800L
@@ -199,11 +184,10 @@ object AutoRanking {
 
     fun needsBootstrap(entries: List<AutoRankedEntry>, now: Long): Boolean = healthy(entries, now).isEmpty()
 
-    /** Fresh results first (by delay), then still-healthy older ones; top [KEEP]. */
     fun merge(old: List<AutoRankedEntry>, fresh: List<AutoRankedEntry>, now: Long): List<AutoRankedEntry> {
         val freshSorted = fresh.sortedBy(AutoRankedEntry::delayMs)
         val seen = freshSorted.mapTo(HashSet(), AutoRankedEntry::uri)
-        val oldSpeed = old.associate { it.uri to it.kbps }
+        val oldSpeed = old.associate { it.uri to if (it.kbps > FAILED_KBPS) it.kbps else 0L }
         val carried = freshSorted.map { if (it.kbps == 0L) it.copy(kbps = oldSpeed[it.uri] ?: 0L) else it }
         val kept = healthy(old, now).filter { it.uri !in seen }
         return (carried + kept).take(KEEP)
@@ -212,14 +196,36 @@ object AutoRanking {
     fun markFailure(entries: List<AutoRankedEntry>, uri: String): List<AutoRankedEntry> =
         entries.map { if (it.uri == uri) it.copy(failures = it.failures + 1) else it }
 
-    fun markSuccess(entries: List<AutoRankedEntry>, uri: String): List<AutoRankedEntry> =
-        entries.map { if (it.uri == uri) it.copy(failures = 0) else it }
+    fun markSuccess(entries: List<AutoRankedEntry>, uri: String, now: Long): List<AutoRankedEntry> =
+        entries.map { if (it.uri == uri) it.copy(failures = 0, testedAt = now) else it }
+
+    const val FAILED_KBPS = 1L
+
+    fun speedResults(samples: Map<String, Long?>): Map<String, Long> {
+        if (samples.values.none { it != null && it > 0 }) return emptyMap()
+        return samples.mapValues { (_, kbps) -> kbps?.takeIf { it > 0 } ?: FAILED_KBPS }
+    }
+
+    fun typicalKbps(entries: List<AutoRankedEntry>): Long {
+        val measured = entries.map(AutoRankedEntry::kbps).filter { it > FAILED_KBPS }.sorted()
+        return if (measured.isEmpty()) 0L else measured[measured.size / 2]
+    }
+
+    fun combine(lists: List<List<AutoRankedEntry>>): List<AutoRankedEntry> {
+        val latest = LinkedHashMap<String, AutoRankedEntry>()
+        lists.flatten().forEach { entry ->
+            val known = latest[entry.uri]
+            val newer = known == null || entry.testedAt > known.testedAt ||
+                entry.testedAt == known.testedAt && entry.failures > known.failures
+            if (newer) latest[entry.uri] = entry
+        }
+        return latest.values.toList()
+    }
 
     fun encode(entries: List<AutoRankedEntry>): String =
         entries.joinToString("\n") { "${it.delayMs}\t${it.testedAt}\t${it.failures}\t${it.kbps}\t${it.uri}" }
 
     fun decode(text: String?): List<AutoRankedEntry> = text.orEmpty().lineSequence().mapNotNull { line ->
-        // v2 lines carry kbps before the uri; v1 lines (build 443/444) do not.
         val v2 = line.split('\t', limit = 5).takeIf { it.size == 5 && it[3].toLongOrNull() != null && it[4].isNotBlank() }
         val parts = v2 ?: line.split('\t', limit = 4)
         if (parts.size < 4 || parts.last().isBlank()) return@mapNotNull null
@@ -233,7 +239,6 @@ object AutoRanking {
     }.toList()
 }
 
-/** Port of the desktop classify_dpi plus the carrier vote (unit-tested). */
 object DpiDecision {
     data class Result(val dpi: DpiType, val confidence: String, val by: String)
 
@@ -248,7 +253,6 @@ object DpiDecision {
         return Result(carrierHint(carrierClass), "low", "carrier")
     }
 
-    /** MCI filters by SNI; Irancell and Rightel filter by IP. */
     fun carrierHint(carrierClass: String): DpiType = when (carrierClass.lowercase()) {
         "mci" -> DpiType.SNI
         "irancell", "rightel" -> DpiType.IP

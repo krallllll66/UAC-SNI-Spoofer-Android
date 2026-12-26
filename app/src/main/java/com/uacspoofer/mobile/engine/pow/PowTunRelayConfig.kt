@@ -4,18 +4,12 @@ internal object PowTunRelayConfig {
     const val MIN_MTU = 1_200
     const val MAX_MTU = 1_280
     const val DEFAULT_MTU = 1_280
-    /** Ceiling for an MTU the user picks in Advanced settings. */
     const val MAX_CUSTOM_MTU = 1_400
     const val FAKE_NET = "100.64.0.0"
     const val FAKE_MASK = "255.192.0.0"
-    // Isolated to PoW — does not affect TorTunRelayConfig (its own yaml is untouched).
     const val CONNECT_TIMEOUT_MS = 2_000
     const val TCP_BUFFER_SIZE = 262_144
     const val UDP_TIMEOUT_MS = 20_000
-    // hev mapdns: LRU of name -> fake IP. The answer TTL is fixed at 1s inside
-    // hev and is answered locally, so re-asks cost nothing; what matters is
-    // that a long session never evicts a name a live connection still uses.
-    // 100.64.0.0/10 has room for 4M entries; 32768 costs ~256KB of slots.
     const val MAPDNS_CACHE_SIZE = 32_768
 
     fun mtuForChain(preferred: Int, networkMtu: Int = 0, ceiling: Int = MAX_MTU): Int {

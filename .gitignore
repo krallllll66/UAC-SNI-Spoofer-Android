@@ -26,3 +26,7 @@ keystore.properties
 core/aether/target-android/
 core/android-libs/
 **/AGENTS.md
+/desktop/.gradle/
+/desktop/.kotlin/
+/desktop/tools/
+/desktop/native/**/target/

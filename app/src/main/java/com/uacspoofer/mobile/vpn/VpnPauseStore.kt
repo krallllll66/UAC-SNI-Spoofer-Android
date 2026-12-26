@@ -5,11 +5,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Session-only "pause tunnel" flag. Does not persist across process death.
- * Cleared on full disconnect. Engines honor this by routing everything direct
- * without tearing down the VPN interface or discarding session keys.
- */
 object VpnPauseStore {
     private val flag = AtomicBoolean(false)
     private val mutable = MutableStateFlow(false)

@@ -14,21 +14,6 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 
-/**
- * Picks a second exit for AI domains out of the user's own profile library and learns which
- * exits actually work.
- *
- * AI services reject the tunnel by exit country or exit reputation, so the fix is a different
- * exit rather than a different transport. Every candidate is one of the profiles the user
- * already has, dialled over the Cloudflare edge the main tunnel just proved reachable, so no
- * new server, credential or user action is involved.
- *
- * Each connect carries one candidate and then measures it through the local SOCKS inbound,
- * which forces the request into Xray and through the AI routing rule. A candidate that
- * answers is remembered and reused; one that is refused is written off and the next connect
- * tries the following profile. When nothing is left the plan is null and AI domains ride the
- * main tunnel exactly as they did before this feature existed.
- */
 class AiRouteController(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -41,10 +26,6 @@ class AiRouteController(context: Context) {
             if (value) forgetVerdicts()
         }
 
-    /**
-     * Never touches the network so the connect path pays nothing. A known-good exit wins,
-     * otherwise the first untried profile is carried so this connect doubles as its trial.
-     */
     fun planFor(activeProfile: ProxyProfile, edge: MciEdge): AiRoutePlan? {
         if (!enabled) return null
         val candidates = candidates(activeProfile)
@@ -55,10 +36,6 @@ class AiRouteController(context: Context) {
         return AiRoutePlan(chosen, edge).takeIf(AiRoutePlan::isUsable)
     }
 
-    /**
-     * The active profile is the one AI services just refused, so it is never a candidate.
-     * Order is stable so the rotation makes progress instead of retrying the same profile.
-     */
     private fun candidates(activeProfile: ProxyProfile): List<ProxyProfile> =
         runCatching {
             profileStore.snapshot().allProfiles
@@ -67,11 +44,6 @@ class AiRouteController(context: Context) {
                 .take(MAX_CANDIDATES)
         }.getOrDefault(emptyList())
 
-    /**
-     * Confirms the carried exit really opens AI hosts and records the verdict. Probing goes
-     * through the local SOCKS inbound so it cannot slip out over IPv6 the way a plain
-     * request can while the TUN carries IPv4 only.
-     */
     suspend fun verifyAfterConnect(plan: AiRoutePlan?, socksHost: String, socksPort: Int) {
         if (plan == null) {
             AppLogRepository.info(LogSource.ADAPTIVE, "AI exit not applied; AI domains use the main tunnel")
@@ -98,10 +70,6 @@ class AiRouteController(context: Context) {
         }
     }
 
-    /**
-     * A single AI host answering over the hop is the whole test. Status is what matters:
-     * a country or reputation block answers 403 while a working exit answers 2xx or 3xx.
-     */
     private fun probeThroughSocks(socksHost: String, socksPort: Int): Boolean {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved(socksHost, socksPort))
         return AiRouteDomains.REACHABILITY_PROBES.any { url ->
@@ -128,7 +96,6 @@ class AiRouteController(context: Context) {
         prefs.edit().putInt(KEY_VERDICT_PREFIX + profileId, verdict).apply()
     }
 
-    /** Verdicts age out with the network, so a manual re-enable starts the search over. */
     private fun forgetVerdicts() {
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith(KEY_VERDICT_PREFIX) }.forEach(editor::remove)

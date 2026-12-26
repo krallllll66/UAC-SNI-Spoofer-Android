@@ -47,8 +47,6 @@ internal class OpenRungNetwork(val network: Network, val iface: String, val addr
             val transports = listOf(NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_ETHERNET,
                 NetworkCapabilities.TRANSPORT_CELLULAR)
             val selectedTransports = transports.filter { activeCaps?.hasTransport(it) == true }
-            // A VPN inherits its underlying transport. Keep the user's selected network
-            // ahead of an idle cellular or Wi-Fi connection that Android also keeps alive.
             val networks = (listOfNotNull(active) + cm.allNetworks).distinct().sortedByDescending { network ->
                 val caps = cm.getNetworkCapabilities(network)
                 network == active || transports.any { activeCaps?.hasTransport(it) == true && caps?.hasTransport(it) == true }
@@ -190,7 +188,6 @@ internal class OpenRungBroker(private val network: Network, private val context:
     }
 
     companion object {
-        // Production trust anchors published in OpenRung brokerapi/signing.go (active and standby).
         private val keys = listOf("176c03cbc70833285abcea75f2a0e137bd687629142408c22806a86308bd4974",
             "5b2698cfa7a796c671a30aabd5475d55095b91464221f051837eb8fe01f36ea2").map { Hex.decode(it) }
         private fun timestamp(value: String): Long {
@@ -240,7 +237,6 @@ internal class OpenRungBroker(private val network: Network, private val context:
                 .distinct().sorted()
         }
 
-        /** Both signed descriptors must name the same listener. Keep the user's issued credential. */
         internal fun alternateAddress(leased: OpenRungRelay, directory: JSONObject): OpenRungRelay? {
             directoryCountries(directory)
             val rows = directory.getJSONArray("relays")

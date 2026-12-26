@@ -1,14 +1,8 @@
 package com.uacspoofer.mobile.engine.pow
 
-/**
- * After UAC PoW is up, a lost carrier or dropped internet is not a live retune.
- * The path is treated as dead only by the watchdog; reconnect waits on backoff
- * until ConnectivityManager says a network is available again.
- */
 internal object PowNetworkRestore {
     val BACKOFF_MS = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
 
-    /** SIM / default-data subscription changes need a longer settle. */
     const val SIM_SWITCH_DEBOUNCE_MS = 2_000L
 
     fun delayMs(attemptIndex: Int): Long {
@@ -16,14 +10,22 @@ internal object PowNetworkRestore {
         return BACKOFF_MS[index]
     }
 
+    const val ZERO_TUNNEL_MS = 30_000L
+
+    fun lookAgainMs(reason: String, immediate: Boolean): Long = when {
+        immediate -> 2_000L
+        reason.startsWith("network") -> 0L
+        else -> 3_000L
+    }
+
+    fun warpLimitsMs(reason: String, askedAlready: Boolean = false): List<Long> =
+        if (askedAlready || reason.startsWith("network")) PowQualityPolicy.PATH_LIMITS_MS.take(1)
+        else PowQualityPolicy.PATH_LIMITS_MS
+
+    const val LOOK_TURN_MS = 12_000L
+
     fun shouldActOnLost(): Boolean = false
 
-    /**
-     * A lost network is not by itself proof the tunnel died — the default network
-     * may have simply changed. But it is a reason to *verify* the path quickly so a
-     * Wi-Fi/cell handoff is recovered in seconds instead of waiting on the liveness
-     * poll. Push-based; costs nothing while idle.
-     */
     fun shouldVerifyOnLost(
         sessionLive: Boolean,
         retuning: Boolean,

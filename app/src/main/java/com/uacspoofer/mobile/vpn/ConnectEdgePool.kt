@@ -142,7 +142,7 @@ class ConnectEdgePoolStore(context: Context) {
         return runCatching {
             val snapshot = JSONObject(raw)
             val savedAt = snapshot.optLong("savedAt", 0L)
-            if (savedAt <= 0L || System.currentTimeMillis() - savedAt > TTL_MS) return@runCatching null
+            if (!isSavedTimeFresh(savedAt, System.currentTimeMillis(), TTL_MS)) return@runCatching null
             parseEdge(snapshot.optJSONObject("edge"))?.takeIf(::persistableConnectEdge)
         }.getOrNull()
     }
@@ -152,7 +152,7 @@ class ConnectEdgePoolStore(context: Context) {
         return runCatching {
             val snapshot = JSONObject(raw)
             val savedAt = snapshot.optLong("savedAt", 0L)
-            if (savedAt <= 0L || System.currentTimeMillis() - savedAt > TTL_MS) return@runCatching null
+            if (!isSavedTimeFresh(savedAt, System.currentTimeMillis(), TTL_MS)) return@runCatching null
             val array = snapshot.optJSONArray("edges") ?: return@runCatching null
             buildList {
                 for (index in 0 until array.length()) {

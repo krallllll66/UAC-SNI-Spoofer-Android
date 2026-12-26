@@ -55,13 +55,11 @@ if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
 if (-not $sdk) { $sdk = Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
 $sdk = $sdk.Replace('\', '/')
 
-# Locate NDK (try to find the version used in the project or any version)
 $ndkBase = Join-Path $sdk 'ndk'
 $ndkVersion = "26.3.11579264"
 $ndk = (Join-Path $ndkBase $ndkVersion).Replace('\', '/')
 
 if (-not (Test-Path -LiteralPath $ndk)) {
-    # Fallback: find any installed NDK version
     $ndk = (Get-ChildItem -Path $ndkBase | Select-Object -First 1).FullName.Replace('\', '/')
 }
 
@@ -84,28 +82,45 @@ $env:CMAKE_GENERATOR = 'Ninja'
 $env:CARGO_TARGET_DIR = $target
 $env:PATH = "$(($cmake | Split-Path).Replace('\', '/'));$env:PATH"
 
-# boring-sys builds BoringSSL before its known Windows second-configure failure.
-Push-Location $crate
+function Find-BoringSsl {
+    Get-ChildItem -LiteralPath (Join-Path $target "$targetTriple/release/build").Replace('\', '/') -Directory -Filter 'boring-sys-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { (Join-Path $_.FullName 'out').Replace('\', '/') } |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'build/libssl.a').Replace('\', '/') } |
+        Select-Object -Last 1
+}
+
+$lockText = [IO.File]::ReadAllText((Join-Path $crate 'Cargo.lock')).Replace("`r", '')
+$boringVersion = [regex]::Match($lockText, 'name = "boring-sys"\nversion = "([^"]+)"').Groups[1].Value
+if (-not $boringVersion) { throw 'Cargo.lock names no boring-sys version.' }
+$boringStamp = "boring-sys $boringVersion; $(Split-Path $ndk -Leaf); api $Api"
+$boringStampFile = Join-Path $target "$targetTriple.boringssl.txt"
+$boringGate = New-Object Threading.Mutex($false, 'Local\uac-android-boringssl')
+try { [void]$boringGate.WaitOne() } catch [Threading.AbandonedMutexException] { }
 try {
-    $ErrorActionPreference = 'Continue'
-    $oldNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
-    $PSNativeCommandUseErrorActionPreference = $false
-    & cargo ndk -t $Abi --platform $Api build --release --lib
-    $bootstrapExit = $LASTEXITCODE
-    $PSNativeCommandUseErrorActionPreference = $oldNativeErrorPreference
-    $ErrorActionPreference = 'Stop'
+    $bsslOut = Find-BoringSsl
+    if (-not $bsslOut -or -not (Test-Path -LiteralPath $boringStampFile) -or [IO.File]::ReadAllText($boringStampFile) -ne $boringStamp) {
+        Push-Location $crate
+        try {
+            $ErrorActionPreference = 'Continue'
+            $oldNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+            $PSNativeCommandUseErrorActionPreference = $false
+            & cargo ndk -t $Abi --platform $Api build --release --lib
+            $bootstrapExit = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $oldNativeErrorPreference
+            $ErrorActionPreference = 'Stop'
+        }
+        finally {
+            Pop-Location
+        }
+        $bsslOut = Find-BoringSsl
+        if (-not $bsslOut) {
+            throw "BoringSSL bootstrap failed before static libraries were produced (cargo exit $bootstrapExit)."
+        }
+        [IO.File]::WriteAllText($boringStampFile, $boringStamp)
+    }
 }
 finally {
-    Pop-Location
-}
-
-$bsslOut = Get-ChildItem -LiteralPath (Join-Path $target "$targetTriple/release/build").Replace('\', '/') -Directory -Filter 'boring-sys-*' |
-    ForEach-Object { (Join-Path $_.FullName 'out').Replace('\', '/') } |
-    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'build/libssl.a').Replace('\', '/') } |
-    Select-Object -Last 1
-
-if (-not $bsslOut) {
-    throw "BoringSSL bootstrap failed before static libraries were produced (cargo exit $bootstrapExit)."
+    $boringGate.ReleaseMutex()
 }
 
 $sysroot = (Join-Path $ndk 'toolchains/llvm/prebuilt/windows-x86_64/sysroot').Replace('\', '/')
@@ -125,7 +140,19 @@ Set-Item "Env:CFLAGS_$rustTargetSuffix" "--target=$clangPrefix$Api"
 Set-Item "Env:CXXFLAGS_$rustTargetSuffix" "--target=$clangPrefix$Api"
 Set-Item "Env:BINDGEN_EXTRA_CLANG_ARGS_$rustTargetSuffix" "--target=$clangPrefix$Api --sysroot=$sysroot -I$sysroot/usr/include/$includeArch"
 
-$env:RUSTFLAGS = "$env:RUSTFLAGS -C link-arg=--target=$clangPrefix$Api -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384".Trim()
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$flags = @("$env:RUSTFLAGS" -split '\s+' | Where-Object { $_ }) + @(
+    '-C', "link-arg=--target=$clangPrefix$Api",
+    '-C', 'link-arg=-Wl,-z,max-page-size=16384',
+    '-C', 'link-arg=-Wl,-z,common-page-size=16384',
+    "--remap-path-prefix=$env:USERPROFILE=home",
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$(Split-Path $PSScriptRoot -Parent)=uac"
+)
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+
+$coreTarget = "$target/$($Core.ToLower())-$Abi"
+$env:CARGO_TARGET_DIR = $coreTarget
 
 Push-Location $crate
 try {
@@ -139,7 +166,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed for $Core on $Abi"
     }
-    $library = (Join-Path $target "$targetTriple/release/$fileName").Replace('\', '/')
+    $library = (Join-Path $coreTarget "$targetTriple/release/$fileName").Replace('\', '/')
     foreach ($destination in @(
         (Join-Path $root "core/android-libs/$Abi"),
         (Join-Path $root "app/src/main/jniLibs/$Abi")

@@ -9,6 +9,7 @@ import com.uacspoofer.mobile.mci.MciEdge
 import com.uacspoofer.mobile.mci.MciXrayBatchRoute
 import com.uacspoofer.mobile.mci.MciXrayCore
 import com.uacspoofer.mobile.mci.MciXrayRuntimeOptions
+import com.uacspoofer.mobile.mci.XrayStartTimeoutException
 import com.uacspoofer.mobile.profiles.DirectCompatProfile
 import com.uacspoofer.mobile.profiles.DirectCompatProfileParser
 import com.uacspoofer.mobile.profiles.LocalForwardProfile
@@ -24,25 +25,16 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
-/**
- * Engine 1 Auto mode: picks a working Freeport alive config for this network. Runs only inside a connect
- * (no background work): operator/DPI type -> list -> clean-IP copies -> capped batch real-delay test
- * (about 24 configs per Xray process, ~6 s) -> top 10 kept per network.
- */
 class AutoConfigBootstrapper(context: Context) {
     private val appContext = context.applicationContext
     val store = AutoConfigStore(appContext)
@@ -52,16 +44,17 @@ class AutoConfigBootstrapper(context: Context) {
 
     fun networkKey(snapshot: UnderlyingNetworkSnapshot): String = snapshot.fingerprint.learningKey()
 
+    private fun networkKeys(snapshot: UnderlyingNetworkSnapshot): List<String> = snapshot.fingerprint.learningKeys()
+
     fun healthy(snapshot: UnderlyingNetworkSnapshot, now: Long = System.currentTimeMillis()): List<AutoRankedEntry> =
-        AutoRanking.healthy(store.ranking(networkKey(snapshot)), now)
+        AutoRanking.healthy(store.ranking(networkKeys(snapshot)), now)
 
     fun recordFailure(snapshot: UnderlyingNetworkSnapshot, uri: String) =
-        store.update(networkKey(snapshot)) { AutoRanking.markFailure(it, uri) }
+        store.update(networkKeys(snapshot)) { AutoRanking.markFailure(it, uri) }
 
     fun recordSuccess(snapshot: UnderlyingNetworkSnapshot, uri: String) =
-        store.update(networkKey(snapshot)) { AutoRanking.markSuccess(it, uri) }
+        store.update(networkKeys(snapshot)) { AutoRanking.markSuccess(it, uri, System.currentTimeMillis()) }
 
-    /** The concrete profile Auto connects with; ECH links get a freshly fetched key. */
     suspend fun profileFor(
         uri: String,
         snapshot: UnderlyingNetworkSnapshot,
@@ -81,32 +74,45 @@ class AutoConfigBootstrapper(context: Context) {
         snapshot: UnderlyingNetworkSnapshot,
         settings: AdvancedSettingsData,
         systemDns: List<InetAddress>,
+        downloaded: PatternihaFetcher.Result? = null,
     ): List<AutoRankedEntry> {
         val fingerprint = snapshot.fingerprint
-        val key = networkKey(snapshot)
+        val key = networkKeys(snapshot)
 
-        // 1. Operator + DPI type
         val carrier = fingerprint.carrierClass.ifBlank { "unknown" }
         AutoBootstrapStore.stage(AutoStage.OPERATOR, AutoStageState.RUNNING, carrier)
         XrayLiveFlow.done(XrayFlowStageId.OPERATOR, carrier, listOf("IPv6" to fingerprint.hasIpv6.toString()))
         val cachedDpi = store.dpi(key)
-        XrayLiveFlow.start(XrayFlowStageId.DPI, if (cachedDpi != null) "از حافظه" else "تست SNI و IP")
-        val dpi = cachedDpi ?: run {
-            val counts = DpiProbe(snapshot.network).run()
-            val decision = DpiDecision.classify(counts.reachable, counts.fragOk, carrier)
-            log("AUTO DPI reachable=${counts.reachable} fragOk=${counts.fragOk} carrier=$carrier -> ${decision.dpi} (${decision.confidence}, ${decision.by})")
-            if (decision.dpi != DpiType.UNKNOWN) store.saveDpi(key, decision.dpi)
-            decision.dpi
+        if (cachedDpi != null) {
+            XrayLiveFlow.done(XrayFlowStageId.DPI, dpiLabel(cachedDpi), listOf("DPI" to cachedDpi.name, "cache" to "true"))
         }
-        AutoBootstrapStore.stage(AutoStage.OPERATOR, AutoStageState.DONE, "$carrier · ${dpiLabel(dpi)}")
-        XrayLiveFlow.done(XrayFlowStageId.DPI, dpiLabel(dpi), listOf("DPI" to dpi.name, "cache" to (cachedDpi != null).toString()))
+        AutoBootstrapStore.stage(
+            AutoStage.OPERATOR,
+            AutoStageState.DONE,
+            if (cachedDpi != null) "$carrier · ${dpiLabel(cachedDpi)}" else carrier,
+        )
         XrayLiveFlow.start(XrayFlowStageId.LIST, "GitHub → jsDelivr → API")
         coroutineContext.ensureActive()
 
         // 2. List
         AutoBootstrapStore.stage(AutoStage.LIST, AutoStageState.RUNNING)
-        val list = PatternihaFetcher(store, snapshot.network).load()
-        val parsed = list?.let { PatternihaList.parse(it.text) }.orEmpty()
+        val fetcher = PatternihaFetcher(store, snapshot.network) {
+            runCatching { appContext.assets.open(BUILT_IN_LIST).bufferedReader().use { it.readText() } }
+                .onFailure { log("AUTO built-in list is missing: ${it.message}") }
+                .getOrNull()
+        }
+        fun isLoopbackHost(address: String): Boolean =
+            address.equals(LocalForwardProfile.HOST, ignoreCase = true) ||
+                address.equals("localhost", ignoreCase = true)
+        fun usable(candidates: List<AutoCandidate>): List<AutoCandidate> = candidates.filter {
+            it.variant == AutoVariant.ECH && isLoopbackHost(it.address) || AutoCandidateQueue.isUsable(it.uri)
+        }
+        var list = downloaded ?: fetcher.load()
+        var parsed = list?.let { usable(PatternihaList.parse(it.text)) }.orEmpty()
+        if (parsed.isEmpty()) {
+            list = fetcher.shipped()
+            parsed = list?.let { usable(PatternihaList.parse(it.text)) }.orEmpty()
+        }
         if (parsed.isEmpty()) {
             AutoBootstrapStore.fail("لیست کانفیگ دریافت نشد (GitHub/jsDelivr)", AutoStage.LIST)
             XrayLiveFlow.fail(XrayFlowStageId.LIST, "GitHub / jsDelivr / API در دسترس نبود")
@@ -125,18 +131,35 @@ class AutoConfigBootstrapper(context: Context) {
         XrayLiveFlow.start(XrayFlowStageId.CLEAN_IP)
         coroutineContext.ensureActive()
 
-        // 3. Clean IP copies: FM always; ECH only when Patterniha uses 127.0.0.1:40443
-        // (DirectCompat drops loopback, so those ECH links never reached the probe).
         AutoBootstrapStore.stage(AutoStage.CLEAN_IP, AutoStageState.RUNNING)
         val cleanIps = buildList {
             edgePoolStore.champion(fingerprint, ProxyProfile.AUTO_ID)?.address?.let(::add)
             edgePoolStore.pool(fingerprint, ProxyProfile.AUTO_ID)?.map(MciEdge::address)?.let(::addAll)
             addAll(DEFAULT_CLEAN_IPS)
         }.filter { !it.contains(':') }.distinct().take(CLEAN_IP_ALTERNATES)
-        fun isLoopbackHost(address: String): Boolean =
-            address.equals(LocalForwardProfile.HOST, ignoreCase = true) ||
-                address.equals("localhost", ignoreCase = true)
-        val base = PatternihaList.order(parsed, dpi, fingerprint.hasIpv6, MAX_CANDIDATES)
+        val worked = store.ranking(key).map(AutoRankedEntry::uri)
+        val known = parsed.mapTo(HashSet()) { AutoCandidateQueue.key(it.uri) }
+        val kept = usable(worked.filter { AutoCandidateQueue.key(it) !in known }.mapNotNull(PatternihaList::classify))
+        val dpi = when {
+            cachedDpi != null -> cachedDpi
+            !PatternihaList.usesDpi(parsed + kept) -> {
+                log("AUTO DPI probe skipped: no server of this list is ordered by it")
+                XrayLiveFlow.skip(XrayFlowStageId.DPI, "این لیست به آن نیاز ندارد")
+                DpiType.UNKNOWN
+            }
+            else -> {
+                XrayLiveFlow.start(XrayFlowStageId.DPI, "تست SNI و IP")
+                val counts = DpiProbe(snapshot.network).run()
+                val decision = DpiDecision.classify(counts.reachable, counts.fragOk, carrier)
+                log("AUTO DPI reachable=${counts.reachable} fragOk=${counts.fragOk} carrier=$carrier -> ${decision.dpi} (${decision.confidence}, ${decision.by})")
+                if (decision.dpi != DpiType.UNKNOWN) store.saveDpi(key, decision.dpi)
+                AutoBootstrapStore.stage(AutoStage.OPERATOR, AutoStageState.DONE, "$carrier · ${dpiLabel(decision.dpi)}")
+                XrayLiveFlow.done(XrayFlowStageId.DPI, dpiLabel(decision.dpi), listOf("DPI" to decision.dpi.name, "cache" to "false"))
+                coroutineContext.ensureActive()
+                decision.dpi
+            }
+        }
+        val base = PatternihaList.order(parsed, dpi, fingerprint.hasIpv6, Int.MAX_VALUE)
         val copies = base.filter { it.variant == AutoVariant.FM }.take(CLEAN_IP_SOURCES).flatMap { c ->
             cleanIps.filter { it != c.address }.take(2).map { ip ->
                 c.copy(uri = PatternihaList.withAddress(c.uri, ip), address = ip, cleanIp = true)
@@ -149,7 +172,14 @@ class AutoConfigBootstrapper(context: Context) {
             }
         }
         val stripped = parsed.filterNot { it.variant == AutoVariant.ECH && isLoopbackHost(it.address) }
-        val ordered = PatternihaList.order(stripped + copies + echCopies, dpi, fingerprint.hasIpv6, MAX_CANDIDATES)
+        val tried = store.tried(key)
+        val ordered = AutoCandidateQueue.next(
+            PatternihaList.order(stripped + copies + echCopies + kept, dpi, fingerprint.hasIpv6, Int.MAX_VALUE),
+            worked,
+            tried,
+            MAX_CANDIDATES,
+        )
+        log("AUTO list ${list?.source}: usable=${parsed.size} worked before=${worked.size} failed before=${tried.size}")
         log(
             "AUTO clean-IP: ${cleanIps.size} IPs, FM copies=${copies.size}, " +
                 "ECH placeholders=${echPlaceholders.size} -> remapped=${echCopies.size}",
@@ -189,9 +219,11 @@ class AutoConfigBootstrapper(context: Context) {
         XrayLiveFlow.progress(0, total, "0/$total")
         val tested = AtomicInteger(0)
         val ok = ArrayList<Pair<AutoCandidate, Long>>()
+        val search = Search()
         for (batch in prepared.chunked(BATCH_SIZE).take(MAX_BATCHES)) {
             coroutineContext.ensureActive()
-            ok += testBatch(batch, settings, depth = 0) {
+            val limits = if (ok.isEmpty()) AutoTestLimits.FIRST else AutoTestLimits.MORE
+            ok += testBatch(batch, settings, BATCH_SIZE, limits, search) {
                 val done = tested.incrementAndGet()
                 ConnectionStateStore.updateConnectRouteProgress(done, total)
                 AutoBootstrapStore.stage(AutoStage.TEST, AutoStageState.RUNNING, "$done/$total")
@@ -199,7 +231,26 @@ class AutoConfigBootstrapper(context: Context) {
             }
             AutoBootstrapStore.stage(AutoStage.TEST, AutoStageState.RUNNING, "${tested.get()}/$total · ${ok.size} OK")
             XrayLiveFlow.start(XrayFlowStageId.BATCH, "${tested.get()}/$total · ${ok.size} OK")
-            if (ok.size >= ENOUGH_WORKING) break
+            if (ok.size >= ENOUGH_WORKING || ok.isNotEmpty() && search.late) break
+        }
+        if (ok.isEmpty() && prepared.isNotEmpty()) {
+            val again = prepared.sortedBy { it.candidate.uri in search.refused }.take(SECOND_PASS)
+            log("AUTO nothing passed; ${again.size} servers again, $SECOND_PASS_TOGETHER at a time")
+            val repeated = AtomicInteger(0)
+            ok += testBatch(again, settings, SECOND_PASS_TOGETHER, AutoTestLimits.FEW, search) {
+                val done = repeated.incrementAndGet()
+                ConnectionStateStore.updateConnectRouteProgress(done, again.size)
+                AutoBootstrapStore.stage(AutoStage.TEST, AutoStageState.RUNNING, "$done/${again.size}")
+                XrayLiveFlow.progress(done, again.size, "$done/${again.size}")
+            }
+        }
+        val passed = ok.map { it.first.uri }
+        store.saveTried(key, AutoCandidateQueue.remember(tried, search.tested.toList() - passed.toSet(), passed))
+        if (ok.isEmpty() && downloaded == null && list?.source == PatternihaFetcher.BUILT_IN) {
+            log("AUTO nothing of the built-in list passed; asking the mirrors again with longer limits")
+            AutoBootstrapStore.stage(AutoStage.LIST, AutoStageState.RUNNING)
+            fetcher.loadPatiently()?.let { return bootstrap(snapshot, settings, systemDns, it) }
+            AutoBootstrapStore.stage(AutoStage.LIST, AutoStageState.DONE)
         }
         if (ok.isEmpty()) {
             AutoBootstrapStore.fail("هیچ کانفیگ سالمی پیدا نشد", AutoStage.TEST)
@@ -224,21 +275,15 @@ class AutoConfigBootstrapper(context: Context) {
         return merged
     }
 
-    /**
-     * After a connect: a ~256 KB download through the top cached configs in a separate batch core
-     * (the active tunnel keeps its own core), so the next connect ranks by delay and real speed.
-     * At most once per network per [SPEED_INTERVAL_MS]; [stillWanted] stops it on disconnect or
-     * screen off.
-     */
     suspend fun measureSpeeds(
         snapshot: UnderlyingNetworkSnapshot,
         settings: AdvancedSettingsData,
         systemDns: List<InetAddress>,
         stillWanted: () -> Boolean,
     ) {
-        val key = networkKey(snapshot)
+        val key = networkKeys(snapshot)
         val now = System.currentTimeMillis()
-        if (now - store.speedTestedAt(key) in 0 until SPEED_INTERVAL_MS) return
+        if (store.speedTestedWithin(key, now, SPEED_INTERVAL_MS)) return
         val top = healthy(snapshot, now).take(SPEED_CONFIGS)
         if (top.isEmpty() || !stillWanted()) return
         store.markSpeedTested(key, now)
@@ -272,16 +317,18 @@ class AutoConfigBootstrapper(context: Context) {
             )
         }
         val core = MciXrayCore(appContext)
-        val speeds = HashMap<String, Long>()
+        val samples = HashMap<String, Long?>()
         try {
             core.startBatch(routes, prepared.first().second.first)
-            // One at a time: low impact on the live tunnel, and each sample is not shared.
             for ((i, entry) in prepared.withIndex()) {
                 coroutineContext.ensureActive()
                 if (!stillWanted()) break
-                val kbps = runCatching { download(ports[i]) }.getOrNull() ?: continue
-                speeds[entry.first] = kbps
-                log("AUTO speed ${PatternihaList.displayName(entry.first)}: $kbps kbit/s")
+                val result = runCatching { withoutWaiting { download(ports[i]) } }
+                coroutineContext.ensureActive()
+                if (!stillWanted()) break
+                val kbps = result.getOrNull()
+                samples[entry.first] = kbps
+                log("AUTO speed ${PatternihaList.displayName(entry.first)}: ${kbps?.let { "$it kbit/s" } ?: "failed"}")
             }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
@@ -289,10 +336,10 @@ class AutoConfigBootstrapper(context: Context) {
         } finally {
             runCatching { core.stop() }
         }
+        val speeds = AutoRanking.speedResults(samples)
         if (speeds.isNotEmpty()) store.update(key) { AutoRanking.withSpeed(it, speeds) }
     }
 
-    /** kbit/s of a [SPEED_BYTES] HTTPS download through the SOCKS port. */
     private fun download(port: Int): Long? {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
         Socket(proxy).use { raw ->
@@ -337,13 +384,40 @@ class AutoConfigBootstrapper(context: Context) {
         return if (key.isNotBlank() && key != ech) PatternihaList.withEchKey(uri, key) else uri
     }
 
+    private class Search {
+        val tested = LinkedHashSet<String>()
+
+        val refused: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        var late = false
+        val starts = AutoStartBudget()
+    }
+
     private suspend fun testBatch(
         batch: List<Prepared>,
         settings: AdvancedSettingsData,
-        depth: Int,
+        together: Int,
+        limits: AutoTestLimits,
+        search: Search,
         onTested: () -> Unit,
-    ): List<Pair<AutoCandidate, Long>> {
-        if (batch.isEmpty()) return emptyList()
+    ): List<Pair<AutoCandidate, Long>> = testAutoBatch(
+        batch,
+        search.starts,
+        rejected = {
+            log("AUTO Xray does not accept ${PatternihaList.displayName(it.candidate.uri)}")
+            search.tested += it.candidate.uri
+            search.refused += it.candidate.uri
+        },
+        notRaced = { part -> part.forEach { onTested() } },
+    ) { part -> startAndTest(part, settings, together, limits, search, onTested) }
+
+    private suspend fun startAndTest(
+        batch: List<Prepared>,
+        settings: AdvancedSettingsData,
+        together: Int,
+        limits: AutoTestLimits,
+        search: Search,
+        onTested: () -> Unit,
+    ): AutoBatchOutcome<Pair<AutoCandidate, Long>> {
         val ports = batch.map { ServerSocket(0).use { s -> s.localPort } }
         val routes = batch.mapIndexed { i, p ->
             MciXrayBatchRoute(
@@ -365,40 +439,46 @@ class AutoConfigBootstrapper(context: Context) {
             )
         }
         val core = MciXrayCore(appContext)
-        val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val started = runCatching { core.startBatch(routes, batch.first().profile, logLevel = BATCH_LOG_LEVEL) }
             if (started.isFailure) {
                 log("AUTO batch of ${batch.size} failed to start: ${started.exceptionOrNull()?.message}")
                 runCatching { core.stop() }
-                if (depth >= 2 || batch.size <= 2) {
-                    batch.forEach { onTested() }
-                    return emptyList()
-                }
-                val half = batch.size / 2
-                return testBatch(batch.take(half), settings, depth + 1, onTested) +
-                    testBatch(batch.drop(half), settings, depth + 1, onTested)
+                coroutineContext.ensureActive()
+                return AutoBatchOutcome.NotStarted(slow = started.exceptionOrNull() is XrayStartTimeoutException)
             }
-            val results = ConcurrentHashMap<Int, Long>()
-            val jobs = batch.indices.map { i ->
-                probeScope.launch {
-                    val r = runCatching { realDelay(ports[i]) }
-                    r.getOrNull()?.let { results[i] = it }
-                        ?: log("AUTO probe auto$i ${batch[i].candidate.variant} ${PatternihaList.displayName(batch[i].candidate.uri)} failed: ${r.exceptionOrNull()?.let { it::class.java.simpleName + " " + it.message } ?: "bad status"}")
-                    onTested()
-                }
-            }
-            withTimeoutOrNull(TEST_BUDGET_MS) { jobs.joinAll() }
-            log("AUTO batch ${batch.size}: ${results.size} OK")
-            return results.map { (i, delay) -> batch[i].candidate to delay }
+            batch.mapTo(search.tested) { it.candidate.uri }
+            val result = raceAutoServers(
+                servers = batch.size,
+                together = together,
+                enough = ENOUGH_WORKING,
+                limits = limits,
+                probe = { i, passed -> withContext(Dispatchers.IO) { probe(i, batch[i].candidate, ports[i], search, passed) } },
+                onTested = onTested,
+            )
+            if (result.late) search.late = true
+            log("AUTO batch ${batch.size}, $together at a time: ${result.delays.size} OK${if (result.late) ", slow line" else ""}")
+            return AutoBatchOutcome.Tested(result.delays.map { (i, delay) -> batch[i].candidate to delay })
         } finally {
-            probeScope.cancel()
             runCatching { core.stop() }
         }
     }
 
-    /** gstatic generate_204 through the route (its time is the real delay), then one HTTPS page. */
-    private fun realDelay(port: Int): Long? {
+    private fun probe(i: Int, server: AutoCandidate, port: Int, search: Search, passed: (Long) -> Unit) {
+        val answer = runCatching { firstAnswer(port) }
+        val delay = answer.getOrNull()
+        if (delay == null) {
+            val error = answer.exceptionOrNull()
+            if (error !is SocketTimeoutException) search.refused += server.uri
+            log("AUTO probe auto$i ${server.variant} ${PatternihaList.displayName(server.uri)} failed: ${error?.let { it::class.java.simpleName + " " + it.message } ?: "bad status"}")
+            return
+        }
+        passed(delay + PAGE_PENALTY_MS)
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+        if (runCatching { pageCheck(proxy) }.getOrDefault(false)) passed(delay)
+    }
+
+    private fun firstAnswer(port: Int): Long? {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
         val started = SystemClock.elapsedRealtime()
         Socket(proxy).use { s ->
@@ -410,11 +490,7 @@ class AutoConfigBootstrapper(context: Context) {
             }
             if (!statusLine(s.getInputStream()).contains(" 204")) return null
         }
-        val delay = SystemClock.elapsedRealtime() - started
-        // The 204 through the tunnel is the pass criterion; the HTTPS page is a best-effort extra
-        // that only penalises the delay when it fails (it used to reject working routes).
-        val pageOk = runCatching { pageCheck(proxy) }.getOrDefault(false)
-        return if (pageOk) delay else delay + PAGE_PENALTY_MS
+        return SystemClock.elapsedRealtime() - started
     }
 
     private fun pageCheck(proxy: Proxy): Boolean {
@@ -461,8 +537,12 @@ class AutoConfigBootstrapper(context: Context) {
         const val MAX_BATCHES = 2
         const val MAX_CANDIDATES = 48
         const val ENOUGH_WORKING = 3
-        const val TEST_BUDGET_MS = 9_000L
-        const val PROBE_TIMEOUT_MS = 7_000
+        const val SECOND_PASS = 12
+        const val SECOND_PASS_TOGETHER = 4
+
+        const val BUILT_IN_LIST = "auto/freeport-builtin.txt"
+
+        const val PROBE_TIMEOUT_MS = 15_000
         const val PAGE_PENALTY_MS = 1_500L
         const val PAGE_TIMEOUT_MS = 2_000
         const val SPEED_INTERVAL_MS = 6L * 60 * 60 * 1000
@@ -470,7 +550,6 @@ class AutoConfigBootstrapper(context: Context) {
         const val SPEED_BYTES = 262_144L
         const val SPEED_TIMEOUT_MS = 12_000
         private const val SPEED_HOST = "speed.cloudflare.com"
-        /** Set to "debug" to see each batch outbound error in logcat. */
         const val BATCH_LOG_LEVEL = "warning"
         const val CLEAN_IP_SOURCES = 6
         const val CLEAN_IP_ALTERNATES = 3

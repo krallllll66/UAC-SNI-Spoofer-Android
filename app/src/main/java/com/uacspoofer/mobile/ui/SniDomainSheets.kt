@@ -93,11 +93,13 @@ private fun SniSampleDetails(sample: SniSample, heading: String?) {
 
 @Composable
 internal fun SniResultSheet(name: String, result: SniRow, onDismiss: () -> Unit,
-                            onSelect: () -> Unit, selected: Boolean) {
+                            onSelect: () -> Unit, selected: Boolean, gatewayAnswered: Boolean = false) {
     SniSheet(homeText("Scan details", "جزئیات اسکن"), onDismiss) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             DomainName(name, Modifier.fillMaxWidth(), lines = Int.MAX_VALUE, large = true)
             SniOutcomeLabel(result)
+            SniNameRefusedNote(result, gatewayAnswered)
+            if (!gatewayAnswered && sniStoppedAtTls(result)) SniNoAnswerNote(listOf(result), running = false)
         }
         result.first?.let {
             SniSampleDetails(it, if (result.singleRound) null else homeText("Round 1", "دور اول"))

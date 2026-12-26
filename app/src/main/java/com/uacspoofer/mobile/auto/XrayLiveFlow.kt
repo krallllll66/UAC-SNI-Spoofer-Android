@@ -27,7 +27,6 @@ data class XrayFlowStage(
     }
 }
 
-/** A failed attempt that branched to a retry (next config, rescue, failover). */
 data class XrayFlowBranch(val title: String, val reason: String, val retry: String, val at: Long)
 
 data class XrayFlowSnapshot(
@@ -42,7 +41,6 @@ data class XrayFlowSnapshot(
     fun stage(id: XrayFlowStageId): XrayFlowStage = stages.getValue(id)
 }
 
-/** Event-driven view of the Xray (engine 1) connect path for «مسیر زنده». Nothing polls. */
 object XrayLiveFlow {
     private val mutable = MutableStateFlow(XrayFlowSnapshot())
     val snapshot: StateFlow<XrayFlowSnapshot> = mutable.asStateFlow()
@@ -56,7 +54,6 @@ object XrayLiveFlow {
         mutable.value = XrayFlowSnapshot(startedAt = now, phaseText = "")
     }
 
-    /** A user config: the Auto discovery stages do not apply. */
     fun beginManual(name: String) {
         reset()
         AUTO_STAGES.forEach { skip(it, "کانفیگ خودت؛ این مرحله لازم نیست") }

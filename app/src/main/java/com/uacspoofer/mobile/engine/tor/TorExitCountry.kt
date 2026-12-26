@@ -5,7 +5,6 @@ import java.util.Locale
 internal object TorExitCountry {
     const val AUTOMATIC = ""
 
-    /** "Fastest exit": nearby, well-provisioned exit countries for Iran. */
     val FAST_EXIT_CODES = listOf("de", "nl", "ch", "at", "fr", "se", "pl", "gb")
     val FAST_EXIT_NODES: String = FAST_EXIT_CODES.joinToString(",") { "{$it}" }
 
@@ -36,6 +35,20 @@ internal object TorExitCountry {
             normalized.uppercase(Locale.US)
         }
     }
+
+    fun fallbackNotice(code: String, persian: Boolean): String {
+        val name = displayName(code, if (persian) Locale("fa") else Locale.ENGLISH)
+        return if (persian) {
+            "از $name خروجی پیدا نشد؛ فعلاً خروجی خودکار فعال است"
+        } else {
+            "No exit reachable in $name; using automatic for now"
+        }
+    }
+
+    fun usableFirst(codes: List<String>, exits: Map<String, Int>?): List<String> =
+        if (exits == null) codes else codes.partition { hasExits(it, exits) }.let { (yes, no) -> yes + no }
+
+    fun hasExits(code: String, exits: Map<String, Int>?): Boolean = exits == null || (exits[code] ?: 0) > 0
 
     fun matches(code: String, query: String): Boolean {
         val needle = query.trim()

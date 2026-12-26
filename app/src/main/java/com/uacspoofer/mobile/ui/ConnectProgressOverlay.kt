@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -87,11 +88,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.uacspoofer.mobile.R
 import com.uacspoofer.mobile.auto.AutoBootstrapStore
 import com.uacspoofer.mobile.core.ConnectionState
+import com.uacspoofer.mobile.core.ConnectionStateStore
+import com.uacspoofer.mobile.core.ReconnectWait
 import com.uacspoofer.mobile.engine.pow.PowPhase
 import com.uacspoofer.mobile.engine.pow.PowStatusStore
 import com.uacspoofer.mobile.engine.direct.DirectPhase
 import com.uacspoofer.mobile.engine.direct.DirectIpScan
 import com.uacspoofer.mobile.engine.direct.DirectIpStage
+import com.uacspoofer.mobile.engine.direct.DirectScanOutcome
+import com.uacspoofer.mobile.engine.direct.DirectScanStore
 import com.uacspoofer.mobile.engine.direct.DirectStatusStore
 import com.uacspoofer.mobile.engine.direct.DirectStatus
 import com.uacspoofer.mobile.engine.tor.TorFlowState
@@ -132,10 +137,6 @@ private data class OverlayData(
     val bootstrapping: Boolean = false,
 )
 
-/**
- * Compact floating connect-progress card for the dashboard. It only collects StateFlows the engines
- * already publish, and only while shown; the 1 s elapsed-clock ticker runs only while connecting.
- */
 @Composable
 internal fun ConnectProgressOverlay(
     state: ConnectionState,
@@ -173,7 +174,6 @@ internal fun ConnectProgressOverlay(
                 endedAt = System.currentTimeMillis()
                 mode = OverlayMode.FAILED
             }
-            // User cancelled (or engine stopped) mid-connect: just hide.
             ConnectionState.DISCONNECTED, ConnectionState.DISCONNECTING ->
                 if (mode != OverlayMode.FAILED) mode = OverlayMode.HIDDEN
         }
@@ -181,12 +181,18 @@ internal fun ConnectProgressOverlay(
 
     val context = LocalContext.current
     val panelStore = remember(context) { ConnectPanelStore.get(context) }
-    val panelMode by (if (isDirect) panelStore.directStatus else panelStore.status)
+    val storedPanelMode by (if (isDirect) panelStore.directStatus else panelStore.status)
         .collectAsStateWithLifecycle()
+    val connecting = mode != OverlayMode.FAILED
+    val lowWindow = ConnectProgressModel.isLowWindow(LocalConfiguration.current.screenHeightDp)
+    var statusOpenedHere by remember(startedAt) { mutableStateOf(false) }
+    var detailsOpenedHere by remember(startedAt) { mutableStateOf(false) }
+    val panelMode = ConnectProgressModel.shownPanel(storedPanelMode, lowWindow, connecting, statusOpenedHere)
     val directStatus = if (isDirect) {
         DirectStatusStore.status.collectAsStateWithLifecycle().value
     } else null
     fun setPanelMode(value: ConnectPanelMode) {
+        statusOpenedHere = value == ConnectPanelMode.OPEN
         panelStore.setStatus(value, direct = isDirect)
     }
     val collapsedLift by animateDpAsState(
@@ -211,8 +217,9 @@ internal fun ConnectProgressOverlay(
                 val steps = ConnectProgressModel.torSteps(snap)
                 val failedDetail = snap.stages.values.lastOrNull { it.state == TorFlowState.FAILED }?.detail.orEmpty()
                 val focused = steps.getOrNull(ConnectProgressModel.focusIndex(steps))?.detail.orEmpty()
+                val persian = LocalHomePersian.current
                 val detail = when {
-                    mode == OverlayMode.FAILED && failedDetail.isNotBlank() -> failedDetail
+                    mode == OverlayMode.FAILED && failedDetail.isNotBlank() -> ConnectFailureCopy.text(persian, failedDetail)
                     snap.percent in 1..99 -> homeLtr("${snap.percent}%") + "  " + snap.phaseText.ifBlank { focused }
                     else -> focused
                 }
@@ -227,8 +234,9 @@ internal fun ConnectProgressOverlay(
                 OverlayData(
                     steps,
                     homeText(
-                        PowStatusCopy.h3ScanStage(false, detail) ?: detail,
-                        PowStatusCopy.h3ScanStage(true, detail) ?: detail,
+                        PowStatusCopy.h3ScanStage(false, detail)
+                            ?: if (status.phase == PowPhase.FAILED) ConnectFailureCopy.text(false, detail) else detail,
+                        if (status.phase == PowPhase.FAILED) ConnectFailureCopy.text(true, detail) else powStageText(detail, true),
                     ),
                     0L,
                 )
@@ -274,7 +282,6 @@ internal fun ConnectProgressOverlay(
             }
             now = System.currentTimeMillis()
         }
-        // Prefer the engine's own start time when it belongs to this attempt.
         val begin = if (data.engineStart > 0L && kotlin.math.abs(data.engineStart - startedAt) < 10_000L) {
             minOf(data.engineStart, startedAt)
         } else {
@@ -302,7 +309,10 @@ internal fun ConnectProgressOverlay(
             ConnectOverlayEngine.DIRECT -> "UAC Direct"
             ConnectOverlayEngine.GENERIC -> if (data.bootstrapping) "Auto" else ""
         }
+        val reconnectWait by ConnectionStateStore.reconnectWait.collectAsStateWithLifecycle()
+        val waitText = if (mode == OverlayMode.CONNECTING) reconnectWaitText(reconnectWait) else null
         val detail = when {
+            waitText != null -> waitText
             mode == OverlayMode.SUCCESS -> homeText("Tunnel is ready", "تونل آماده است")
             mode == OverlayMode.FAILED && data.detail.isBlank() -> homeText("Tap to dismiss", "برای بستن بزنید")
             data.detail.isNotBlank() -> data.detail
@@ -444,6 +454,9 @@ internal fun ConnectProgressOverlay(
                 color = if (mode == OverlayMode.FAILED) UacColors.ErrorRed.copy(alpha = 0.9f) else UacColors.TextSecondary,
                 fontSize = 11.sp, fontFamily = font, maxLines = if (mode == OverlayMode.FAILED) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
+                style = androidx.compose.ui.text.TextStyle(
+                    textDirection = androidx.compose.ui.text.style.TextDirection.ContentOrLtr,
+                ),
             )
             if (mode == OverlayMode.FAILED && onRetry != null) {
                 Spacer(Modifier.height(8.dp))
@@ -467,19 +480,30 @@ internal fun ConnectProgressOverlay(
             status = directStatus,
             visible = mode != OverlayMode.HIDDEN,
             connecting = mode == OverlayMode.CONNECTING,
-            panelMode = detailsMode,
-            onPanelModeChange = { panelStore.setSteps(it, direct = true) },
+            panelMode = ConnectProgressModel.shownPanel(detailsMode, lowWindow, connecting, detailsOpenedHere),
+            onPanelModeChange = {
+                detailsOpenedHere = it == ConnectPanelMode.OPEN
+                panelStore.setSteps(it, direct = true)
+            },
             modifier = directDetailsModifier,
         )
     }
 }
 
 @Composable
+internal fun reconnectWaitText(wait: ReconnectWait?): String? = when (wait) {
+    ReconnectWait.NO_NETWORK -> homeText("No internet. It connects by itself when it is back.", "اینترنت قطع است. وقتی برگردد، خودش وصل می‌شود.")
+    ReconnectWait.NEXT_TRY -> homeText("Weak internet. It tries again in a moment.", "اینترنت ضعیف است. چند لحظه دیگر خودش دوباره امتحان می‌کند.")
+    null -> null
+}
+
+@Composable
 private fun directProgressDetail(status: DirectStatus): String = when {
     status.openDirectStep != null -> ConnectProgressModel.openDirectDetail(status, LocalHomePersian.current)
-    status.phase == DirectPhase.SCANNING -> status.ipScan?.let { directScanCount(it) }
+    status.phase == DirectPhase.SCANNING -> status.ipScan?.takeIf { it.total > 0 }?.let { directScanCount(it) }
         ?: homeText("Checking routes…", "در حال بررسی مسیرها…")
-    status.phase == DirectPhase.FAILED -> homeText("Check the connection steps below.", "مراحل اتصال را پایین صفحه ببینید.")
+    status.phase == DirectPhase.FAILED -> PowStatusCopy.noNewKey(LocalHomePersian.current, status.detail)
+        ?: homeText("Check the connection steps below.", "مراحل اتصال را پایین صفحه ببینید.")
     status.detail == "Trying another route" -> homeText("Trying another route…", "در حال امتحان مسیر دیگری…")
     status.detail == "Testing secure DNS" -> homeText("Testing DNS…", "در حال انتخاب DNS…")
     status.phase == DirectPhase.STARTING -> homeText("Opening the route…", "در حال برقراری اتصال…")
@@ -508,13 +532,30 @@ private fun DirectConnectDetails(
             Modifier.then(if (expanded) Modifier.widthIn(max = 420.dp) else Modifier)
                 .fillMaxWidth().animateContentSize(tween(250)),
         ) {
-            val listHeight = minOf(200.dp, maxHeight * 0.28f)
+            val lanes by DirectScanStore.state.collectAsStateWithLifecycle()
+            var showResults by remember(status.startedAt) { mutableStateOf(false) }
+            var resultFilter by remember { mutableStateOf(DirectScanFilter.ALL) }
+            val results = remember(lanes.results, resultFilter) {
+                when (resultFilter) {
+                    DirectScanFilter.ALL -> lanes.results
+                    DirectScanFilter.GOOD -> lanes.results.filter { it.outcome == DirectScanOutcome.OK }
+                    DirectScanFilter.FAILED -> lanes.results.filter { it.outcome != DirectScanOutcome.OK }
+                }
+            }
+            val listHeight = if (lanes.parallel) minOf(236.dp, maxHeight * 0.36f) else minOf(200.dp, maxHeight * 0.28f)
             val steps = ConnectProgressModel.directSteps(status)
             val openDirectSteps = ConnectProgressModel.openDirectSteps(status, LocalHomePersian.current)
             val listState = rememberLazyListState()
             LaunchedEffect(status.openDirectStep, status.relayAttempt, status.phase, expanded) {
                 if (expanded && openDirectSteps.isNotEmpty()) {
                     listState.animateScrollToItem(ConnectProgressModel.focusIndex(openDirectSteps).coerceAtLeast(0))
+                }
+            }
+            LaunchedEffect(showResults) { listState.scrollToItem(0) }
+            // Follow new results only while the reader is at the top.
+            LaunchedEffect(results.firstOrNull()?.id) {
+                if (showResults && listState.firstVisibleItemIndex <= 12 && !listState.isScrollInProgress) {
+                    listState.scrollToItem(0)
                 }
             }
             val font = homeLocalizedFont()
@@ -530,6 +571,7 @@ private fun DirectConnectDetails(
             val heading = homeText("Connection details", "جزئیات اتصال")
             val current = steps.getOrNull(ConnectProgressModel.focusIndex(steps))
             val scan = status.ipScan?.takeIf { it.total > 0 }
+            val checkingExit = status.phase != DirectPhase.CONNECTED
             val selected = scan?.checks?.firstOrNull { it.stage == DirectIpStage.SELECTED }
             val scanning = connecting && selected == null
             var showChecks by remember(status.startedAt) { mutableStateOf(false) }
@@ -547,7 +589,7 @@ private fun DirectConnectDetails(
                     val headline = when {
                         status.phase == DirectPhase.FAILED -> homeText("Could not connect", "اتصال برقرار نشد")
                         measurements.isNotBlank() -> measurements
-                        status.phase == DirectPhase.SCANNING && scan != null -> directScanCount(scan)
+                        status.phase == DirectPhase.SCANNING && scan != null && !lanes.parallel -> directScanCount(scan)
                         else -> directProgressDetail(status)
                     }
                     CollapsedConnectSteps(
@@ -602,13 +644,20 @@ private fun DirectConnectDetails(
                                     }
                                 }
                             }
+                            if (lanes.parallel && showResults) {
+                                directScanResults(results, resultFilter, { resultFilter = it }, font, accent)
+                                return@LazyColumn
+                            }
+                            if (lanes.parallel && selected == null) {
+                                directLanes(lanes, connecting, checkingExit, font, accent)
+                            }
                             if (selected != null) {
                                 item("selected-route") {
                                     DirectResultRow(
                                         Icons.Outlined.Route,
                                         homeText("Selected route", "مسیر منتخب"),
-                                        selected.address.substringBeforeLast(':'),
-                                        homeText("Ping", "پینگ"),
+                                        listOfNotNull(selected.transport?.label, selected.address.substringBeforeLast(':')).joinToString(" · "),
+                                        if (selected.transport == null) homeText("Ping", "پینگ") else homeText("Response time", "زمان پاسخ"),
                                         selected.pingMs,
                                         font,
                                         resultAccent,
@@ -623,7 +672,15 @@ private fun DirectConnectDetails(
                                     )
                                 }
                             }
-                            if (scan != null) {
+                            if (scan != null && lanes.parallel) {
+                                // Addresses of the four lanes are behind the footer.
+                                scan.chosenSni?.let { sni ->
+                                    item("direct-sni") {
+                                        Text(homeText("Automatic SNI", "SNI خودکار") + "  " + homeLtr(sni), color = UacColors.TextSecondary,
+                                            fontSize = 11.sp, fontFamily = font, modifier = Modifier.padding(horizontal = 10.dp))
+                                    }
+                                }
+                            } else if (scan != null) {
                                 val sni = scan.sniCheck ?: scan.chosenSni
                                 if (sni != null) {
                                     item("direct-sni") {
@@ -642,7 +699,7 @@ private fun DirectConnectDetails(
                                 if (scanning || showChecks) directIpChecks(scan, scanning, font, accent)
                             }
                             if (openDirectSteps.isEmpty() && (status.phase == DirectPhase.FAILED ||
-                                (selected == null && scan == null && status.selectedDnsLabel == null)
+                                (selected == null && scan == null && !lanes.parallel && status.selectedDnsLabel == null)
                             )) {
                                 item("current-detail") {
                                     Text(
@@ -655,6 +712,9 @@ private fun DirectConnectDetails(
                                     )
                                 }
                             }
+                        }
+                        if (lanes.parallel) {
+                            DirectScanFooter(lanes.checked, showResults, font, accent) { showResults = !showResults }
                         }
                     }
                 }
@@ -780,19 +840,21 @@ private fun directScanCount(scan: DirectIpScan): String {
 private fun LazyListScope.directIpChecks(scan: DirectIpScan, scanning: Boolean, font: FontFamily?, accent: Color) {
     val checks = scan.checks.asReversed().filter { it.stage != DirectIpStage.SELECTED }
         .sortedBy { !scanning || it.finished }
-        items(checks, key = { it.address }) { check ->
-            val stopped = !check.finished && !scanning
+        items(checks, key = { "${it.transport?.id.orEmpty()}/${it.address}" }) { check ->
+            val stopped = !check.finished && !scanning && check.stage != DirectIpStage.CHECKING_EXIT
             val result = if (stopped) homeText("Stopped", "متوقف شد") else when (check.stage) {
                 DirectIpStage.HTTPS -> homeText("Checking", "در حال بررسی")
+                DirectIpStage.AVAILABLE -> homeText("Backup ready", "جایگزین آماده")
                 DirectIpStage.WIREGUARD -> homeText("Testing data", "بررسی انتقال داده")
+                DirectIpStage.CHECKING_EXIT -> homeText("Checking exit", "بررسی خروجی")
                 DirectIpStage.HTTPS_FAILED -> homeText("No response", "بدون پاسخ")
                 DirectIpStage.WIREGUARD_FAILED -> homeText("Data check failed", "انتقال داده ناموفق")
                 DirectIpStage.SELECTED -> homeText("Selected", "انتخاب شد")
             }
             val color = if (stopped) UacColors.TextSecondary else when (check.stage) {
-                DirectIpStage.HTTPS, DirectIpStage.WIREGUARD -> accent
+                DirectIpStage.HTTPS, DirectIpStage.WIREGUARD, DirectIpStage.CHECKING_EXIT -> accent
                 DirectIpStage.HTTPS_FAILED, DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
-                DirectIpStage.SELECTED -> UacColors.ConnectedGreen
+                DirectIpStage.AVAILABLE, DirectIpStage.SELECTED -> UacColors.ConnectedGreen
             }
             Row(
                 Modifier.fillMaxWidth()
@@ -801,7 +863,7 @@ private fun LazyListScope.directIpChecks(scan: DirectIpScan, scanning: Boolean, 
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    homeLtr(check.address.substringBeforeLast(':')),
+                    homeLtr(listOfNotNull(check.transport?.label, check.address.substringBeforeLast(':')).joinToString(" · ")),
                     color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
                 )

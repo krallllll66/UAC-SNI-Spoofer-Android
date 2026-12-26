@@ -25,7 +25,6 @@ data class AutoBootstrapSnapshot(
     fun state(stage: AutoStage): AutoStageState = states[stage] ?: AutoStageState.PENDING
 }
 
-/** Live Auto (engine 1) bootstrap progress for the compact connect card. */
 object AutoBootstrapStore {
     private val mutable = MutableStateFlow(AutoBootstrapSnapshot())
     val snapshot: StateFlow<AutoBootstrapSnapshot> = mutable.asStateFlow()
@@ -44,7 +43,6 @@ object AutoBootstrapStore {
         }
     }
 
-    /** Marks the running stage (or [stage]) failed and keeps the card red with [message]. */
     fun fail(message: String, stage: AutoStage? = null) {
         mutable.update { s ->
             val target = stage ?: AutoStage.values().lastOrNull { s.state(it) == AutoStageState.RUNNING } ?: AutoStage.CONNECT

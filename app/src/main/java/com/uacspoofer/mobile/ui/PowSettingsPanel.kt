@@ -1,6 +1,12 @@
 package com.uacspoofer.mobile.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.graphicsLayer
+import com.uacspoofer.mobile.platform.platformText
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -103,9 +109,11 @@ import com.uacspoofer.mobile.engine.pow.PowEngineSettings
 import com.uacspoofer.mobile.engine.pow.PowEngineStore
 import com.uacspoofer.mobile.engine.pow.PowIdentityStatus
 import com.uacspoofer.mobile.engine.pow.PowLearnedPathSnapshot
+import com.uacspoofer.mobile.engine.pow.PowOpener
 import com.uacspoofer.mobile.engine.pow.PowPathMemory
 import com.uacspoofer.mobile.engine.pow.PowPhase
 import com.uacspoofer.mobile.engine.pow.PowStatusStore
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 import com.uacspoofer.mobile.ui.theme.UacColors
@@ -119,7 +127,6 @@ import kotlinx.coroutines.withContext
 
 internal data class PowMenuChoice(val id: String, val title: String, val hint: String = "", val icon: ImageVector? = null)
 
-/** One radius everywhere on this screen; pills are capsules. */
 internal val PowShape = RoundedCornerShape(12.dp)
 internal val PowTileShape = RoundedCornerShape(10.dp)
 internal val PowPad = 12.dp
@@ -154,27 +161,34 @@ internal fun PowCompactHeader(
     icon: ImageVector = Icons.Outlined.Hub,
 ) {
     val backLabel = homeText("Back to settings", "برگشت به تنظیمات")
+    PowDirectional {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(48.dp)
                 .clip(CircleShape)
-                .background(Color(0x99101C29))
-                .border(1.dp, PowBorder, CircleShape)
                 .clickable(onClick = onBack)
                 .openDrawerOnDpadLeft(onBack),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                Icons.AutoMirrored.Outlined.ArrowBack,
-                contentDescription = backLabel,
-                tint = UacColors.TextPrimary,
-                modifier = Modifier.size(22.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(Color(0x99101C29), CircleShape)
+                    .border(1.dp, PowBorder, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Outlined.ArrowBack,
+                    contentDescription = backLabel,
+                    tint = UacColors.TextPrimary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -187,28 +201,27 @@ internal fun PowCompactHeader(
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                title,
+                latinDigits(title),
                 color = UacColors.TextPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Start,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
-                subtitle,
+                latinDigits(subtitle),
                 color = UacColors.TextSecondary,
                 fontSize = 11.sp,
                 textAlign = TextAlign.Start,
-                maxLines = 1,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
+    }
 }
 
-/**
- * Lays the panel out right-to-left in Persian so labels, chevrons and switches sit
- * where a Persian reader expects them, and aligns every paragraph to its start.
- */
 @Composable
 internal fun PowDirectional(content: @Composable () -> Unit) {
     val persian = LocalHomePersian.current
@@ -219,18 +232,51 @@ internal fun PowDirectional(content: @Composable () -> Unit) {
     )
 }
 
+private class PowCopy(private val persianUi: Boolean) {
+    fun homeText(english: String, persian: String): String =
+        if (persianUi) localizePersian(platformText(persian)) else platformText(english)
+}
+
+private val engineFaultLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+
+@Composable
+private fun rememberPowCopy(): PowCopy {
+    val persian = LocalHomePersian.current
+    return remember(persian) { PowCopy(persian) }
+}
+
+internal typealias PowChange = ((PowEngineSettings) -> PowEngineSettings) -> Unit
+
+@Composable
+private fun PowStatusSection(store: PowEngineStore, linkRecipe: String, usesCleanH2: Boolean) {
+    val context = LocalContext.current
+    val lastConnect by store.lastConnect.collectAsStateWithLifecycle()
+    val powStatus by PowStatusStore.status.collectAsStateWithLifecycle()
+    val sessionUp = powStatus.phase == PowPhase.CONNECTED
+    val cleanPeers by produceState<List<String>?>(null, linkRecipe, sessionUp) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { PowCoreConfig.cleanH2Peers(context) }.getOrDefault(emptyList())
+        }
+    }
+    PowStatusCard(
+        phase = powStatus.phase,
+        progress = powStatus.progressPercent,
+        described = lastConnect.describe(),
+        cleanPeers = cleanPeers,
+        showCleanPeers = usesCleanH2,
+    )
+}
+
 @Composable
 private fun PowSettingsPanel() {
     val context = LocalContext.current
     val store = remember(context) { PowEngineStore.get(context) }
     val settings by store.settings.collectAsStateWithLifecycle()
-    val lastConnect by store.lastConnect.collectAsStateWithLifecycle()
-    val powStatus by PowStatusStore.status.collectAsStateWithLifecycle()
-    val sessionUp = powStatus.phase == PowPhase.CONNECTED
-    val cleanPeers = remember(settings.linkRecipe, sessionUp) {
-        PowCoreConfig.cleanH2Peers(context)
-    }
+    val change: PowChange = remember(store) { { edit -> store.save(edit(store.snapshot())) } }
+    val engineReady by produceState(true) { value = withContext(Dispatchers.IO) { AetherNative.available } }
     val accent = UacColors.DisconnectedBlue
+    val copy = rememberPowCopy()
+    val (firewalls, recipes, scans, exits, fetches) = remember(copy) { with(copy) {
     val firewalls = listOf(
         PowMenuChoice(
             PowCoreConfig.FIREWALL_AUTO,
@@ -251,8 +297,9 @@ private fun PowSettingsPanel() {
     val recipes = listOf(
         PowCoreConfig.RECIPE_AUTO to homeText("Automatic", "خودکار"),
         PowCoreConfig.RECIPE_MASQUE_H2 to homeLtr("MASQUE · HTTP/2"),
-        PowCoreConfig.RECIPE_MASQUE_H3 to homeLtr("MASQUE · HTTP/3"),
-        PowCoreConfig.RECIPE_MASQUE_H3_OVER_H2 to homeLtr(PowCoreConfig.H3_NEW_METHOD_LABEL),
+        PowCoreConfig.RECIPE_MASQUE_H3_STUN to homeLtr(PowCoreConfig.H3_STUN_LABEL),
+        PowCoreConfig.RECIPE_XHOPE to homeLtr(PowCoreConfig.XHOPE_LABEL),
+        PowCoreConfig.RECIPE_WARP_ANY to homeLtr(PowCoreConfig.outerLabel("wireguard")),
     ).map { (id, title) -> PowMenuChoice(id, title, recipeHint(id)) }
     val scans = listOf(
         PowMenuChoice(
@@ -276,8 +323,8 @@ private fun PowSettingsPanel() {
             "chain",
             homeLtr("WARP → Psiphon"),
             homeText(
-                "Traffic goes through WARP, then exits via Psiphon. Works best with WireGuard or MASQUE HTTP/2.",
-                "ترافیک از WARP وارد Psiphon می‌شود. با WireGuard یا MASQUE HTTP/2 بهتر کار می‌کند.",
+                "Traffic goes through WARP, then exits via Psiphon. Works best with WireGuard C6 or MASQUE HTTP/2.",
+                "ترافیک از WARP وارد Psiphon می‌شود. با WireGuard C6 یا MASQUE HTTP/2 بهتر کار می‌کند.",
             ),
         ),
         PowMenuChoice(
@@ -339,6 +386,8 @@ private fun PowSettingsPanel() {
             ),
         ),
     )
+    listOf(firewalls, recipes, scans, exits, fetches)
+    } }
     val usesCleanH2 = settings.linkRecipe in setOf(
         PowCoreConfig.RECIPE_AUTO,
         PowCoreConfig.RECIPE_MASQUE_H2,
@@ -348,9 +397,14 @@ private fun PowSettingsPanel() {
 
     PowDirectional {
         Column(verticalArrangement = Arrangement.spacedBy(PowGap)) {
-            if (!AetherNative.available) {
+            if (!engineReady) {
+                LaunchedEffect(Unit) {
+                    if (engineFaultLogged.compareAndSet(false, true)) {
+                        AppLogRepository.warning(LogSource.POW, "PoW engine not loaded: " + AetherNative.unavailableReason.take(500))
+                    }
+                }
                 Text(
-                    homeText(AetherNative.unavailableReason, "این گوشی از UAC PoW پشتیبانی نمی‌کند."),
+                    homeText("UAC PoW is not available on this device.", "این گوشی از UAC PoW پشتیبانی نمی‌کند."),
                     color = UacColors.ErrorRed,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
@@ -361,12 +415,7 @@ private fun PowSettingsPanel() {
                         .padding(PowPad),
                 )
             }
-            PowStatusCard(
-                phase = powStatus.phase,
-                progress = powStatus.progressPercent,
-                described = lastConnect.describe(),
-                cleanPeers = if (usesCleanH2) cleanPeers else null,
-            )
+            PowStatusSection(store = store, linkRecipe = settings.linkRecipe, usesCleanH2 = usesCleanH2)
             PowCard {
                 PowPickerRow(
                     icon = Icons.Outlined.CellTower,
@@ -375,7 +424,7 @@ private fun PowSettingsPanel() {
                     choices = firewalls,
                     selectedId = settings.firewallProfile,
                     accent = accent,
-                    onSelect = { store.save(settings.copy(firewallProfile = it)) },
+                    onSelect = { change { s -> s.copy(firewallProfile = it) } },
                 )
                 PowRowDivider()
                 PowPickerRow(
@@ -386,9 +435,19 @@ private fun PowSettingsPanel() {
                     selectedId = settings.linkRecipe,
                     unlistedTitle = homeText("Saved method", "روش ذخیره‌شده"),
                     accent = accent,
-                    onSelect = { store.save(settings.copy(linkRecipe = it)) },
+                    onSelect = { change { s -> s.copy(linkRecipe = it) } },
                 )
                 PowRowDivider()
+                AnimatedVisibility(
+                    visible = PowOpener.offered(settings),
+                    enter = UacMotion.expandIn,
+                    exit = UacMotion.collapseOut,
+                ) {
+                    Column {
+                        PowOpenerRow(settings = settings, change = change, accent = accent)
+                        PowRowDivider()
+                    }
+                }
                 PowPickerRow(
                     icon = Icons.Outlined.Radar,
                     label = homeText("Search mode", "حالت جستجو"),
@@ -396,7 +455,7 @@ private fun PowSettingsPanel() {
                     choices = scans,
                     selectedId = settings.scanMode,
                     accent = accent,
-                    onSelect = { store.save(settings.copy(scanMode = it)) },
+                    onSelect = { change { s -> s.copy(scanMode = it) } },
                 )
                 PowRowDivider()
                 PowPickerRow(
@@ -406,7 +465,7 @@ private fun PowSettingsPanel() {
                     choices = exits,
                     selectedId = settings.exitMode,
                     accent = accent,
-                    onSelect = { store.save(settings.copy(exitMode = it)) },
+                    onSelect = { change { s -> s.copy(exitMode = it) } },
                 )
                 PowRowDivider()
                 PowSwitchRow(
@@ -415,7 +474,7 @@ private fun PowSettingsPanel() {
                     subtitle = homeText("Lighter checks, less battery", "بررسی‌های سبک‌تر؛ باتری کمتر مصرف می‌شه"),
                     checked = settings.optimizedMode,
                     accent = accent,
-                    onCheckedChange = { store.save(settings.copy(optimizedMode = it)) },
+                    onCheckedChange = { change { s -> s.copy(optimizedMode = it) } },
                 )
                 PowRowDivider()
                 PowSwitchRow(
@@ -427,29 +486,41 @@ private fun PowSettingsPanel() {
                     ),
                     checked = settings.quicTuned,
                     accent = accent,
-                    onCheckedChange = { store.save(settings.copy(quicTuned = it)) },
+                    onCheckedChange = { change { s -> s.copy(quicTuned = it) } },
                 )
             }
-            PowAdvancedCard(store = store, settings = settings, exits = exits, accent = accent)
+            PowAdvancedCard(settings = settings, change = change, accent = accent)
             PowKeyCard(store = store, settings = settings, fetches = fetches, accent = accent)
             PowLearnedPathsCard(store = store, accent = accent)
         }
     }
 }
 
-/** «تنظیمات پیشرفته»: collapsible card with the HTTP/2 speed and tunnel options. */
 @Composable
 private fun PowAdvancedCard(
-    store: PowEngineStore,
     settings: PowEngineSettings,
-    exits: List<PowMenuChoice>,
+    change: PowChange,
     accent: Color,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val chevron by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(260),
+        animationSpec = UacMotion.standard(),
         label = "powAdvancedChevron",
+    )
+    val frame by animateColorAsState(
+        targetValue = if (expanded) accent.copy(alpha = 0.35f) else UacColors.Divider.copy(alpha = 0.45f),
+        animationSpec = UacMotion.standard(),
+        label = "powAdvancedFrame",
+    )
+    val copy = rememberPowCopy()
+    val (obfuscations, fragments, fingerprints, ipVersions, strategies) = remember(copy) { with(copy) {
+    val strategies = listOf(
+        PowMenuChoice("auto", homeText("Auto", "خودکار"), homeText("Use network history and switch between F and A.", "انتخاب بین F و A بر اساس سابقهٔ شبکه"), Icons.Outlined.Radar),
+        PowMenuChoice("A", homeText("Method A", "روش A"), homeText("Fronted Meek through a CDN.", "اتصال با Fronted Meek از طریق CDN"), Icons.Outlined.Public),
+        PowMenuChoice("F", homeText("Method F", "روش F"), homeText("Standard Psiphon protocols.", "پروتکل‌های استاندارد سایفون"), Icons.Outlined.Route),
+        PowMenuChoice("U", homeLtr("Unfronted Meek"), homeText("Meek directly to a Psiphon server.", "اتصال Meek به سرور سایفون بدون Fronting"), Icons.Outlined.Hub),
+        PowMenuChoice("S", homeLtr("Shadowsocks"), homeText("Use only Shadowsocks-OSSH.", "فقط اتصال بر پایهٔ Shadowsocks"), Icons.Outlined.Shield),
     )
     val obfuscations = listOf(
         PowMenuChoice(
@@ -507,7 +578,10 @@ private fun PowAdvancedCard(
         PowMenuChoice("v6", homeLtr("IPv6"), homeText("If your internet has no IPv6, it uses IPv4", "اگه اینترنتت IPv6 نداشت، با IPv4 وصل می‌شه")),
         PowMenuChoice("both", homeText("Both", "هر دو"), homeText("Tries both", "هر دو رو امتحان می‌کنه")),
     )
-    val mtus = listOf(
+    listOf(obfuscations, fragments, fingerprints, ipVersions, strategies)
+    } }
+    val tunMtu = settings.tunMtu
+    val mtus = remember(copy, tunMtu) { with(copy) { listOf(
         PowMenuChoice("1280", homeLtr("1280"), homeText("Safest on every network.", "امن‌ترین روی همه شبکه‌ها.")),
         PowMenuChoice("1350", homeLtr("1350"), homeText("Bigger packets, less overhead.", "بسته‌های بزرگ‌تر، سربار کمتر.")),
         PowMenuChoice(
@@ -516,19 +590,19 @@ private fun PowAdvancedCard(
             homeText("Default tunnel MTU.", "MTU پیش‌فرض تونل."),
         ),
     ).let { list ->
-        val id = settings.tunMtu.toString()
+        val id = tunMtu.toString()
         if (list.none { it.id == id }) {
             list + PowMenuChoice(id, homeLtr(id), homeText("Custom value", "مقدار دلخواه"))
         } else {
             list
         }
-    }
+    } } }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(PowShape)
             .background(Color.White.copy(alpha = 0.04f))
-            .border(1.dp, if (expanded) accent.copy(alpha = 0.35f) else UacColors.Divider.copy(alpha = 0.45f), PowShape),
+            .border(1.dp, frame, PowShape),
     ) {
         Row(
             modifier = Modifier
@@ -546,11 +620,11 @@ private fun PowAdvancedCard(
                     color = UacColors.TextPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    homeText("HTTP/2, MTU, tunnels, logs", "HTTP/2، MTU، تونل، لاگ"),
+                    latinDigits(homeText("HTTP/2, MTU, tunnels, logs", "HTTP/2، MTU، تونل، لاگ")),
                     color = UacColors.TextSecondary,
                     fontSize = 11.5.sp,
                     maxLines = 2,
@@ -572,16 +646,10 @@ private fun PowAdvancedCard(
                 label = homeText("Psiphon connection strategy", "روش اتصال سایفون"),
                 sheetTitle = homeText("Psiphon connection strategy", "روش اتصال سایفون"),
                 subtitle = homeText("Choose how the inner tunnel connects. Applies next connection.", "روش برقراری تونل داخلی سایفون را انتخاب کنید. از اتصال بعدی اعمال می‌شود."),
-                choices = listOf(
-                    PowMenuChoice("auto", homeText("Auto", "خودکار"), homeText("Use network history and switch between F and A.", "انتخاب بین F و A بر اساس سابقهٔ شبکه"), Icons.Outlined.Radar),
-                    PowMenuChoice("A", homeText("Method A", "روش A"), homeText("Fronted Meek through a CDN.", "اتصال با Fronted Meek از طریق CDN"), Icons.Outlined.Public),
-                    PowMenuChoice("F", homeText("Method F", "روش F"), homeText("Standard Psiphon protocols.", "پروتکل‌های استاندارد سایفون"), Icons.Outlined.Route),
-                    PowMenuChoice("U", homeLtr("Unfronted Meek"), homeText("Meek directly to a Psiphon server.", "اتصال Meek به سرور سایفون بدون Fronting"), Icons.Outlined.Hub),
-                    PowMenuChoice("S", homeLtr("Shadowsocks"), homeText("Use only Shadowsocks-OSSH.", "فقط اتصال بر پایهٔ Shadowsocks"), Icons.Outlined.Shield),
-                ),
+                choices = strategies,
                 selectedId = settings.psiphonStrategy,
                 accent = accent,
-                onSelect = { store.save(settings.copy(psiphonStrategy = it)) },
+                onSelect = { change { s -> s.copy(psiphonStrategy = it) } },
             )
             PowRowDivider()
             PowCatalogRow(accent)
@@ -595,7 +663,7 @@ private fun PowAdvancedCard(
                 ),
                 checked = settings.startupSpeedTest,
                 accent = accent,
-                onCheckedChange = { store.save(settings.copy(startupSpeedTest = it)) },
+                onCheckedChange = { change { s -> s.copy(startupSpeedTest = it) } },
             )
             PowRowDivider()
             PowPickerRow(
@@ -605,7 +673,7 @@ private fun PowAdvancedCard(
                 choices = obfuscations,
                 selectedId = settings.h2Obfuscation,
                 accent = accent,
-                onSelect = { store.save(settings.copy(h2Obfuscation = it)) },
+                onSelect = { change { s -> s.copy(h2Obfuscation = it) } },
             )
             PowRowDivider()
             PowPickerRow(
@@ -615,17 +683,17 @@ private fun PowAdvancedCard(
                 choices = fragments,
                 selectedId = settings.h2FragmentMode,
                 accent = accent,
-                onSelect = { store.save(settings.copy(h2FragmentMode = it)) },
+                onSelect = { change { s -> s.copy(h2FragmentMode = it) } },
             )
-            PowRowDivider()
-            PowMtuPickerRow(
+            if (PlatformFeatures.TUN_INTERFACE) PowRowDivider()
+            if (PlatformFeatures.TUN_INTERFACE) PowMtuPickerRow(
                 icon = Icons.Outlined.Hub,
                 label = homeText("Tunnel MTU", "MTU تونل"),
                 sheetTitle = homeText("Tunnel MTU", "MTU تونل"),
                 choices = mtus,
                 selectedId = settings.tunMtu.toString(),
                 accent = accent,
-                onSelect = { id -> store.save(settings.copy(tunMtu = id.toIntOrNull() ?: PowEngineSettings.TUN_MTU_DEFAULT)) },
+                onSelect = { id -> change { s -> s.copy(tunMtu = id.toIntOrNull() ?: PowEngineSettings.TUN_MTU_DEFAULT) } },
             )
             PowRowDivider()
             PowPickerRow(
@@ -636,19 +704,41 @@ private fun PowAdvancedCard(
                 choices = fingerprints,
                 selectedId = settings.h2Fingerprint,
                 accent = accent,
-                onSelect = { store.save(settings.copy(h2Fingerprint = it)) },
+                onSelect = { change { s -> s.copy(h2Fingerprint = it) } },
             )
             PowRowDivider()
-            PowPickerRow(
-                icon = Icons.Outlined.Public,
-                label = homeText("IP address type", "نوع آدرس IP"),
-                subtitle = homeText("If it won't connect, try IPv6", "اگه وصل نشدی، IPv6 رو امتحان کن"),
-                sheetTitle = homeText("IP address type", "نوع آدرس IP"),
-                choices = ipVersions,
-                selectedId = settings.masqueIpVersion,
+            PowSwitchRow(
+                icon = Icons.Outlined.Tune,
+                title = homeText("Adaptive shaping (experimental)", "شکل‌دهی تطبیقی (آزمایشی)"),
+                subtitle = homeText(
+                    "Tries several send patterns on HTTP/2 and keeps the one that works here",
+                    "چند الگوی ارسال روی HTTP/2 امتحان و الگوی موفقِ این شبکه ذخیره می‌شه",
+                ),
+                checked = settings.adaptiveShaping,
                 accent = accent,
-                onSelect = { store.save(settings.copy(masqueIpVersion = it)) },
+                onCheckedChange = { change { s -> s.copy(adaptiveShaping = it) } },
             )
+            AnimatedVisibility(
+                visible = settings.linkRecipe != PowCoreConfig.RECIPE_MASQUE_H3_STUN &&
+                    settings.linkRecipe != PowCoreConfig.RECIPE_AUTO &&
+                    settings.linkRecipe != PowCoreConfig.RECIPE_WARP_ANY,
+                enter = UacMotion.expandIn,
+                exit = UacMotion.collapseOut,
+            ) {
+                Column {
+                PowRowDivider()
+                PowPickerRow(
+                    icon = Icons.Outlined.Public,
+                    label = homeText("IP address type", "نوع آدرس IP"),
+                    subtitle = homeText("If it won't connect, try IPv6", "اگه وصل نشدی، IPv6 رو امتحان کن"),
+                    sheetTitle = homeText("IP address type", "نوع آدرس IP"),
+                    choices = ipVersions,
+                    selectedId = settings.masqueIpVersion,
+                    accent = accent,
+                    onSelect = { change { s -> s.copy(masqueIpVersion = it) } },
+                )
+                }
+            }
             PowRowDivider()
             PowSwitchRow(
                 icon = Icons.AutoMirrored.Outlined.AltRoute,
@@ -659,36 +749,42 @@ private fun PowAdvancedCard(
                 ),
                 checked = settings.psiphonTunnelPool,
                 accent = accent,
-                onCheckedChange = { store.save(settings.copy(psiphonTunnelPool = it)) },
+                onCheckedChange = { change { s -> s.copy(psiphonTunnelPool = it) } },
             )
-            PowRowDivider()
-            PowSwitchRow(
+            if (PlatformFeatures.LOGCAT) PowRowDivider()
+            if (PlatformFeatures.LOGCAT) PowSwitchRow(
                 icon = Icons.Outlined.BugReport,
                 title = homeText("Logs to logcat", "لاگ در logcat"),
                 subtitle = homeText("Read POW logs over adb (tag UAC-POW)", "برای عیب‌یابی با کامپیوتر (adb)"),
                 checked = settings.logcatMirror,
                 accent = accent,
-                onCheckedChange = { store.save(settings.copy(logcatMirror = it)) },
+                onCheckedChange = { change { s -> s.copy(logcatMirror = it) } },
             )
         }
     }
 }
 
-/** Compact live status: dot + state on the first line, one LTR technical line under it. */
 @Composable
 private fun PowStatusCard(
     phase: PowPhase,
     progress: Int,
     described: String,
     cleanPeers: List<String>?,
+    showCleanPeers: Boolean,
 ) {
-    val connecting = phase in setOf(PowPhase.STARTING, PowPhase.OUTER, PowPhase.INNER, PowPhase.BRIDGING)
-    val tone = when {
-        phase == PowPhase.CONNECTED -> UacColors.ConnectedGreen
-        phase == PowPhase.FAILED -> UacColors.ErrorRed
-        connecting -> UacColors.DisconnectingAmber
-        else -> UacColors.TextSecondary
-    }
+    val connecting = phase == PowPhase.STARTING || phase == PowPhase.OUTER || phase == PowPhase.INNER ||
+        phase == PowPhase.BRIDGING
+    // The colour of the state goes over softly, it does not snap.
+    val tone by animateColorAsState(
+        targetValue = when {
+            phase == PowPhase.CONNECTED -> UacColors.ConnectedGreen
+            phase == PowPhase.FAILED -> UacColors.ErrorRed
+            connecting -> UacColors.DisconnectingAmber
+            else -> UacColors.TextSecondary
+        },
+        animationSpec = UacMotion.standard(),
+        label = "powStatusTone",
+    )
     val title = when {
         phase == PowPhase.CONNECTED -> homeText("Connected", "متصل")
         phase == PowPhase.FAILED -> homeText("Connection failed", "اتصال ناموفق")
@@ -702,7 +798,8 @@ private fun PowStatusCard(
         else -> null
     }
     val cleanLine: AnnotatedString? = when {
-        cleanPeers == null -> null
+        !showCleanPeers -> null
+        cleanPeers == null -> AnnotatedString(" ")
         cleanPeers.isEmpty() -> AnnotatedString(
             homeText("No clean HTTP/2 address saved yet", "هنوز آی‌پی تمیز HTTP/2 ذخیره نشده"),
         )
@@ -712,16 +809,31 @@ private fun PowStatusCard(
             latinDigits(homeText("Clean IPs ", "آی‌پی تمیز ") + homeLtr(list))
         }
     }
-    val pulse = rememberInfiniteTransition(label = "powDot")
-    val dotAlpha by pulse.animateFloat(
-        initialValue = 1f,
-        targetValue = if (connecting) 0.25f else 1f,
-        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-        label = "powDotAlpha",
+    val titleColor by animateColorAsState(
+        targetValue = when {
+            phase == PowPhase.IDLE -> UacColors.TextPrimary
+            phase == PowPhase.CONNECTED -> UacColors.ConnectedGreen
+            phase == PowPhase.FAILED -> UacColors.ErrorRed
+            connecting -> UacColors.DisconnectingAmber
+            else -> UacColors.TextSecondary
+        },
+        animationSpec = UacMotion.standard(),
+        label = "powStatusTitle",
     )
+    val dotAlpha = if (connecting) {
+        rememberInfiniteTransition(label = "powDot").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "powDotAlpha",
+        )
+    } else {
+        null
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize(UacMotion.size)
             .clip(PowShape)
             .background(Brush.horizontalGradient(listOf(tone.copy(alpha = 0.14f), Color(0xD90B1724))))
             .border(1.dp, tone.copy(alpha = 0.28f), PowShape)
@@ -738,7 +850,7 @@ private fun PowStatusCard(
             Box(
                 modifier = Modifier
                     .size(10.dp)
-                    .alpha(dotAlpha)
+                    .graphicsLayer { alpha = dotAlpha?.value ?: 1f }
                     .background(tone, CircleShape),
             )
         }
@@ -748,10 +860,11 @@ private fun PowStatusCard(
         ) {
             Text(
                 title,
-                color = if (phase == PowPhase.IDLE) UacColors.TextPrimary else tone,
+                color = titleColor,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             if (detail != null) {
                 Text(
@@ -777,15 +890,18 @@ private fun PowStatusCard(
     }
 }
 
-@Composable
-private fun recipeHint(recipe: String): String = when (recipe) {
+private fun PowCopy.recipeHint(recipe: String): String = when (recipe) {
+    PowCoreConfig.RECIPE_AUTO -> homeText(
+        "Tests H2, H3 Scout, XHope and WireGuard C6 at the same time and uses the first working route.",
+        "H2 و H3 Scout و XHope و WireGuard C6 را هم‌زمان تست می‌کند و اولین مسیر سالم را انتخاب می‌کند.",
+    )
     PowCoreConfig.RECIPE_WARP_V6 -> homeText(
         "WireGuard over IPv6 only. Skipped quickly if this phone has no IPv6.",
         "WireGuard فقط روی IPv6؛ اگر گوشی IPv6 نداشته باشد سریع رد می‌شود.",
     )
     PowCoreConfig.RECIPE_WARP_ANY -> homeText(
-        "WireGuard over IPv4 and IPv6.",
-        "WireGuard روی IPv4 و IPv6.",
+        "Straight to WARP over UDP with a disguised first packet. Has a key of its own.",
+        "مستقیم با UDP به WARP وصل می‌شود و بستهٔ اول را استتار می‌کند. کلید جدا دارد.",
     )
     PowCoreConfig.RECIPE_WOW_V6 -> homeText(
         "WARP inside WARP, IPv6 only.",
@@ -803,17 +919,17 @@ private fun recipeHint(recipe: String): String = when (recipe) {
         "Saved clean addresses only, no scan.",
         "فقط آی‌پی‌های ذخیره‌شده، بدون اسکن.",
     )
-    PowCoreConfig.RECIPE_MASQUE_H3 -> homeText(
-        "MASQUE over HTTP/3 and IPv4.",
-        "MASQUE روی HTTP/3 و IPv4.",
+    PowCoreConfig.RECIPE_MASQUE_H3_STUN -> homeText(
+        "Scans IPv4 gateways and verifies web traffic over HTTP/3.",
+        "آدرس‌های IPv4 را اسکن می‌کند و عبور ترافیک وب را روی HTTP/3 تأیید می‌کند.",
+    )
+    PowCoreConfig.RECIPE_XHOPE -> homeText(
+        "Checks web traffic through both hops before connecting.",
+        "قبل از اتصال، عبور ترافیک وب را از هر دو لایه بررسی می‌کند.",
     )
     PowCoreConfig.RECIPE_MASQUE_H3_EXPERIMENTAL -> homeText(
         "Requires native QUIC and verifies traffic before starting Psiphon.",
         "به QUIC نیاز دارد و پیش از شروع Psiphon، عبور ترافیک را بررسی می‌کند.",
-    )
-    PowCoreConfig.RECIPE_MASQUE_H3_OVER_H2 -> homeText(
-        "A new MASQUE connection method for HTTP/3.",
-        "روش جدید MASQUE برای اتصال HTTP/3.",
     )
     PowCoreConfig.RECIPE_MASQUE_H2_SPLIT -> homeText(
         "MASQUE over HTTP/2 with a split ClientHello.",
@@ -859,7 +975,6 @@ internal fun PowIconTile(icon: ImageVector, tint: Color) {
     }
 }
 
-/** Small capsule used for the current value and for status badges. */
 @Composable
 internal fun PowPill(
     text: AnnotatedString,
@@ -897,7 +1012,6 @@ internal fun PowPill(
     }
 }
 
-/** A compact on/off row: icon, title and a one-line subtitle, switch at the end. The whole row toggles. */
 @Composable
 internal fun PowSwitchRow(
     icon: ImageVector,
@@ -919,36 +1033,37 @@ internal fun PowSwitchRow(
         PowIconTile(icon, accent)
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                title,
+                latinDigits(title),
                 color = UacColors.TextPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (subtitle.isNotBlank()) {
                 Text(
-                    subtitle,
+                    latinDigits(subtitle),
                     color = UacColors.TextSecondary,
                     fontSize = 11.5.sp,
-                    maxLines = 2,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        // The row handles the tap, so the switch skips its 48dp touch box.
         Switch(
             checked = checked,
             onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedTrackColor = accent,
                 checkedThumbColor = Color.White,
+                uncheckedTrackColor = Color.White.copy(alpha = 0.12f),
+                uncheckedThumbColor = Color.White.copy(alpha = 0.88f),
+                uncheckedBorderColor = Color.Transparent,
             ),
         )
     }
 }
 
-/** A compact setting row: icon + label at the start, current value pill at the end; tap opens a sheet. */
 @Composable
 internal fun PowPickerRow(
     icon: ImageVector,
@@ -966,47 +1081,7 @@ internal fun PowPickerRow(
     val selected = choices.firstOrNull { it.id == selectedId }
         ?: unlistedTitle?.let { PowMenuChoice(selectedId, it) }
         ?: choices.first()
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clickable { open = true }
-            .padding(horizontal = PowPad, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(PowGap),
-    ) {
-        PowIconTile(icon, tileTint)
-        if (subtitle.isNullOrBlank()) {
-            Text(
-                label,
-                color = UacColors.TextPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        } else {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    label,
-                    color = UacColors.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    subtitle,
-                    color = UacColors.TextSecondary,
-                    fontSize = 11.5.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        PowPill(latinDigits(selected.title), accent, chevron = true)
-    }
+    PowPickerHead(icon, label, subtitle, selected.title, accent, tileTint = tileTint) { open = true }
     if (open) {
         PowChoiceSheet(
             title = sheetTitle,
@@ -1019,7 +1094,61 @@ internal fun PowPickerRow(
     }
 }
 
-/** MTU picker with Scan + manual entry inside the same bottom sheet. */
+@Composable
+internal fun PowPickerHead(
+    icon: ImageVector,
+    label: String,
+    subtitle: String?,
+    value: String,
+    accent: Color,
+    tileTint: Color = accent,
+    valueTint: Color = accent,
+    valueModifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = PowPad, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(PowGap),
+    ) {
+        PowIconTile(icon, tileTint)
+        if (subtitle.isNullOrBlank()) {
+            Text(
+                latinDigits(label),
+                color = UacColors.TextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    latinDigits(label),
+                    color = UacColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    latinDigits(subtitle),
+                    color = UacColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        PowPill(latinDigits(value), valueTint, chevron = true, modifier = valueModifier)
+    }
+}
+
 @Composable
 internal fun PowMtuPickerRow(
     icon: ImageVector,
@@ -1045,11 +1174,11 @@ internal fun PowMtuPickerRow(
     ) {
         PowIconTile(icon, tileTint)
         Text(
-            label,
+            latinDigits(label),
             color = UacColors.TextPrimary,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
@@ -1100,7 +1229,6 @@ private fun PowMtuChoiceSheet(
         }
     }
 
-    /** Apply MTU and keep this sheet open (used by Scan). */
     fun applyKeepOpen(id: String) {
         onSelect(id)
         customText = if (id == "0") "" else id
@@ -1112,14 +1240,7 @@ private fun PowMtuChoiceSheet(
         sheetState = sheetState,
         containerColor = PowSheetColor,
         contentColor = Color.White,
-        dragHandle = {
-            Box(
-                Modifier
-                    .padding(top = 10.dp, bottom = 4.dp)
-                    .size(width = 38.dp, height = 4.dp)
-                    .background(Color.White.copy(alpha = 0.24f), CircleShape),
-            )
-        },
+        dragHandle = { PowSheetHandle() },
     ) {
         PowDirectional {
             Column(
@@ -1130,7 +1251,7 @@ private fun PowMtuChoiceSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    title,
+                    latinDigits(title),
                     color = UacColors.TextPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1147,6 +1268,7 @@ private fun PowMtuChoiceSheet(
                             .clickable(enabled = !scanning) {
                                 closeAfterSelect(choice.id)
                             }
+                            .heightIn(min = 48.dp)
                             .padding(horizontal = PowPad, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(PowGap),
@@ -1166,7 +1288,7 @@ private fun PowMtuChoiceSheet(
                                 color = if (chosen) accent else UacColors.TextPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             if (choice.hint.isNotBlank()) {
@@ -1175,7 +1297,7 @@ private fun PowMtuChoiceSheet(
                                     color = UacColors.TextSecondary,
                                     fontSize = PowHintSize,
                                     lineHeight = PowHintLine,
-                                    maxLines = 2,
+                                    maxLines = 8,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -1326,14 +1448,7 @@ internal fun PowChoiceSheet(
         sheetState = sheetState,
         containerColor = PowSheetColor,
         contentColor = Color.White,
-        dragHandle = {
-            Box(
-                Modifier
-                    .padding(top = 10.dp, bottom = 4.dp)
-                    .size(width = 38.dp, height = 4.dp)
-                    .background(Color.White.copy(alpha = 0.24f), CircleShape),
-            )
-        },
+        dragHandle = { PowSheetHandle() },
     ) {
         PowDirectional {
             Column(
@@ -1344,7 +1459,7 @@ internal fun PowChoiceSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    title,
+                    latinDigits(title),
                     color = UacColors.TextPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1364,6 +1479,7 @@ internal fun PowChoiceSheet(
                                     if (!sheetState.isVisible) onDismiss()
                                 }
                             }
+                            .heightIn(min = 48.dp)
                             .padding(horizontal = PowPad, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(PowGap),
@@ -1383,7 +1499,7 @@ internal fun PowChoiceSheet(
                                 color = if (chosen) accent else UacColors.TextPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             if (choice.hint.isNotBlank()) {
@@ -1392,7 +1508,7 @@ internal fun PowChoiceSheet(
                                     color = UacColors.TextSecondary,
                                     fontSize = PowHintSize,
                                     lineHeight = PowHintLine,
-                                    maxLines = 2,
+                                    maxLines = 8,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -1405,7 +1521,16 @@ internal fun PowChoiceSheet(
     }
 }
 
-/** Collapsible row shared by the key and learned-path cards: icon, title, subtitle, badge, chevron. */
+@Composable
+internal fun PowSheetHandle() {
+    Box(
+        Modifier
+            .padding(top = 10.dp, bottom = 4.dp)
+            .size(width = 38.dp, height = 4.dp)
+            .background(Color.White.copy(alpha = 0.24f), CircleShape),
+    )
+}
+
 @Composable
 internal fun PowExpandRow(
     icon: ImageVector,
@@ -1416,7 +1541,13 @@ internal fun PowExpandRow(
     badgeColor: Color,
     expanded: Boolean,
     onToggle: () -> Unit,
+    badgeModifier: Modifier = Modifier,
 ) {
+    val turn by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = UacMotion.standard(),
+        label = "powExpandChevron",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1429,11 +1560,11 @@ internal fun PowExpandRow(
         PowIconTile(icon, tint)
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                title,
+                latinDigits(title),
                 color = UacColors.TextPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (subtitle != null && subtitle.isNotBlank()) {
@@ -1441,17 +1572,20 @@ internal fun PowExpandRow(
                     subtitle,
                     color = UacColors.TextSecondary,
                     fontSize = 11.5.sp,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        PowPill(latinDigits(badge), badgeColor)
+        PowPill(latinDigits(badge), badgeColor, modifier = badgeModifier)
+        // One arrow that turns, in the same time as the card opens.
         Icon(
-            if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+            Icons.Outlined.ExpandMore,
             contentDescription = null,
             tint = UacColors.TextSecondary,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier
+                .size(20.dp)
+                .rotate(turn),
         )
     }
 }
@@ -1486,7 +1620,7 @@ internal fun PowButton(
         fontSize = 13.sp,
         fontWeight = FontWeight.SemiBold,
         textAlign = TextAlign.Center,
-        maxLines = 1,
+        maxLines = 2,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .clip(PowShape)
@@ -1499,6 +1633,8 @@ internal fun PowButton(
             )
             .border(1.dp, if (filled || !enabled) Color.Transparent else accent.copy(alpha = 0.35f), PowShape)
             .clickable(enabled = enabled, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .wrapContentHeight()
             .padding(horizontal = 8.dp, vertical = 11.dp),
     )
 }
@@ -1507,8 +1643,8 @@ internal fun PowButton(
 internal fun PowExpandBody(visible: Boolean, content: @Composable () -> Unit) {
     AnimatedVisibility(
         visible = visible,
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
+        enter = UacMotion.expandIn,
+        exit = UacMotion.collapseOut,
     ) {
         Column {
             HorizontalDivider(color = UacColors.Divider.copy(alpha = 0.45f), thickness = 1.dp)
@@ -1526,31 +1662,113 @@ private fun PowKeyCard(
 ) {
     val context = LocalContext.current
     var revision by remember { mutableIntStateOf(0) }
-    val identity = remember(revision) {
-        runCatching { PowIdentityStatus.read(context) }.getOrDefault(PowIdentityStatus.EMPTY)
+    val keys by produceState<Pair<PowIdentityStatus, PowIdentityStatus>?>(null, revision) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { PowIdentityStatus.read(context) }.getOrDefault(PowIdentityStatus.EMPTY) to
+                runCatching { PowIdentityStatus.readWireGuard(context) }.getOrDefault(PowIdentityStatus.EMPTY)
+        }
     }
+    val identity = keys?.first ?: PowIdentityStatus.EMPTY
+    val wireGuard = keys?.second ?: PowIdentityStatus.EMPTY
+    val badgeAlpha by animateFloatAsState(if (keys == null) 0f else 1f, UacMotion.quick(), label = "powKeyBadge")
+    val persian = LocalHomePersian.current
     var expanded by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
-    var fetching by remember { mutableStateOf(false) }
+    var asking by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val fetchingLabel = homeText("Getting the key…", "در حال گرفتن کلید…")
     val busyLabel = homeText("Disconnect PoW first.", "اول اتصال PoW را قطع کن.")
+    val pendingLabel = homeText("A key request is still running.", "یک درخواست کلید هنوز در حال انجام است.")
     val fetchedLabel = homeText("Key saved.", "کلید ذخیره شد.")
     val failedLabel = homeText("Key request failed.", "گرفتن کلید ناموفق بود.")
     val certAskingLabel = homeText("Getting a certificate…", "در حال گرفتن گواهی…")
-    val certButtonLabel = homeText("New certificate", "گواهی جدید")
     val certSavedLabel = homeText("New certificate saved.", "گواهی جدید ذخیره شد.")
     val certFailedLabel = homeText("Certificate request failed.", "گرفتن گواهی ناموفق بود.")
-    val successNotes = setOf(fetchingLabel, fetchedLabel, certAskingLabel, certSavedLabel)
+    val wireGuardAskingLabel = homeText("Getting the WireGuard C6 key…", "در حال گرفتن کلید WireGuard C6…")
+    val wireGuardSavedLabel = homeText("WireGuard C6 key saved.", "کلید WireGuard C6 ذخیره شد.")
+    val deletedNote = homeText("Deleted. The next connect gets a new key.", "حذف شد. اتصال بعدی کلید جدید می‌گیرد.")
+    val missingNote = homeText("No key was saved.", "کلیدی ذخیره نشده بود.")
+    val successNotes = setOf(
+        fetchingLabel, fetchedLabel, certAskingLabel, certSavedLabel, wireGuardAskingLabel, wireGuardSavedLabel, deletedNote,
+    )
+
+    fun requestPending(): Boolean {
+        val pending = asking.isNotEmpty() || AetherNative.isPreparing()
+        if (pending) note = asking.ifEmpty { pendingLabel }
+        return pending
+    }
+
+    fun request(working: String, done: String, failed: String, config: () -> String) {
+        if (AetherNative.isRunning()) {
+            note = busyLabel
+            return
+        }
+        if (requestPending()) return
+        asking = working
+        note = working
+        scope.launch {
+            val seen = mutableSetOf<String>()
+            fun flushLog() {
+                AetherNative.lastLog().lineSequence().forEach { line ->
+                    if ((line.startsWith("Cert:") || line.startsWith("Key:")) && seen.add(line)) {
+                        AppLogRepository.info(LogSource.POW, line.take(500))
+                    }
+                }
+            }
+            val failure = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val work = async { runCatching { AetherNative.prepare(config()) }.exceptionOrNull() }
+                    while (work.isActive) {
+                        flushLog()
+                        delay(400)
+                    }
+                    work.await()
+                }
+            }
+            val detail = withContext(Dispatchers.IO) {
+                flushLog()
+                if (failure == null) {
+                    ""
+                } else {
+                    runCatching { AetherNative.lastError() }.getOrDefault("").ifBlank { failure.message.orEmpty() }
+                }
+            }
+            if (failure != null) AppLogRepository.warning(LogSource.POW, "Key request failed: " + detail.take(500))
+            asking = ""
+            revision += 1
+            note = if (failure == null) done else PowStatusCopy.keyFailure(persian, detail, failed)
+        }
+    }
+
+    val deletingLabel = homeText("Deleting the key…", "در حال حذف کلید…")
+
+    fun delete(forget: () -> Boolean) {
+        if (requestPending()) return
+        asking = deletingLabel
+        scope.launch {
+            try {
+                val gone = withContext(Dispatchers.IO) { runCatching(forget).getOrDefault(false) }
+                note = if (gone) deletedNote else missingNote
+            } finally {
+                asking = ""
+                revision += 1
+            }
+        }
+    }
+
+    // The badge speaks of the key that the chosen method uses.
+    val usesWireGuard = PowCoreConfig.usesWireGuardKey(settings.linkRecipe)
+    val shown = if (usesWireGuard) wireGuard else identity
+    val complete = shown.enrolled && (usesWireGuard || shown.masqueCertificate)
     val status = when {
-        identity.enrolled && identity.masqueCertificate -> homeText("Saved", "ذخیره شده")
-        identity.enrolled -> homeText("WARP key only", "فقط کلید WARP")
-        identity.present -> homeText("Incomplete", "ناقص")
+        complete -> homeText("Saved", "ذخیره شده")
+        shown.enrolled -> homeText("WARP key only", "فقط کلید WARP")
+        shown.present -> homeText("Incomplete", "ناقص")
         else -> homeText("Not saved yet", "هنوز گرفته نشده")
     }
     val statusColor = when {
-        identity.enrolled && identity.masqueCertificate -> UacColors.ConnectedGreen
-        identity.enrolled || identity.present -> UacColors.DisconnectingAmber
+        complete -> UacColors.ConnectedGreen
+        shown.present -> UacColors.DisconnectingAmber
         else -> UacColors.TextSecondary
     }
     val fetchTitle = (fetches.firstOrNull { it.id == settings.keyFetch } ?: fetches.first()).title
@@ -1564,158 +1782,87 @@ private fun PowKeyCard(
             badgeColor = statusColor,
             expanded = expanded,
             onToggle = { expanded = !expanded },
+            badgeModifier = Modifier.graphicsLayer { alpha = badgeAlpha },
         )
         PowExpandBody(expanded) {
             Column(
                 modifier = Modifier.padding(PowPad),
                 verticalArrangement = Arrangement.spacedBy(PowGap),
             ) {
-                if (!identity.present) {
-                    PowHint(
-                        homeText(
-                            "The first connect gets a key automatically. It lasts about a year.",
-                            "در اولین اتصال، کلید خودکار گرفته می‌شود و حدود یک سال اعتبار دارد.",
-                        ),
+                PowIdentityBox(
+                    title = "MASQUE",
+                    identity = identity,
+                    missing = homeText(
+                        "The first connect with a method other than WireGuard C6 gets this key automatically. It lasts about a year.",
+                        "اولین اتصال با روش‌های دیگر (غیر از WireGuard C6) این کلید را خودکار می‌گیرد. حدود یک سال اعتبار دارد.",
+                    ),
+                ) {
+                    PowMemoryLine(
+                        homeText("MASQUE certificate", "گواهی MASQUE"),
+                        if (identity.masqueCertificate) {
+                            identity.issuedLabel().ifBlank { homeText("Yes", "دارد") }
+                        } else {
+                            homeText("Missing", "ندارد")
+                        },
                     )
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.White.copy(alpha = 0.03f), PowShape)
-                            .border(1.dp, PowBorder, PowShape)
-                            .padding(horizontal = PowPad, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (identity.deviceId.isNotBlank()) {
-                            PowMemoryLine(homeText("Device", "دستگاه"), shortId(identity.deviceId))
-                        }
-                        if (identity.ipv4.isNotBlank()) PowMemoryLine(homeLtr("IPv4"), identity.ipv4)
-                        if (identity.ipv6.isNotBlank()) PowMemoryLine(homeLtr("IPv6"), identity.ipv6)
-                        if (identity.endpoint.isNotBlank()) {
-                            PowMemoryLine(homeText("Endpoint", "آدرس سرور"), identity.endpoint)
-                        }
-                        if (identity.organization.isNotBlank()) {
-                            PowMemoryLine(homeText("Organization", "سازمان"), identity.organization)
-                        }
-                        PowMemoryLine(
-                            homeText("MASQUE certificate", "گواهی MASQUE"),
-                            if (identity.masqueCertificate) {
-                                identity.issuedLabel().ifBlank { homeText("Yes", "دارد") }
-                            } else {
-                                homeText("Missing", "ندارد")
-                            },
-                        )
-                        if (identity.peerPublicPrefix.isNotBlank()) {
-                            PowMemoryLine(homeText("Peer", "کلید همتا"), identity.peerPublicPrefix)
-                        }
-                    }
                 }
+                PowIdentityBox(
+                    title = PowCoreConfig.WIREGUARD_C6_LABEL,
+                    identity = wireGuard,
+                    missing = homeText(
+                        "The first connect with Automatic or WireGuard C6 gets this key automatically.",
+                        "اولین اتصال با «خودکار» یا WireGuard C6 این کلید را خودکار می‌گیرد.",
+                    ),
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PowButton(
-                        text = if (fetching) fetchingLabel else homeText("Get key now", "گرفتن کلید"),
-                        enabled = !fetching,
+                        text = if (asking == fetchingLabel) fetchingLabel else homeText("Get MASQUE key", "گرفتن کلید MASQUE"),
+                        enabled = asking.isEmpty(),
                         accent = accent,
                         filled = true,
                         modifier = Modifier.weight(1f),
-                        onClick = fetchKey@{
-                            if (AetherNative.isRunning()) {
-                                note = busyLabel
-                                return@fetchKey
-                            }
-                            fetching = true
-                            note = fetchingLabel
-                            scope.launch {
-                                val seen = mutableSetOf<String>()
-                                fun flushKeyLog() {
-                                    AetherNative.lastLog().lineSequence().forEach { line ->
-                                        if (line.startsWith("Key:") && seen.add(line)) {
-                                            AppLogRepository.info(LogSource.POW, line.take(500))
-                                        }
-                                    }
-                                }
-                                val failure = withContext(Dispatchers.IO) {
-                                    coroutineScope {
-                                        val work = async {
-                                            runCatching {
-                                            AetherNative.prepare(
-                                                PowCoreConfig.keyRequestJson(context, settings, "masque"),
-                                            )
-                                            }.exceptionOrNull()
-                                        }
-                                        while (work.isActive) {
-                                            flushKeyLog()
-                                            delay(400)
-                                        }
-                                        flushKeyLog()
-                                        work.await()
-                                    }
-                                }
-                                flushKeyLog()
-                                fetching = false
-                                revision += 1
-                                note = if (failure == null) {
-                                    fetchedLabel
-                                } else {
-                                    AetherNative.lastError().ifBlank { failure.message ?: failedLabel }
-                                }
+                        onClick = {
+                            request(fetchingLabel, fetchedLabel, failedLabel) {
+                                PowCoreConfig.keyRequestJson(context, settings, "masque")
                             }
                         },
                     )
                     PowButton(
-                        text = if (fetching) certAskingLabel else certButtonLabel,
-                        enabled = !fetching,
+                        text = if (asking == certAskingLabel) certAskingLabel else homeText("New certificate", "گواهی جدید"),
+                        enabled = asking.isEmpty(),
                         accent = accent,
                         filled = false,
                         modifier = Modifier.weight(1f),
-                        onClick = renewCert@{
-                            if (AetherNative.isRunning()) {
-                                note = busyLabel
-                                return@renewCert
-                            }
-                            fetching = true
-                            note = certAskingLabel
-                            scope.launch {
-                                val seen = mutableSetOf<String>()
-                                fun flushCertLog() {
-                                    AetherNative.lastLog().lineSequence().forEach { line ->
-                                        if ((line.startsWith("Cert:") || line.startsWith("Key:")) && seen.add(line)) {
-                                            AppLogRepository.info(LogSource.POW, line.take(500))
-                                        }
-                                    }
-                                }
-                                val failure = withContext(Dispatchers.IO) {
-                                    coroutineScope {
-                                        val work = async {
-                                            runCatching {
-                                                AetherNative.prepare(PowCoreConfig.certRenewJson(context, settings))
-                                            }.exceptionOrNull()
-                                        }
-                                        while (work.isActive) {
-                                            flushCertLog()
-                                            delay(400)
-                                        }
-                                        flushCertLog()
-                                        work.await()
-                                    }
-                                }
-                                flushCertLog()
-                                fetching = false
-                                revision += 1
-                                note = if (failure == null) {
-                                    certSavedLabel
-                                } else {
-                                    AetherNative.lastError().ifBlank { failure.message ?: certFailedLabel }
-                                }
+                        onClick = {
+                            request(certAskingLabel, certSavedLabel, certFailedLabel) {
+                                PowCoreConfig.certRenewJson(context, settings)
                             }
                         },
                     )
                 }
+                PowButton(
+                    text = if (asking == wireGuardAskingLabel) {
+                        wireGuardAskingLabel
+                    } else {
+                        homeText("Get WireGuard C6 key", "گرفتن کلید WireGuard C6")
+                    },
+                    enabled = asking.isEmpty(),
+                    accent = accent,
+                    filled = false,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        request(wireGuardAskingLabel, wireGuardSavedLabel, failedLabel) {
+                            PowCoreConfig.keyRequestJson(context, settings, "wireguard")
+                        }
+                    },
+                )
                 PowHint(
                     homeText(
-                        "Get key: fetches a key and builds its MASQUE certificate. New certificate: refreshes the certificate on the current key; reconnect once it says saved.",
-                        "«گرفتن کلید» کلید و گواهی MASQUE را می‌سازد. «گواهی جدید» روی همین کلید گواهی تازه می‌گیرد؛ بعد از «ذخیره شد» دوباره وصل شو.",
+                        "Get MASQUE key: fetches a key and builds its certificate. New certificate: refreshes the certificate on the current key; reconnect once it says saved. WireGuard C6 uses a key of its own.",
+                        "«گرفتن کلید MASQUE» کلید و گواهی‌اش را می‌سازد. «گواهی جدید» روی همین کلید گواهی تازه می‌گیرد؛ بعد از «ذخیره شد» دوباره وصل شو. WireGuard C6 کلید جدای خودش را دارد.",
                     ),
                 )
+                Column {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1733,49 +1880,96 @@ private fun PowKeyCard(
                         onSelect = { store.save(settings.copy(keyFetch = it)) },
                     )
                 }
-                val deletedNote = homeText("Deleted. The next connect gets a new key.", "حذف شد. اتصال بعدی کلید جدید می‌گیرد.")
-                val missingNote = homeText("No key was saved.", "کلیدی ذخیره نشده بود.")
-                if (note.isNotBlank()) {
-                    val good = note in successNotes || note == deletedNote
+                AnimatedVisibility(
+                    visible = note.isNotBlank(),
+                    enter = UacMotion.expandIn,
+                    exit = UacMotion.collapseOut,
+                ) {
+                    val noteColor by animateColorAsState(
+                        targetValue = if (note in successNotes) UacColors.ConnectedGreen else UacColors.DisconnectingAmber,
+                        animationSpec = UacMotion.standard(),
+                        label = "powKeyNote",
+                    )
                     Text(
                         latinDigits(note),
-                        color = if (good) UacColors.ConnectedGreen else UacColors.DisconnectingAmber,
+                        color = noteColor,
                         fontSize = 12.5.sp,
                         lineHeight = PowHintLine,
                         modifier = Modifier
+                            .padding(top = PowGap)
                             .fillMaxWidth()
-                            .background(
-                                (if (good) UacColors.ConnectedGreen else UacColors.DisconnectingAmber).copy(alpha = 0.08f),
-                                PowShape,
-                            )
+                            .animateContentSize(UacMotion.size)
+                            .background(noteColor.copy(alpha = 0.08f), PowShape)
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
-                Text(
-                    homeText("Delete saved key", "حذف کلید ذخیره‌شده"),
-                    color = UacColors.ErrorRed.copy(alpha = 0.9f),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(PowShape)
-                        .clickable {
-                            val removed = PowIdentityStatus.forget(context)
-                            revision += 1
-                            note = if (removed) deletedNote else missingNote
-                        }
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                )
+                }
+                PowDeleteKey(homeText("Delete MASQUE key", "حذف کلید MASQUE")) { delete { PowIdentityStatus.forget(context) } }
+                PowDeleteKey(homeText("Delete WireGuard C6 key", "حذف کلید WireGuard C6")) { delete { PowIdentityStatus.forgetWireGuard(context) } }
             }
         }
     }
 }
 
+@Composable
+private fun PowIdentityBox(
+    title: String,
+    identity: PowIdentityStatus,
+    missing: String,
+    extra: @Composable () -> Unit = {},
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color.White.copy(alpha = 0.03f), PowShape)
+            .border(1.dp, PowBorder, PowShape)
+            .padding(horizontal = PowPad, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            homeLtr(title),
+            color = UacColors.TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (!identity.present) {
+            PowHint(missing)
+        } else {
+            if (identity.deviceId.isNotBlank()) PowMemoryLine(homeText("Device", "دستگاه"), shortId(identity.deviceId))
+            if (identity.ipv4.isNotBlank()) PowMemoryLine(homeLtr("IPv4"), identity.ipv4)
+            if (identity.ipv6.isNotBlank()) PowMemoryLine(homeLtr("IPv6"), identity.ipv6)
+            if (identity.endpoint.isNotBlank()) PowMemoryLine(homeText("Endpoint", "آدرس سرور"), identity.endpoint)
+            if (identity.organization.isNotBlank()) {
+                PowMemoryLine(homeText("Organization", "سازمان"), identity.organization)
+            }
+            extra()
+            if (identity.peerPublicPrefix.isNotBlank()) {
+                PowMemoryLine(homeText("Peer", "کلید همتا"), identity.peerPublicPrefix)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PowDeleteKey(text: String, onClick: () -> Unit) {
+    Text(
+        text,
+        color = UacColors.ErrorRed.copy(alpha = 0.9f),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier
+            .clip(PowShape)
+            .clickable(onClick = onClick)
+            .heightIn(min = 48.dp)
+            .wrapContentHeight()
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+    )
+}
 private fun shortId(value: String): String =
     if (value.length <= 18) value else value.take(8) + "…" + value.takeLast(4)
 
 private fun hasPersianLetters(value: String): Boolean = value.any { it in '\u0600'..'\u06FF' }
 
-/** Technical values (IPs, ports, ids) always read left to right. */
 private fun ltrValue(value: String): String = if (hasPersianLetters(value)) value else homeLtr(value)
 
 private fun latinDigits(text: String): AnnotatedString = homeLatinDigits(text)
@@ -1786,16 +1980,21 @@ private fun PowLearnedPathsCard(
     accent: Color,
 ) {
     var revision by remember { mutableIntStateOf(0) }
-    val snapshot = remember(revision) {
-        runCatching { store.learnedPaths() }.getOrElse { PowLearnedPathSnapshot.EMPTY }
+    val loaded by produceState<PowLearnedPathSnapshot?>(null, revision) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { store.learnedPaths() }.getOrElse { PowLearnedPathSnapshot.EMPTY }
+        }
     }
+    val snapshot = loaded ?: PowLearnedPathSnapshot.EMPTY
+    val badgeAlpha by animateFloatAsState(if (loaded == null) 0f else 1f, UacMotion.quick(), label = "powLearnedBadge")
+    val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
     var forgotten by remember { mutableStateOf(false) }
     val rawSummary = snapshot.summary()
-    val summary = if (rawSummary.isBlank()) {
-        AnnotatedString(homeText("Nothing saved yet", "هنوز چیزی ذخیره نشده"))
-    } else {
-        latinDigits(ltrValue(rawSummary))
+    val summary = when {
+        loaded == null -> AnnotatedString("…")
+        rawSummary.isBlank() -> AnnotatedString(homeText("Nothing saved yet", "هنوز چیزی ذخیره نشده"))
+        else -> latinDigits(ltrValue(rawSummary))
     }
 
     val badge = when {
@@ -1813,6 +2012,7 @@ private fun PowLearnedPathsCard(
             badgeColor = if (snapshot.isEmpty) UacColors.TextSecondary else accent,
             expanded = expanded,
             onToggle = { expanded = !expanded },
+            badgeModifier = Modifier.graphicsLayer { alpha = badgeAlpha },
         )
         PowExpandBody(expanded) {
             Column(
@@ -1836,13 +2036,9 @@ private fun PowLearnedPathsCard(
                         PowMemoryLine(ltrValue(PowPathMemory.networkLabel(row.networkKey)), "$outer$rtt")
                     }
                     snapshot.masqueLastPeer?.let { peer ->
-                        val hop = when (snapshot.globalOuter) {
-                            "wireguard" -> "WireGuard"
-                            "gool" -> "WoW"
-                            else -> "MASQUE"
-                        }
-                        PowMemoryLine(homeLtr(hop), peer)
+                        PowMemoryLine(homeLtr(if (snapshot.globalOuter == "gool") "WoW" else "MASQUE"), peer)
                     }
+                    snapshot.wireGuardLastPeer?.let { PowMemoryLine(homeLtr(PowCoreConfig.WIREGUARD_C6_LABEL), it) }
                     snapshot.wowLastPeer?.let { PowMemoryLine(homeLtr("WoW"), it) }
                     if (snapshot.masqueCachedGateways.isNotEmpty()) {
                         val extra = snapshot.masqueCachedGateways.size - 2
@@ -1858,13 +2054,16 @@ private fun PowLearnedPathsCard(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
-                            .padding(top = 4.dp)
                             .clip(PowShape)
                             .clickable {
-                                store.forgetLearnedPaths()
-                                revision += 1
-                                forgotten = true
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { runCatching { store.forgetLearnedPaths() } }
+                                    revision += 1
+                                    forgotten = true
+                                }
                             }
+                            .heightIn(min = 48.dp)
+                            .wrapContentHeight()
                             .padding(horizontal = 4.dp, vertical = 6.dp),
                     )
                 }
@@ -1887,7 +2086,7 @@ internal fun PowMemoryLine(title: String, value: String) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            title,
+            latinDigits(title),
             color = UacColors.TextSecondary,
             fontSize = 12.5.sp,
             maxLines = 1,
@@ -1942,11 +2141,14 @@ private fun PowCatalogRow(accent: Color) {
             ) {
                 PowIconTile(Icons.Outlined.Hub, accent)
                 Column(Modifier.weight(1f, fill = false)) {
-                    Text(homeText("Psiphon servers", "سرورهای سایفون"), color = UacColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(subtitle, color = UacColors.TextSecondary, fontSize = 12.sp)
+                    Text(homeText("Psiphon servers", "سرورهای سایفون"), color = UacColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(subtitle, color = UacColors.TextSecondary, fontSize = 12.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
-                if (stats != null && step == null) Icon(if (details) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    null, Modifier.size(16.dp), tint = UacColors.TextSecondary)
+                if (stats != null && step == null) {
+                    val turn by animateFloatAsState(if (details) 180f else 0f, UacMotion.standard(), label = "powCatalogChevron")
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp).rotate(turn), tint = UacColors.TextSecondary)
+                }
             }
             val actionTint = if (step == null) accent else UacColors.TextSecondary
             Box(
@@ -1969,13 +2171,13 @@ private fun PowCatalogRow(accent: Color) {
                 }
             }
         }
-        if (step != null) {
+        AnimatedVisibility(step != null, enter = UacMotion.expandIn, exit = UacMotion.collapseOut) {
             val percent = state.percent
             val track = accent.copy(alpha = 0.15f)
             if (percent == null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent, trackColor = track)
             else LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth(), color = accent, trackColor = track)
         }
-        AnimatedVisibility(details && stats != null && step == null) {
+        AnimatedVisibility(details && stats != null && step == null, enter = UacMotion.expandIn, exit = UacMotion.collapseOut) {
             stats?.let {
                 val date = remember(it.time, locale) {
                     java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT, locale).format(java.util.Date(it.time))

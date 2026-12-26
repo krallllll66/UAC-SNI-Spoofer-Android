@@ -7,31 +7,60 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
-import javax.net.ssl.X509TrustManager
+import javax.net.ssl.SSLSocketFactory
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * OnionHop reachability check: a live WebTunnel bridge answers HTTP 101 to a
- * WebSocket upgrade on its exact `url=` path. TCP to the dummy bridge IP is useless.
- */
+internal class TorPreScanGate(private val now: () -> Long) {
+    private val missed = HashMap<String, Pair<Int, Long>>()
+
+    @Synchronized
+    fun runs(networkKey: String): Boolean {
+        val (misses, at) = missed[networkKey] ?: return true
+        return runs(misses, at, now())
+    }
+
+    @Synchronized
+    fun scanned(networkKey: String, live: Int, outOfTime: Boolean) {
+        if (!outOfTime || live > 0) {
+            missed.remove(networkKey)
+            return
+        }
+        val time = now()
+        val before = missed[networkKey]?.takeIf { time - it.second in 0 until RETRY_MS }?.first ?: 0
+        missed[networkKey] = before + 1 to time
+    }
+
+    @Synchronized
+    fun connected(networkKey: String, handshakeMs: Int?) {
+        if (handshakeMs != null && handshakeMs in 1 until QUICK_MS) missed.remove(networkKey)
+    }
+
+    companion object {
+        const val RETRY_MS = 30 * 60_000L
+        const val MISSES = 2
+        const val QUICK_MS = 2_000
+
+        fun runs(misses: Int, missedAt: Long, now: Long): Boolean = misses < MISSES || now - missedAt !in 0 until RETRY_MS
+    }
+}
+
 internal object WebTunnelHandshake {
     const val PROBE_TIMEOUT_MS = 3_000
-    const val SCAN_BUDGET_MS = 6_000L
-    const val WORKERS = 8
-    const val MIN_CANDIDATES_TO_SCAN = 4
-    const val MAX_PROBE = 48
-    const val MAX_LAUNCH = 8
+    const val SCAN_BUDGET_MS = 4_000L
+
+    const val ENOUGH_LIVE = 12
+    const val WORKERS = 16
+    const val MAX_PROBE = 96
 
     fun isSwitchingProtocols(statusLine: String): Boolean {
         val parts = statusLine.trim().split(Regex("\\s+"))
@@ -43,33 +72,38 @@ internal object WebTunnelHandshake {
     suspend fun rankLive(bridges: List<WebTunnelBridge>): List<WebTunnelBridge> =
         scanLive(bridges).keys.toList().ifEmpty { bridges }
 
-    /** Live bridges (HTTP 101) with handshake latency in ms, fastest first. Empty = none / skipped. */
-    suspend fun scanLive(bridges: List<WebTunnelBridge>): Map<WebTunnelBridge, Int> {
-        if (bridges.size < MIN_CANDIDATES_TO_SCAN) return emptyMap()
+    class Scan(val live: Map<WebTunnelBridge, Int>, val outOfTime: Boolean)
+
+    suspend fun scanLive(bridges: List<WebTunnelBridge>): Map<WebTunnelBridge, Int> = scan(bridges).live
+
+    suspend fun scan(bridges: List<WebTunnelBridge>): Scan {
+        if (bridges.size < 2) return Scan(emptyMap(), outOfTime = false)
         val slice = bridges.take(MAX_PROBE)
-        val live = withContext(Dispatchers.IO) {
-            val collected = java.util.Collections.synchronizedList(mutableListOf<Pair<WebTunnelBridge, Int>>())
-            withTimeoutOrNull(SCAN_BUDGET_MS) {
-                coroutineScope {
-                    val limiter = Semaphore(WORKERS)
-                    slice.map { bridge ->
-                        async {
-                            limiter.withPermit {
-                                val started = System.currentTimeMillis()
-                                val liveBridge = runCatching {
-                                    probeOnce(bridge, PROBE_TIMEOUT_MS)
-                                }.getOrDefault(false)
-                                if (liveBridge) {
-                                    collected += bridge to (System.currentTimeMillis() - started).toInt()
-                                }
-                            }
-                        }
-                    }.awaitAll()
+        val collected = java.util.Collections.synchronizedList(mutableListOf<Pair<WebTunnelBridge, Int>>())
+        val probes = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val limiter = Semaphore(WORKERS)
+        val jobs = slice.map { bridge ->
+            probes.launch {
+                limiter.withPermit {
+                    val started = System.currentTimeMillis()
+                    val liveBridge = runCatching { probeOnce(bridge, PROBE_TIMEOUT_MS) }.getOrDefault(false)
+                    if (liveBridge) collected += bridge to (System.currentTimeMillis() - started).toInt()
                 }
             }
-            collected.sortedBy { it.second }
         }
-        return LinkedHashMap<WebTunnelBridge, Int>().apply { live.forEach { (b, ms) -> put(b, ms) } }
+        val inTime = try {
+            withTimeoutOrNull(SCAN_BUDGET_MS) {
+                while (collected.size < ENOUGH_LIVE && jobs.any { it.isActive }) delay(40)
+                true
+            } == true
+        } finally {
+            probes.cancel()
+        }
+        val live = synchronized(collected) { collected.sortedBy { it.second } }
+        return Scan(
+            LinkedHashMap<WebTunnelBridge, Int>().apply { live.forEach { (b, ms) -> put(b, ms) } },
+            outOfTime = !inTime && live.isEmpty(),
+        )
     }
 
     internal fun probeOnce(bridge: WebTunnelBridge, timeoutMs: Int): Boolean {
@@ -112,17 +146,12 @@ internal object WebTunnelHandshake {
     }
 
     private fun wrapTls(plain: Socket, host: String): SSLSocket {
-        val trustAll = arrayOf(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        })
-        val context = SSLContext.getInstance("TLS")
-        context.init(null, trustAll, SecureRandom())
-        val ssl = context.socketFactory.createSocket(plain, host, plain.port, true) as SSLSocket
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val ssl = factory.createSocket(plain, host, plain.port, true) as SSLSocket
         ssl.soTimeout = plain.soTimeout
         val params = ssl.sslParameters
         runCatching { params.serverNames = listOf(SNIHostName(host)) }
+        params.endpointIdentificationAlgorithm = "HTTPS"
         ssl.sslParameters = params
         ssl.startHandshake()
         return ssl

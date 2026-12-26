@@ -9,56 +9,90 @@ import java.net.URI
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
-/**
- * Once a day, while Tor is up, ask for fresh WebTunnel bridges *through Tor itself*
- * (Tor Project Moat circumvention API, or a user URL that lists webtunnel lines).
- * Nothing here touches Xray, Cloudflare candidates or PoW.
- */
+interface TorBridgeMemory {
+    var lastRefreshAt: Long
+    var refreshedBridges: String
+}
+
 internal object TorBridgeRefresh {
     const val INTERVAL_MS = 24 * 60 * 60_000L
+    const val RETRY_MS = 60 * 60_000L
     const val MOAT_SETTINGS = "https://bridges.torproject.org/moat/circumvention/settings"
     private const val TIMEOUT_MS = 45_000
-    private val WEBTUNNEL_STRING = Regex(""""(webtunnel (?:[^"\\]|\\.)+)"""")
+    private val BRIDGE_STRING = Regex(""""((?:webtunnel|obfs4) (?:[^"\\]|\\.)+)"""")
 
-    fun due(lastAt: Long, now: Long): Boolean = now - lastAt >= INTERVAL_MS
+    @Volatile private var lastFailureAt = 0L
 
-    fun run(store: TorEngineStore, settings: TorEngineSettings): Int {
-        val now = System.currentTimeMillis()
-        if (!due(store.lastRefreshAt, now)) return 0
-        store.lastRefreshAt = now
+    fun due(lastAt: Long, now: Long, failedAt: Long = 0L): Boolean =
+        now - lastAt !in 0 until INTERVAL_MS && now - failedAt !in 0 until RETRY_MS
+
+    fun run(store: TorEngineStore, settings: TorEngineSettings, stillUp: () -> Boolean): Int =
+        through(store, settings, settings.socksPort, stillUp)
+
+    fun throughEngine(store: TorEngineStore, socksPort: Int, stillUp: () -> Boolean): Int {
+        val settings = store.snapshot()
+        return if (settings.bridgeRefresh && socksPort in 1..65535) through(store, settings, socksPort, stillUp) else 0
+    }
+
+    private fun through(
+        store: TorBridgeMemory,
+        settings: TorEngineSettings,
+        socksPort: Int,
+        stillUp: () -> Boolean,
+    ): Int = refresh(store, stillUp = stillUp) {
         val custom = settings.bridgeRefreshUrl
-        val body = runCatching {
-            if (custom.isNotBlank()) {
-                fetch(custom, settings.socksPort, method = "GET", payload = null)
-            } else {
-                fetch(
-                    MOAT_SETTINGS,
-                    settings.socksPort,
-                    method = "POST",
-                    payload = """{"country":"ir","transports":["webtunnel"]}""",
-                )
+        if (custom.isNotBlank()) {
+            fetch(custom, socksPort, method = "GET", payload = null)
+        } else {
+            fetch(
+                MOAT_SETTINGS,
+                socksPort,
+                method = "POST",
+                payload = """{"country":"ir","transports":["webtunnel","obfs4"]}""",
+            )
+        }
+    }
+
+    @Synchronized
+    internal fun refresh(
+        store: TorBridgeMemory,
+        now: Long = System.currentTimeMillis(),
+        stillUp: () -> Boolean = { true },
+        download: () -> String,
+    ): Int {
+        val failedBefore = lastFailureAt
+        if (!due(store.lastRefreshAt, now, failedBefore)) return 0
+        // Taken back below when bridges came.
+        lastFailureAt = now
+        val body = runCatching(download).onFailure {
+            if (!stillUp()) {
+                lastFailureAt = failedBefore
+                return 0
             }
-        }.onFailure {
-            AppLogRepository.warning(LogSource.TOR, "Bridge refresh through Tor failed: ${it.message.orEmpty()}")
+            AppLogRepository.warning(LogSource.TOR, "Bridge refresh failed, next try in an hour: ${it.message.orEmpty()}")
         }.getOrNull() ?: return 0
         val lines = extract(body)
         if (lines.isEmpty()) {
-            AppLogRepository.info(LogSource.TOR, "Bridge refresh returned no webtunnel lines")
+            AppLogRepository.info(LogSource.TOR, "Bridge refresh returned no usable bridge lines")
             return 0
         }
         val merged = (lines + WebTunnelBridgeParser.parseAll(store.refreshedBridges).map { it.raw })
             .distinctBy { it.lowercase() }
             .take(MAX_KEPT)
         store.refreshedBridges = merged.joinToString("\n")
-        AppLogRepository.info(LogSource.TOR, "Bridge refresh added ${lines.size} webtunnel bridge(s); kept ${merged.size}")
+        store.lastRefreshAt = now
+        lastFailureAt = 0L
+        AppLogRepository.info(LogSource.TOR, "Bridge refresh added ${lines.size} bridge(s); kept ${merged.size}")
         return lines.size
     }
 
-    /** webtunnel lines from Moat JSON (bridge_strings) or a plain text list. */
     fun extract(body: String): List<String> {
-        val fromJson = WEBTUNNEL_STRING.findAll(body).map { it.groupValues[1].replace("\\/", "/") }.toList()
+        val fromJson = BRIDGE_STRING.findAll(body).map { it.groupValues[1].replace("\\/", "/") }.toList()
         val candidates = fromJson.ifEmpty { body.lines() }
-        return candidates.mapNotNull { WebTunnelBridgeParser.parseLine(it)?.raw }.distinct()
+        return candidates.mapNotNull { WebTunnelBridgeParser.parseLine(it) }
+            .filter { it.kind != TorTransport.SNOWFLAKE }
+            .map { it.raw }
+            .distinct()
     }
 
     private fun fetch(url: String, socksPort: Int, method: String, payload: String?): String {

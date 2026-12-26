@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.ui
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -68,6 +69,45 @@ internal fun sniReason(sample: SniSample): String {
     else homeText("$step failed", "خطای $step")
 }
 
+internal fun sniStoppedAtTls(row: SniRow): Boolean {
+    val sample = row.first ?: return false
+    return row.final && !row.connected && row.replies == 0 && sample.status == null &&
+        (sample.stage == "tls_setup" || sample.stage == "tls_handshake")
+}
+
+internal fun sniGatewayAnswered(rows: Collection<SniRow>): Boolean =
+    rows.any { it.connected || it.first?.status != null }
+
+internal fun sniNameRefused(row: SniRow, gatewayAnswered: Boolean): Boolean =
+    gatewayAnswered && sniStoppedAtTls(row)
+
+internal fun sniNoNameAnswered(rows: Collection<SniRow>, running: Boolean): Boolean =
+    !running && !sniGatewayAnswered(rows) && rows.any(::sniStoppedAtTls)
+
+@Composable
+internal fun SniNoAnswerNote(rows: Collection<SniRow>, running: Boolean, modifier: Modifier = Modifier) {
+    if (!sniNoNameAnswered(rows, running)) return
+    Text(
+        homeText(
+            "No name got an answer; this server may be unreachable on this line.",
+            "هیچ نامی جواب نگرفت؛ شاید این سرور روی این خط در دسترس نباشد.",
+        ),
+        modifier, color = UacColors.DisconnectingAmber, fontSize = 13.sp, lineHeight = 20.sp,
+    )
+}
+
+@Composable
+internal fun SniNameRefusedNote(row: SniRow, gatewayAnswered: Boolean, modifier: Modifier = Modifier) {
+    if (!sniNameRefused(row, gatewayAnswered)) return
+    Text(
+        homeText(
+            "This domain was not accepted on this internet line. Please choose another one from the list.",
+            "این دامنه روی این خط اینترنت پذیرفته نشد. لطفاً دامنهٔ دیگری از فهرست انتخاب کنید.",
+        ),
+        modifier, color = scannerMuted, fontSize = 12.sp, lineHeight = 18.sp,
+    )
+}
+
 @Composable
 internal fun sniOutcome(row: SniRow): String = when (row.phase) {
     RowPhase.PROBING -> homeText("Checking…", "در حال بررسی…")
@@ -133,6 +173,7 @@ internal fun DomainName(name: String, modifier: Modifier = Modifier, color: Colo
 internal fun SniDomainRow(
     name: String, result: SniRow?, selected: Boolean,
     onSelect: (() -> Unit)?, onDetails: () -> Unit, onRemove: (() -> Unit)?,
+    gatewayAnswered: Boolean = false,
 ) {
     val accent = scannerAccent
     val shape = RoundedCornerShape(13.dp)
@@ -141,7 +182,8 @@ internal fun SniDomainRow(
     val highlight = if (selected) Modifier.background(accent.copy(.105f), shape)
         .border(1.dp, accent.copy(.40f), shape) else Modifier
     val divider = UacColors.TextSecondary.copy(.115f)
-    Row(Modifier.fillMaxWidth().drawBehind {
+    // The row grows softly when its result arrives.
+    Row(Modifier.fillMaxWidth().animateContentSize(UacMotion.size).drawBehind {
         if (!selected) {
             val inset = 10.dp.toPx()
             drawLine(divider, Offset(inset, size.height), Offset(size.width - inset, size.height), 1.dp.toPx())
@@ -166,6 +208,7 @@ internal fun SniDomainRow(
             if (result != null) {
                 Spacer(Modifier.height(3.dp))
                 SniOutcomeLabel(result)
+                SniNameRefusedNote(result, gatewayAnswered)
             }
         }
         if (onRemove != null) {

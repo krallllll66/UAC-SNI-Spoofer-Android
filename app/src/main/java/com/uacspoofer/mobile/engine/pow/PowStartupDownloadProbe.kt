@@ -17,7 +17,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-/** A bounded single-stream download through the final Psiphon SOCKS proxy. Startup only. */
 internal object PowStartupDownloadProbe {
     const val MAX_BYTES = 2 * 1024 * 1024
     const val WARMUP_BYTES = 128 * 1024
@@ -34,7 +33,6 @@ internal object PowStartupDownloadProbe {
         fun elapsedMs() = (System.nanoTime() - opened) / 1_000_000
         val url = target ?: URL("https://speed.cloudflare.com/__down?bytes=$MAX_BYTES&uac=$opened")
         val socket = Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
-        // Closing the actual socket bounds DNS/SOCKS, TLS, headers, and body reads alike.
         val deadline = Timer("pow-startup-download-deadline", true)
         deadline.schedule(object : TimerTask() {
             override fun run() { runCatching { socket.close() } }

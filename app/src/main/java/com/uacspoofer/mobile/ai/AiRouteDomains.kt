@@ -1,10 +1,5 @@
 package com.uacspoofer.mobile.ai
 
-/**
- * Domains that reject datacenter exit addresses and therefore need the clean AI hop.
- * These are literal rules instead of `geosite:` categories because the app never
- * publishes `XRAY_LOCATION_ASSET`, so a geosite lookup would fail the whole config.
- */
 object AiRouteDomains {
     val RULES: List<String> = listOf(
         // OpenAI / ChatGPT / Sora
@@ -17,8 +12,6 @@ object AiRouteDomains {
         // Anthropic
         "domain:claude.ai",
         "domain:anthropic.com",
-        // Google Gemini and AI Studio, scoped to the AI hosts only so the rest of
-        // Google keeps using the normal tunnel.
         "full:gemini.google.com",
         "full:aistudio.google.com",
         "full:makersuite.google.com",
@@ -38,7 +31,6 @@ object AiRouteDomains {
         "domain:githubcopilot.com",
     )
 
-    /** Hosts used to decide whether the clean hop is needed at all. */
     val REACHABILITY_PROBES: List<String> = listOf(
         "https://chatgpt.com/cdn-cgi/trace",
         "https://gemini.google.com/robots.txt",

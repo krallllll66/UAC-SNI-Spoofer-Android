@@ -23,7 +23,6 @@ internal data class LanHttpRequest(
         if (chunked) LanChunkedBody(input) else LanFixedBody(input, contentLength)
 }
 
-/** Parses only the proxy request; HTTPS remains an opaque CONNECT byte stream. */
 internal object LanHttpProtocol {
     const val MAX_HEAD_BYTES = 32 * 1024
     private val token = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -159,7 +158,6 @@ private class LanFixedBody(private val input: InputStream, private var remaining
     }
 }
 
-/** Preserves chunk framing but never forwards a second pipelined proxy request. */
 private class LanChunkedBody(private val input: InputStream) : InputStream() {
     private var pending = byteArrayOf()
     private var position = 0

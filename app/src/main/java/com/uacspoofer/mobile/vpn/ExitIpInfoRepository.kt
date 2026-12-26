@@ -18,6 +18,7 @@ import com.uacspoofer.mobile.engine.tor.TorEngineStore
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 import com.uacspoofer.mobile.mci.MciConfig
+import com.uacspoofer.mobile.platform.LocalPorts
 import com.uacspoofer.mobile.settings.AdvancedSettingsStore
 import com.uacspoofer.mobile.settings.CONNECTION_MODE_PROXY
 import java.io.ByteArrayOutputStream
@@ -106,7 +107,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
             val socks = when {
                 engine.isTor -> {
                     val tor = torEngineStore.snapshot()
-                    MciConfig.LOCAL_SOCKS_ADDRESS to tor.socksPort
+                    MciConfig.LOCAL_SOCKS_ADDRESS to LocalPorts.of(tor.socksPort)
                 }
                 engine.isPow -> {
                     val settings = settingsStore.snapshot().validated()
@@ -119,7 +120,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
                 }
                 else -> {
                     val settings = settingsStore.snapshot().validated()
-                    settings.socksAddress to settings.socksPort
+                    settings.socksAddress to LocalPorts.of(settings.socksPort)
                 }
             }
             val timeoutMs = if (engine.isTor || engine.isPow) TOR_LOOKUP_TIMEOUT_MS else LOOKUP_TIMEOUT_MS
@@ -127,6 +128,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
                 engine.isTor -> "Tor SOCKS"
                 powWarpOnly -> "UAC PoW WARP SOCKS"
                 engine.isPow -> "UAC PoW SOCKS"
+                engine.isDirect -> "UAC Direct SOCKS"
                 else -> "Xray SOCKS"
             }
             try {

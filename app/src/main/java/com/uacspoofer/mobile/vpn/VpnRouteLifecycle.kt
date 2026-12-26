@@ -6,9 +6,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
-/** Global native resources outlive an individual Android service instance. */
-internal class VpnRouteLifecycle(private val scope: CoroutineScope) {
+internal class VpnRouteLifecycle(private val scope: CoroutineScope, private val workersLimitMs: Long = 2_000L) {
     val mutex = Mutex()
     @Volatile private var retirement: Deferred<Unit>? = null
 
@@ -17,8 +17,7 @@ internal class VpnRouteLifecycle(private val scope: CoroutineScope) {
         val previous = retirement
         val pending = scope.async {
             previous?.join()
-            // A worker's cancellation handler may need the route lock itself.
-            workers?.join()
+            withTimeoutOrNull(workersLimitMs) { workers?.join() }
             mutex.withLock { cleanup() }
         }
         retirement = pending
@@ -28,7 +27,7 @@ internal class VpnRouteLifecycle(private val scope: CoroutineScope) {
     suspend fun awaitRetirement() {
         while (true) {
             val pending = retirement ?: return
-            pending.await()
+            pending.join()
             if (retirement === pending) return
         }
     }

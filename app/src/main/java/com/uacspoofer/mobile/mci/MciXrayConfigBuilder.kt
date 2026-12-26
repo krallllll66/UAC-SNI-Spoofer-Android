@@ -19,7 +19,6 @@ data class MciXrayRuntimeOptions(
     val preserveTransportFields: Boolean = false,
     val quietLogging: Boolean = false,
     val muxEnabledOverride: Boolean? = null,
-    /** Xray `debug` log level. Off by default: debug logging costs CPU and battery. */
     val verboseLogging: Boolean = false,
 ) {
     companion object {
@@ -34,8 +33,9 @@ data class MciXrayBatchRoute(
     val runtimeOptions: MciXrayRuntimeOptions = MciXrayRuntimeOptions.DEFAULT,
 )
 
+internal const val XRAY_TIMEOUTS = """"handshake":8,"connIdle":300,"uplinkOnly":1,"downlinkOnly":15"""
+
 internal object MciXrayConfigBuilder {
-    /** Process-wide switch for Xray debug logs (logcat mirroring / troubleshooting). */
     @Volatile
     var debugLogging: Boolean = false
 
@@ -51,8 +51,6 @@ internal object MciXrayConfigBuilder {
         val s = settings.validated()
         val identity = runtimeOptions.identityOverride ?: profile.runtimeIdentity(s)
         validateIdentity(identity, runtimeOptions)
-        // Built first so an unusable AI exit drops the outbound and its routing rule
-        // together, leaving a config byte-identical to one without this feature.
         val aiOutbound = aiRoute?.takeIf(AiRoutePlan::isUsable)?.let { plan ->
             runCatching {
                 val aiIdentity = plan.profile.runtimeIdentity(s)
@@ -79,9 +77,6 @@ internal object MciXrayConfigBuilder {
             aiOutbound?.let(::add)
             add("""{"tag":"dns-out","protocol":"dns","settings":{"rewriteNetwork":"tcp","rules":[{"action":"hijack"}]}}""")
             add("""{"tag":"block","protocol":"blackhole","settings":{}}""")
-            // Xray runs outside the VPN (the app is a disallowed application), so direct sockets
-            // never loop back into the tunnel. Always present: private LAN is direct even when
-            // Iran-direct is off.
             add("""{"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"AsIs"},"streamSettings":{"sockopt":{${TcpFastOpenSupport.field(s.tcpFastOpen)}"tcpNoDelay":true}}}""")
         }.joinToString(",\n")
 
@@ -91,19 +86,15 @@ internal object MciXrayConfigBuilder {
             add("""{"type":"field","inboundTag":$dnsInbounds,"ip":[${TunLanBypass.privateIpsJson()}],"outboundTag":"direct"}""")
             add("""{"type":"field","inboundTag":$dnsInbounds,"network":"tcp,udp","port":"53","outboundTag":"dns-out"}""")
             if (VpnPauseStore.isPaused()) {
-                // Pause: force EVERYTHING off the proxy (user TCP/UDP + Xray DNS module).
-                // dns-query must not stay on proxy or DoH still tunnels while "Paused".
                 add("""{"type":"field","inboundTag":["dns-query"],"outboundTag":"direct"}""")
                 add("""{"type":"field","inboundTag":$dnsInbounds,"network":"tcp,udp","outboundTag":"direct"}""")
             } else {
                 add("""{"type":"field","inboundTag":["dns-query"],"outboundTag":"proxy"}""")
                 val wlJson = DirectDomainWhitelist.xrayDomainsJson(whitelistHosts)
                 if (wlJson.isNotEmpty()) {
-                    // Manual whitelist: always direct, even when Iran-direct is off.
                     add("""{"type":"field","inboundTag":$dnsInbounds,"domain":[$wlJson],"outboundTag":"direct"}""")
                 }
                 if (s.iranDirect) {
-                    // Domains first (SNI / sniffed name), then Iranian + private IPs.
                     add("""{"type":"field","inboundTag":$dnsInbounds,"domain":[${IranDirectRules.domainsJson()}],"outboundTag":"direct"}""")
                     add("""{"type":"field","inboundTag":$dnsInbounds,"ip":[${IranDirectRules.allDirectIpsJson()}],"outboundTag":"direct"}""")
                 }
@@ -120,11 +111,10 @@ internal object MciXrayConfigBuilder {
         }.joinToString(",\n")
 
         val rootExtras = if (nativeTun) {
-            """"stats":{},"policy":{"levels":{"8":{"handshake":8,"connIdle":300,"uplinkOnly":2,"downlinkOnly":5,"bufferSize":${bufferKb(s)}}},"system":{"statsInboundUplink":true,"statsInboundDownlink":true,"statsOutboundUplink":true,"statsOutboundDownlink":true}},"""
+            """"stats":{},"policy":{"levels":{"0":{$XRAY_TIMEOUTS},"8":{$XRAY_TIMEOUTS,"bufferSize":${bufferKb(s)}}},"system":{"statsInboundUplink":true,"statsInboundDownlink":true,"statsOutboundUplink":true,"statsOutboundDownlink":true}},"""
         } else {
-            """"policy":{"levels":{"8":{"handshake":8,"connIdle":300,"uplinkOnly":2,"downlinkOnly":5,"bufferSize":${bufferKb(s)}}}},"""
+            """"policy":{"levels":{"0":{$XRAY_TIMEOUTS},"8":{$XRAY_TIMEOUTS,"bufferSize":${bufferKb(s)}}}},"""
         }
-        // ECH hides the real SNI; sniffed names are used for routing only, never to re-dial.
         val routeOnly = if (identity.usesEch) ",\"routeOnly\":true" else ""
         val sniffing = """"sniffing":{"enabled":true,"destOverride":["http","tls","fakedns"],"metadataOnly":false$routeOnly}"""
         val inbounds = buildList {
@@ -147,17 +137,12 @@ internal object MciXrayConfigBuilder {
                 "\"${q(host)}\":[$encoded]"
             }
         val resolverServers = resolverOrder.joinToString(",") { resolver ->
-            """{"address":"${q(resolver.url)}","queryStrategy":"UseIPv4","timeoutMs":3000,"skipFallback":false}"""
+            """{"address":"${q(resolver.url)}","queryStrategy":"UseIPv4","timeoutMs":$DNS_TIMEOUT_MS,"skipFallback":false}"""
         }
-        // The dial host has to resolve before the proxy exists. Sending that lookup through
-        // dns-query -> proxy deadlocks a hostname config (REALITY/ECH and any manual link).
-        // localhost is the phone resolver; this process is excluded from the tunnel.
         val dialDns = dialHostDns(buildList {
             add(edge.address)
             cleanHop?.edge?.address?.let(::add)
         })
-        // Iranian names resolve with the phone's own resolver (Xray is outside the VPN) so they get
-        // Iranian CDN answers for the direct route; everything else uses DoH through the tunnel.
         val wlDns = DirectDomainWhitelist.xrayDomainsJson(DirectDomainWhitelist.snapshotOrEmpty())
         val iranDns = when {
             VpnPauseStore.isPaused() ->
@@ -170,7 +155,7 @@ internal object MciXrayConfigBuilder {
                 """{"address":"localhost","domains":[$wlDns],"skipFallback":true},"""
             else -> ""
         }
-        val dns = """"dns":{"hosts":{$resolverHosts},"servers":[$dialDns$iranDns$resolverServers],"queryStrategy":"UseIPv4","disableCache":false,"serveStale":${s.dnsServeStale},"serveExpiredTTL":${if (s.dnsServeStale) DNS_STALE_CAP_SECONDS else 0},"enableParallelQuery":false,"tag":"dns-query"},"""
+        val dns = """"dns":{"hosts":{$resolverHosts},"servers":[$dialDns$iranDns$resolverServers],"queryStrategy":"UseIPv4","disableCache":false,"serveStale":${s.dnsServeStale},"serveExpiredTTL":${if (s.dnsServeStale) DNS_STALE_CAP_SECONDS else 0},"enableParallelQuery":true,"tag":"dns-query"},"""
 
         val verbose = !runtimeOptions.quietLogging && (runtimeOptions.verboseLogging || debugLogging)
         val logLevel = if (verbose) "debug" else "warning"
@@ -283,16 +268,15 @@ internal object MciXrayConfigBuilder {
             nativeTun,
             runtimeOptions,
         )
-        // Mux is incompatible with xhttp, and ECH configs are run without it (as on desktop).
         val enableMux = muxEnabled && !ProfileNetworks.isXhttp(identity.network) && !identity.usesEch &&
             identity.flow.isBlank()
         return """{"tag":"${q(tag)}","protocol":"${identity.protocol.wireName}","settings":$protocolSettings,"streamSettings":$stream,"mux":{"enabled":$enableMux,"concurrency":${settings.muxConcurrency}}}"""
     }
 
-    /** Per-connection Xray buffer (KB). Bigger keeps video downloads streaming; capped for RAM. */
     private fun bufferKb(s: AdvancedSettingsData): Int = if (s.bigBuffers) 256 else 64
 
-    /** Expired DNS answers are served instantly and refreshed in the background, at most this old. */
+    private const val DNS_TIMEOUT_MS = 8_000
+
     private const val DNS_STALE_CAP_SECONDS = 3600
 
     private fun streamSettings(
@@ -322,8 +306,6 @@ internal object MciXrayConfigBuilder {
             ?.let { ",\"echConfigList\":\"${q(it)}\"" }.orEmpty()
         val serverName = identity.sni.takeIf(String::isNotBlank)
             ?.let { "\"serverName\":\"${q(it)}\"," }.orEmpty()
-        // A plain config has no TLS layer, so emitting tlsSettings would make Xray negotiate a
-        // handshake the server never offers.
         val tls = when {
             identity.usesTls ->
                 """"tlsSettings":{$serverName"allowInsecure":${identity.allowInsecure}$alpnField$fingerprint$cipherSuites$ech}"""
@@ -389,17 +371,13 @@ internal object MciXrayConfigBuilder {
         } else {
             ""
         }
-        // Fragmentation splits the TLS ClientHello. A plain config has none, so the fragmenter
-        // would find nothing to cut and only add a code path that was never exercised.
         val finalmask = when {
-            // A link that ships its own finalmask (`fm`) knows its path best.
             identity.finalmask.isNotBlank() -> "\"finalmask\":${identity.finalmask}"
             iranHelloSplit && runtimeOptions.finalmaskEnabled -> MciConfig.IRAN_HELLO_FINALMASK
             runtimeOptions.finalmaskEnabled && identity.usesTls ->
                 """"finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"${q(settings.finalmaskPacket)}","length":"${settings.finalmaskLength}","delay":"${settings.finalmaskDelayMs}"$compatibilityArrays,"maxSplit":"$maxSplit"}}]}"""
             else -> ""
         }
-        // TCP Fast Open only without a fragmenter: data in the SYN would bypass the ClientHello cut.
         val sockopt = """"sockopt":{"domainStrategy":"${q(settings.domainStrategy)}","tcpKeepAliveInterval":${settings.keepAliveIntervalSeconds},"tcpKeepAliveIdle":${settings.keepAliveIdleSeconds},${if (finalmask.isBlank()) TcpFastOpenSupport.field(settings.tcpFastOpen) else ""}"tcpNoDelay":true}"""
         return listOf(
             "\"network\":\"${q(identity.network)}\"",
@@ -411,7 +389,6 @@ internal object MciXrayConfigBuilder {
         ).filter(String::isNotBlank).joinToString(",", prefix = "{", postfix = "}")
     }
 
-    /** Built-in SNI 1 only. A chrome hello moves the SNI, so the cut would miss it. */
     private fun iranHelloSplit(identity: RuntimeProxyIdentity): Boolean =
         identity.usesTls &&
             identity.sni.equals(MciConfig.TLS_SERVER_NAME, ignoreCase = true) &&
@@ -426,7 +403,6 @@ internal object MciXrayConfigBuilder {
             require(identity.realityPublicKey.isNotBlank()) { "REALITY public key is missing" }
             require(identity.sni.isNotBlank()) { "REALITY serverName is missing" }
         }
-        // SNI only exists in a TLS handshake; demanding it would reject every plain config.
         if (!runtimeOptions.preserveTransportFields && identity.usesTls) {
             require(identity.sni.isNotBlank()) { "Selected profile SNI is missing" }
         }
@@ -436,11 +412,6 @@ internal object MciXrayConfigBuilder {
         if (identity.network == "grpc") require(identity.serviceName.isNotBlank()) { "gRPC serviceName is missing" }
     }
 
-    /**
-     * The `http` disguise the server expects on a plain TCP stream. The request has to look
-     * like an ordinary GET to the fronted host, so the Host header carries the config's host
-     * rather than the address actually dialled.
-     */
     private fun httpObfsHeader(identity: RuntimeProxyIdentity): String {
         val host = identity.host.takeIf(String::isNotBlank) ?: identity.sni
         val path = identity.path.takeIf(String::isNotBlank) ?: "/"
@@ -467,7 +438,6 @@ internal object MciXrayConfigBuilder {
         return """{"vnext":[{"address":"${q(address)}","port":$port,"users":[{$userJson}]}]$encoding}"""
     }
 
-    /** First DNS server: the server name itself, resolved on the phone, never via the proxy. */
     private fun dialHostDns(hosts: List<String>): String {
         val domains = hosts
             .map { it.trim().removePrefix("[").removeSuffix("]").trim().lowercase() }

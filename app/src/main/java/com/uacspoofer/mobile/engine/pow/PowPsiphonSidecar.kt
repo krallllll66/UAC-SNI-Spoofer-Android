@@ -5,6 +5,7 @@ import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,17 +20,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
-/**
- * The optional second Psiphon tunnel ("two tunnels at once").
- *
- * Psiphon's TunnelPoolSize picks a tunnel per port forward round-robin
- * (controller.go getNextActiveTunnel) and never pools two tunnels to the same
- * server (registerTunnel), so it cannot keep one exit IP per service. Instead a
- * second, independent Psiphon (TunnelPoolSize 1) runs in :uacpow2 with its own
- * data root and SOCKS port, and [PowStickyRoute] pins each service to one tunnel.
- * Tunnel 1 stays the session's main tunnel; this one only adds capacity, and if it
- * is down every service simply uses tunnel 1.
- */
 internal class PowPsiphonSidecar(
     private val vpn: VpnService,
     private val onBytes: (Long, Long) -> Unit,
@@ -38,17 +28,20 @@ internal class PowPsiphonSidecar(
     private val lock = Mutex()
     private val generation = AtomicInteger(0)
     private val failures = AtomicInteger(0)
+    private val stops = AtomicInteger(0)
+    @Volatile private var starting: Job? = null
     @Volatile private var client: PowPsiphonClient? = null
     @Volatile private var routeKey: String? = null
     @Volatile private var baseConfig = ""
     @Volatile private var retryJob: Job? = null
     @Volatile private var listenPort = 0
 
-    /** Starts tunnel 2 from tunnel 1's winning config, or restarts it when the route changed. */
     fun ensure(primaryConfig: String, direct: Boolean) {
         val key = routeKeyOf(primaryConfig, direct)
-        scope.launch {
+        val session = stops.get()
+        starting = scope.launch {
             lock.withLock {
+                if (stops.get() != session) return@withLock
                 if (client != null && routeKey == key) return@withLock
                 if (client != null) stopLocked("route changed")
                 baseConfig = primaryConfig
@@ -60,13 +53,16 @@ internal class PowPsiphonSidecar(
     }
 
     suspend fun stop() {
+        stops.incrementAndGet()
         retryJob?.cancel()
+        starting?.cancel()
         lock.withLock { stopLocked("session stopped") }
     }
 
-    /** Never suspends; used by the coordinator's hard-timeout teardown. */
     fun forceRelease() {
+        stops.incrementAndGet()
         generation.incrementAndGet()
+        starting?.cancel()
         retryJob?.cancel()
         retryJob = null
         PowSocksConnectOnly.setSecondaryPort(0)
@@ -102,6 +98,8 @@ internal class PowPsiphonSidecar(
         )
         try {
             next.start(config)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Throwable) {
             AppLogRepository.warning(LogSource.POW, "Psiphon tunnel 2 did not start: ${error.message}")
             scheduleRetry(gen)
@@ -151,8 +149,6 @@ internal class PowPsiphonSidecar(
     }
 
     private fun dataRoot(): String {
-        // Its own data root: the Psiphon datastore is a locked bolt file and must
-        // not be shared with tunnel 1 (which uses the library's default root).
         val dir = File(vpn.filesDir, DATA_ROOT_NAME)
         if (!dir.isDirectory) dir.mkdirs()
         return dir.absolutePath
@@ -168,7 +164,6 @@ internal class PowPsiphonSidecar(
 
         override fun onConnecting() {
             if (!current()) return
-            // Lost its server and is reconnecting: its services move to tunnel 1.
             PowSocksConnectOnly.setSecondaryPort(0)
         }
 

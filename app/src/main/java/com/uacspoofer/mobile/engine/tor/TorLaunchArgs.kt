@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.engine.tor
 
+import com.uacspoofer.mobile.platform.TorPlatform
 import java.io.File
 
 internal object TorLaunchArgs {
@@ -39,7 +40,7 @@ internal object TorLaunchArgs {
             add("--TruncateLogFile")
             add("1")
         }
-        check(args.none { it.isEmpty() || it.any(Char::isWhitespace) }) {
+        check(args.none { it.isEmpty() || (!TorPlatform.SPACES_IN_PATHS && it.any(Char::isWhitespace)) }) {
             "Tor argv cannot contain spaces: ${args.joinToString(" ")}"
         }
         return args.toTypedArray()

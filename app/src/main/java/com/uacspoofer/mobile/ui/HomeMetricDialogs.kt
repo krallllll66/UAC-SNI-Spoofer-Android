@@ -44,7 +44,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.RocketLaunch
+import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Public
@@ -88,6 +93,7 @@ import com.uacspoofer.mobile.engine.pow.PowRegions
 import com.uacspoofer.mobile.engine.tor.TorExitCountry
 import com.uacspoofer.mobile.logging.AppLogEntry
 import com.uacspoofer.mobile.logging.LogLevel
+import com.uacspoofer.mobile.platform.platformText
 import com.uacspoofer.mobile.profiles.CountryMetadata
 import com.uacspoofer.mobile.profiles.ProfileLibrary
 import com.uacspoofer.mobile.profiles.ProxyProfile
@@ -182,6 +188,7 @@ internal fun HomeCountryDialog(
     onRefresh: () -> Unit,
     onDismissRequest: () -> Unit,
     throughPow: Boolean = false,
+    throughDirect: Boolean = false,
 ) {
     val isPersian = LocalHomePersian.current
     val localizedFont = homeLocalizedFont()
@@ -192,6 +199,7 @@ internal fun HomeCountryDialog(
         subtitle = when {
             throughPow -> homeText("Public exit details through UAC PoW", "مشخصات IP خروجی از طریق UAC PoW")
             throughTor -> homeText("Public exit details through Tor", "مشخصات IP خروجی از طریق Tor")
+            throughDirect -> homeText("Public exit details through UAC Direct", "مشخصات IP خروجی از طریق UAC Direct")
             else -> homeText("Public exit details through Xray", "مشخصات IP خروجی از طریق Xray")
         },
         icon = Icons.Outlined.Public,
@@ -277,6 +285,7 @@ internal fun HomeCountryDialog(
                     text = "${info.provider} • ${formatTime(info.fetchedAtMs)} • ${when {
                         throughPow -> "UAC PoW SOCKS"
                         throughTor -> "Tor SOCKS"
+                        throughDirect -> "UAC Direct SOCKS"
                         else -> "Xray SOCKS"
                     }}",
                     color = UacColors.TextSecondary.copy(alpha = 0.78f),
@@ -326,6 +335,7 @@ internal fun HomePingDialog(
     onRefresh: () -> Unit,
     onDismissRequest: () -> Unit,
     throughPow: Boolean = false,
+    throughDirect: Boolean = false,
 ) {
     val isPersian = LocalHomePersian.current
     val localizedFont = homeLocalizedFont()
@@ -335,6 +345,7 @@ internal fun HomePingDialog(
         title = homeText("Ping details", "جزئیات پینگ"),
         subtitle = when {
             throughPow -> homeText("Live HTTPS measurement through UAC PoW", "سنجش زنده مسیر HTTPS از UAC PoW")
+            throughDirect -> homeText("Live HTTPS measurement through UAC Direct", "سنجش زنده مسیر HTTPS از UAC Direct")
             throughTor -> homeText("Live HTTPS measurement through Tor", "سنجش زنده مسیر HTTPS از Tor")
             else -> homeText("Live HTTPS route measurement", "سنجش زنده مسیر HTTPS")
         },
@@ -495,6 +506,10 @@ internal fun HomePingDialog(
                         "HTTPS payload through UAC PoW SOCKS",
                         "ارسال HTTPS از SOCKS مربوط به UAC PoW",
                     )
+                    throughDirect -> homeText(
+                        "HTTPS payload through UAC Direct SOCKS",
+                        "ارسال HTTPS از SOCKS مربوط به UAC Direct",
+                    )
                     throughTor -> homeText(
                         "HTTPS payload through Tor SOCKS",
                         "ارسال HTTPS از SOCKS مربوط به Tor",
@@ -526,9 +541,9 @@ internal fun HomeConfigsDialog(
         visible = visible,
         title = homeText("Configurations", "کانفیگ‌ها"),
         subtitle = if (isPersian) {
-            "${library.allProfiles.size} کانفیگ • برای انتخاب ضربه بزن"
+            "${library.allProfiles.size} کانفیگ • " + platformText("برای انتخاب ضربه بزن")
         } else {
-            "${library.allProfiles.size} available • tap to select"
+            "${library.allProfiles.size} available • " + platformText("tap to select")
         },
         icon = Icons.Outlined.Description,
         onDismissRequest = onDismissRequest,
@@ -598,9 +613,9 @@ internal fun HomeTorCountryDialog(
         visible = visible,
         title = homeText("Select country", "انتخاب کشور"),
         subtitle = if (isPersian) {
-            "${codes.size} کشور • برای انتخاب ضربه بزن"
+            "${codes.size} کشور • " + platformText("برای انتخاب ضربه بزن")
         } else {
-            "${codes.size} available • tap to select"
+            "${codes.size} available • " + platformText("tap to select")
         },
         icon = Icons.Outlined.Public,
         onDismissRequest = onDismissRequest,
@@ -680,9 +695,9 @@ internal fun HomePowCountryDialog(
         } else if (openRung && failed) {
             homeText("Could not update countries. Reopen to retry.", "دریافت کشورها ناموفق بود. برای تلاش مجدد دوباره باز کنید.")
         } else if (isPersian) {
-            "${codes.size} کشور • برای انتخاب ضربه بزن"
+            "${codes.size} کشور • " + platformText("برای انتخاب ضربه بزن")
         } else {
-            "${codes.size} available • tap to select"
+            "${codes.size} available • " + platformText("tap to select")
         },
         icon = Icons.Outlined.Public,
         onDismissRequest = onDismissRequest,
@@ -729,6 +744,203 @@ internal fun HomePowCountryDialog(
                     fontSize = 11.sp,
                     fontFamily = localizedFont,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HomeDirectModeDialog(
+    visible: Boolean,
+    provider: com.uacspoofer.mobile.engine.direct.DirectExitProvider,
+    onSelect: (com.uacspoofer.mobile.engine.direct.DirectExitProvider) -> Unit,
+    onDismissRequest: () -> Unit,
+    manualAllowed: Boolean = true,
+    note: String? = null,
+) {
+    val localizedFont = homeLocalizedFont()
+    var manual by remember(visible) { mutableStateOf(false) }
+    val firstRowFocus = remember { FocusRequester() }
+    val automatic = com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC
+    AnimatedHomeMetricDialog(
+        visible = visible,
+        title = if (manual) homeText("Exit Provider", "سرویس خروجی") else homeText("What are you connecting for?", "برای چی وصل می‌شی؟"),
+        subtitle = homeText("Tap to select", "برای انتخاب ضربه بزن"),
+        icon = Icons.Outlined.AutoAwesome,
+        onDismissRequest = onDismissRequest,
+        initialFocus = firstRowFocus,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(DialogInnerSurface, RoundedCornerShape(16.dp))
+                .border(1.dp, DialogBorder.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            if (!manual) {
+                HomeDirectModeRow(
+                    icon = Icons.Outlined.Bolt,
+                    title = homeText("Everyday use", "استفادهٔ عادی"),
+                    subtitle = homeText("The fastest mode", "سریع‌ترین حالت"),
+                    selected = provider == automatic,
+                    onClick = { onSelect(automatic) },
+                    modifier = Modifier.focusRequester(firstRowFocus),
+                )
+                HomeDirectModeRow(
+                    icon = Icons.Outlined.AutoAwesome,
+                    title = homeText("Gemini and more sites", "جمینای و سایت‌های بیشتر"),
+                    subtitle = homeText("Opens more blocked sites · a bit slower", "سایت‌های بلاک‌شدهٔ بیشتری باز می‌شن، کمی کندتر"),
+                    selected = provider != automatic,
+                    onClick = {
+                        onSelect(if (provider == automatic) com.uacspoofer.mobile.engine.direct.DirectExitProvider.RISEUP else provider)
+                    },
+                )
+            } else {
+                listOf(
+                    com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC,
+                    com.uacspoofer.mobile.engine.direct.DirectExitProvider.RISEUP,
+                    com.uacspoofer.mobile.engine.direct.DirectExitProvider.PSIPHON,
+                    com.uacspoofer.mobile.engine.direct.DirectExitProvider.VPN_GATE,
+                ).forEachIndexed { index, choice ->
+                    HomeDirectModeRow(
+                        icon = when (choice) {
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC -> Icons.Outlined.Bolt
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.RISEUP -> Icons.Outlined.RocketLaunch
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.PSIPHON -> Icons.Outlined.VpnKey
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.VPN_GATE -> Icons.Outlined.Dns
+                        },
+                        title = directProviderName(choice),
+                        subtitle = when (choice) {
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC ->
+                                homeText("Fastest · Cloudflare exit", "سریع‌ترین · خروجی کلودفلر")
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.RISEUP ->
+                                homeText("Suggested for Gemini and blocked sites", "پیشنهادی برای جمینای و سایت‌های بلاک‌شده")
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.PSIPHON ->
+                                homeText("Exit through the Psiphon network", "خروجی از شبکهٔ سایفون")
+                            com.uacspoofer.mobile.engine.direct.DirectExitProvider.VPN_GATE ->
+                                homeText("Volunteer servers · slower", "سرورهای داوطلب · کندتر")
+                        },
+                        selected = provider == choice,
+                        onClick = { onSelect(choice) },
+                        modifier = if (index == 0) Modifier.focusRequester(firstRowFocus) else Modifier,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(9.dp))
+        Text(
+            note ?: homeText("The app picks a quiet country on its own", "کشور خلوت رو برنامه خودش انتخاب می‌کنه"),
+            color = UacColors.TextSecondary,
+            fontSize = 10.5.sp,
+            fontFamily = localizedFont,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        if (manualAllowed) TextButton(
+            onClick = { manual = !manual },
+            modifier = Modifier
+                .align(Alignment.End)
+                .keyboardFocusRing(),
+        ) {
+            Icon(Icons.Outlined.Tune, null, tint = DialogBlue, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.size(6.dp))
+            Text(
+                if (manual) homeText("Back to simple choices", "برگشت به حالت ساده") else homeText("Choose the exit provider myself", "انتخاب دستی سرویس خروجی"),
+                color = DialogBlue,
+                fontSize = 11.sp,
+                fontFamily = localizedFont,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeDirectModeRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val localizedFont = homeLocalizedFont()
+    val shape = RoundedCornerShape(14.dp)
+    val tile = RoundedCornerShape(11.dp)
+    val (interaction, remoteFocused) = rememberRemoteRowFocus()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .background(
+                when {
+                    remoteFocused -> UacColors.DisconnectedBlue.copy(alpha = 0.18f)
+                    selected -> DialogBlue.copy(alpha = 0.085f)
+                    else -> Color(0xA90A1623)
+                },
+                shape,
+            )
+            .border(
+                width = if (remoteFocused) 2.dp else 1.dp,
+                color = when {
+                    remoteFocused -> UacColors.DisconnectedBlue
+                    selected -> DialogBlue.copy(alpha = 0.36f)
+                    else -> DialogBorder.copy(alpha = 0.38f)
+                },
+                shape,
+            )
+            .semantics {
+                this.selected = selected
+                role = Role.RadioButton
+            }
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .background(DialogBlue.copy(alpha = if (selected) 0.18f else 0.10f), tile)
+                .border(1.dp, DialogBlue.copy(alpha = if (selected) 0.45f else 0.22f), tile),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, tint = DialogBlue, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.size(11.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = UacColors.TextPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = localizedFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                subtitle,
+                color = UacColors.TextSecondary,
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+                fontFamily = localizedFont,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.size(8.dp))
+        Box(
+            modifier = Modifier
+                .size(27.dp)
+                .background(if (selected) DialogBlue.copy(alpha = 0.13f) else Color.Transparent, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Icon(Icons.Outlined.Check, homeText("Selected", "انتخاب‌شده"), tint = DialogBlue, modifier = Modifier.size(17.dp))
             }
         }
     }
@@ -1156,7 +1368,7 @@ internal fun AnimatedHomeMetricDialog(
     ) {
         val scrimAlpha by animateFloatAsState(
             targetValue = if (panelVisible) 0.74f else 0f,
-            animationSpec = tween(if (panelVisible) 180 else DIALOG_EXIT_MS),
+            animationSpec = tween(if (panelVisible) UacMotion.STANDARD_MS else DIALOG_EXIT_MS),
             label = "home-metric-scrim",
         )
         LaunchedEffect(panelVisible, initialFocus) {
@@ -1176,12 +1388,8 @@ internal fun AnimatedHomeMetricDialog(
         ) {
             AnimatedVisibility(
                 visible = panelVisible,
-                enter = fadeIn(tween(190)) +
-                    scaleIn(tween(230, easing = FastOutSlowInEasing), initialScale = 0.96f) +
-                    slideInVertically(tween(230, easing = FastOutSlowInEasing)) { it / 18 },
-                exit = fadeOut(tween(DIALOG_EXIT_MS)) +
-                    scaleOut(tween(DIALOG_EXIT_MS), targetScale = 0.975f) +
-                    slideOutVertically(tween(DIALOG_EXIT_MS)) { it / 28 },
+                enter = UacMotion.dialogIn,
+                exit = UacMotion.dialogOut,
             ) {
                 Surface(
                     modifier = panelModifier.widthIn(max = 420.dp),
@@ -1194,6 +1402,7 @@ internal fun AnimatedHomeMetricDialog(
                         modifier = (if (expanded) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                             .padding(18.dp),
                     ) {
+                        PowDirectional {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
@@ -1229,6 +1438,7 @@ internal fun AnimatedHomeMetricDialog(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
+                        }
                         }
                         Spacer(Modifier.height(14.dp))
                         content()
@@ -1330,4 +1540,4 @@ private fun latencyColorForDialog(latencyMs: Long?): Color = when {
     else -> Color(0xFFFF7483)
 }
 
-private const val DIALOG_EXIT_MS = 170
+private const val DIALOG_EXIT_MS = UacMotion.QUICK_MS

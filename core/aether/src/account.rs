@@ -149,12 +149,6 @@ pub struct Identity {
     pub organization: String,
     pub gateway_proxy: String,
     pub assigned_endpoint: String,
-    /// True when Cloudflare told us this identity no longer exists.
-    ///
-    /// Never persisted — [`crate::config`] always loads it as false. It is a fact
-    /// about the answer we just got from the API, not a property of the saved
-    /// profile, and a stale "refused" on disk would force a pointless
-    /// re-registration on the next start.
     pub refused: bool,
 }
 
@@ -229,6 +223,8 @@ pub fn generate_masque_keypair() -> Result<MasqueKeyPair> {
 }
 
 fn http_client() -> Result<reqwest::Client> {
+    #[cfg(windows)]
+    use crate::underlay::reqwest;
     reqwest::Client::builder()
         .user_agent(consts::UA_REGISTER)
         .timeout(std::time::Duration::from_secs(8))
@@ -262,13 +258,6 @@ fn worth_retrying(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
-/// Whether a status means the identity itself is gone, not the request.
-///
-/// Only 401, 404 and 410 — the codes that answer "this device does not exist".
-/// Deliberately NOT 403: that is Cloudflare refusing the *address* (a flagged
-/// network), and the identity may be perfectly good from another link. Nothing
-/// [`worth_retrying`] belongs here either, which the tests pin across the whole
-/// 4xx/5xx range.
 fn refuses_identity(status: reqwest::StatusCode) -> bool {
     matches!(
         status,
@@ -389,14 +378,6 @@ async fn fallback_call_route(
     decode_camo_account(label, response)
 }
 
-/// Auto key route. First the three proven OOB methods, strictly one after
-/// another (`crate::oob::fetch`); the first one that the API answers wins.
-/// Only when all three fail on the transport does the old race run: relay
-/// (after its head start), ECH, split ClientHello and the current network.
-///
-/// Each racer opens TLS without sending the HTTP body. The first session that
-/// becomes ready claims an atomic gate and alone sends register/enroll. The
-/// other tasks are aborted immediately so a second POST cannot leave the phone.
 async fn race_auto_call(
     label: &str,
     method: &str,
@@ -411,7 +392,6 @@ async fn race_auto_call(
 
     let request = camo_request(method, path, body, bearer, jwt);
 
-    // Phase 1: OOB methods one by one (never parallel against the API).
     note_key_route(
         "trying OOB first (one at a time; on Android: oob-byte0-nottl, disoob-byte0-ttl1-plain, -andr, -split, disoob-byte0-ttl1, oob-insni+5-ttl1)",
     );
@@ -421,8 +401,6 @@ async fn race_auto_call(
                 "account key won via oob (OOB method {} won)",
                 oob_method.name()
             ));
-            // The API itself answered: decode it as the race would (a refusal
-            // here would be the same on every other route).
             let account = decode_camo_account(label, response)?;
             note_key_route(&format!(
                 "account key saved via oob (OOB method {})",
@@ -437,9 +415,6 @@ async fn race_auto_call(
         }
     }
 
-    // Phase 2 (unchanged fallback chain, minus the OOB lane that just failed).
-    // ECH-DoH is no longer raced: its outer SNI cloudflare-ech.com is filtered
-    // on MCI, so it could only delay the others. It stays reachable manually.
     note_key_route(&format!(
         "racing relay (after {} ms), ECH, split ClientHello, and the current network",
         relay_head_start().as_millis()
@@ -450,10 +425,6 @@ async fn race_auto_call(
     let edges_probe =
         futures::FutureExt::shared(futures::FutureExt::boxed(apifront::probe_key_edges()));
 
-    // The relay follows after a short head start for OOB: it reaches the API
-    // through the user's Cloudflare Worker (no filtered name leaves this
-    // device) and stays the fallback where the desync does not pass. Holding
-    // it back keeps the Worker's daily request quota for those networks.
     {
         let claimed = claimed.clone();
         let request = request.clone();
@@ -530,8 +501,6 @@ async fn race_auto_call(
     Err(last_error)
 }
 
-/// How long the auto race holds the relay back so the OOB lane can win first.
-/// `AETHER_RELAY_DELAY_MS` overrides it (0 = start together).
 fn relay_head_start() -> std::time::Duration {
     let ms = std::env::var("AETHER_RELAY_DELAY_MS")
         .ok()
@@ -541,10 +510,6 @@ fn relay_head_start() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
-/// Relay lane of the auto race. Shuffled relay URLs are resolved, TCP-probed and
-/// TLS-handshaked (the relay's "handshake ready"); only then does the lane claim the send gate,
-/// so a second register POST never leaves the device. A relay that fails after
-/// the claim releases the gate and the next URL is tried.
 async fn relay_claim_and_send(
     label: &str,
     request: apifront::ApiRequest,
@@ -593,12 +558,9 @@ async fn relay_claim_and_send(
                 note_key_route("account key saved via relay");
                 return Ok(account);
             }
-            // The device is gone: final, no other relay or lane can change it.
             Err(AetherError::IdentityRefused(reason)) => {
                 return Err(AetherError::IdentityRefused(reason));
             }
-            // A refused or failed call created nothing upstream, so release the
-            // gate: the next relay URL (or a later-ready lane) may still send.
             Err(error) => {
                 claimed.store(false, Ordering::SeqCst);
                 note_key_route(&format!("relay {url} answered but failed: {error}"));
@@ -618,8 +580,6 @@ async fn claim_and_send(
 ) -> Result<AccountData> {
     use std::sync::atomic::Ordering;
 
-    // First handshake ready wins the right to send the body. Dropping the
-    // session here closes TCP without ever writing register/enroll.
     if claimed
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -745,8 +705,6 @@ where
             Ok(response) => response,
             Err(error) => {
                 last_error = AetherError::Api(format!("{label}: {error}"));
-                // The name is filtered: more direct attempts only delay the
-                // camouflaged route. HTTP statuses still retry above.
                 break;
             }
         };
@@ -777,8 +735,6 @@ where
             return Err(last_error);
         }
 
-        // Only wait out a Retry-After when another attempt follows; after the
-        // last one it would only delay the error returned below.
         if let Some(wait) = cooldown.filter(|_| attempt + 1 < API_ATTEMPTS) {
             log::warn!(
                 "[!] {label} asked us to wait {}s before retrying",
@@ -881,6 +837,15 @@ pub async fn register(
     locale: &str,
     jwt: Option<&str>,
 ) -> Result<(AccountData, [u8; 32])> {
+    register_with_client(model, locale, jwt, None).await
+}
+
+async fn register_with_client(
+    model: &str,
+    locale: &str,
+    jwt: Option<&str>,
+    client: Option<&reqwest::Client>,
+) -> Result<(AccountData, [u8; 32])> {
     let (wg_private, wg_public) = generate_x25519_keypair();
 
     let body = Registration {
@@ -898,6 +863,12 @@ pub async fn register(
 
     let path = format!("/{}/reg", consts::API_VERSION);
     let url = format!("{}{}", consts::API_URL, path);
+    if let Some(client) = client {
+        let account = send_with_retry("XHope registration", || {
+            Ok(client.post(&url).headers(base_headers()).json(&body))
+        }).await?;
+        return Ok((account, wg_private));
+    }
     let encoded =
         serde_json::to_vec(&body).map_err(|e| AetherError::Api(format!("encode: {e}")))?;
 
@@ -922,6 +893,54 @@ pub async fn register(
     .await?;
 
     Ok((account, wg_private))
+}
+
+#[cfg(feature = "pow")]
+pub(crate) async fn provision_xhope(
+    stack: &crate::netstack::StackHandle,
+    pending: &mut Option<Identity>,
+) -> Result<Identity> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = reqwest::Proxy::https(format!("http://{}", listener.local_addr()?))
+        .map_err(|error| AetherError::Api(error.to_string()))?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(consts::UA_REGISTER)
+        .timeout(std::time::Duration::from_secs(8))
+        .build().map_err(|error| AetherError::Api(error.to_string()))?;
+
+    let api = async {
+        if pending.is_none() {
+            let (response, key) = register_with_client(
+                consts::DEFAULT_MODEL, consts::DEFAULT_LOCALE, None, Some(&client),
+            ).await?;
+            *pending = Some(finish_provision(response, key)?);
+        }
+        let identity = pending.as_ref().expect("inner identity was registered");
+        let response = client.patch(format!(
+            "{}/{}/reg/{}", consts::API_URL, consts::API_VERSION, identity.device_id,
+        )).headers(base_headers())
+            .bearer_auth(&identity.access_token)
+            .json(&serde_json::json!({ "warp_enabled": true }))
+            .send().await.map_err(|error| AetherError::Api(format!("XHope enable: {error}")))?;
+        let status = response.status();
+        if refuses_identity(status) {
+            *pending = None;
+            return Err(AetherError::IdentityRefused(format!("XHope enable: {status}")));
+        }
+        if !status.is_success() {
+            return Err(AetherError::Api(format!("XHope enable: {status}")));
+        }
+        Ok(identity.clone())
+    };
+    tokio::select! {
+        result = api => result,
+        result = crate::socks::serve_account_proxy(listener, stack, api_host()) => {
+            result.and(Err(AetherError::Api("XHope registration tunnel closed".into())))
+        }
+    }
 }
 
 pub async fn enroll_key(
@@ -1089,8 +1108,6 @@ pub async fn fetch_device(device_id: &str, token: &str) -> Result<AccountData> {
                 .await
             {
                 Ok(account) => Ok(account),
-                // The relay reached Cloudflare and the device is gone: that
-                // answer is final, ECH would only repeat it.
                 Err(AetherError::IdentityRefused(reason)) => {
                     Err(AetherError::IdentityRefused(reason))
                 }
@@ -1121,10 +1138,6 @@ pub async fn refresh_profile(identity: Identity) -> Identity {
     let reg = match fetch_device(&identity.device_id, &identity.access_token).await {
         Ok(reg) => reg,
         Err(AetherError::IdentityRefused(reason)) => {
-            // The account says this device is gone. Say so loudly: the tunnel
-            // built on it will still complete a handshake and then carry nothing,
-            // which reads as "connected but no internet" and is otherwise very
-            // hard to attribute.
             log::warn!(
                 "[-] cloudflare no longer accepts the saved identity for device {}: {reason}",
                 identity.device_id
@@ -1257,7 +1270,7 @@ pub fn masque_cert_expiring(issued_at: u64) -> bool {
     }
     let now = now_unix();
     if now < issued_at {
-        return true;
+        return false;
     }
     let age = now - issued_at;
     age + MASQUE_CERT_RENEW_BEFORE_SECS >= MASQUE_CERT_LIFETIME_SECS
@@ -1268,17 +1281,6 @@ pub struct MasqueEnrollment {
     pub key_pem: Vec<u8>,
     pub issued_at: u64,
     pub renewed: bool,
-    /// Gateway the account assigns *after* the MASQUE key is enrolled.
-    ///
-    /// This is not the same address as the one from `/reg`. A fresh registration
-    /// is `tunnel_type: wireguard` and hands back a WireGuard endpoint — often a
-    /// website-CDN address such as `104.16.192.82`, which has no connect-ip
-    /// listener at all. Enrolling the secp256r1 key with `tunnel_type: masque`
-    /// makes the API return a real MASQUE gateway (measured: `162.159.198.2`).
-    ///
-    /// The response used to be dropped on the floor (`Ok(_) =>`), so the client
-    /// kept dialling the stale WireGuard endpoint as its only "account" peer.
-    /// Empty when the response carried no endpoint.
     pub assigned_endpoint: String,
 }
 
@@ -1304,16 +1306,6 @@ pub async fn ensure_masque_enrolled(identity: &Identity) -> Result<MasqueEnrollm
     renew_masque_certificate(identity).await
 }
 
-/// Enrol a brand-new MASQUE key regardless of what is on disk.
-///
-/// Split out of [`ensure_masque_enrolled`], which returns the saved certificate
-/// untouched whenever it is present and not near expiry. That early return is
-/// right for a normal connect and wrong for the one case the field log exposed:
-/// a gateway that read the certificate and *refused* it (TLS alert 49
-/// `access_denied` after the connect-ip request). Such a certificate is fresh by
-/// the clock and useless on the wire, so the only thing that clears it is asking
-/// the API for another one. Without this entry point every reconnect replayed the
-/// same refused certificate against the same gateways forever.
 pub async fn renew_masque_certificate(identity: &Identity) -> Result<MasqueEnrollment> {
     let keypair = generate_masque_keypair()?;
     match enroll_key(
@@ -1325,11 +1317,6 @@ pub async fn renew_masque_certificate(identity: &Identity) -> Result<MasqueEnrol
     .await
     {
         Ok(updated) => {
-            // Read the gateway out of the enrollment response. Registration was
-            // tunnel_type wireguard, so until now the only "account" peer the
-            // client knew was a WireGuard endpoint that does not serve
-            // connect-ip. This response is the first time the API names a real
-            // MASQUE gateway.
             let assigned_endpoint = endpoint_from(&updated);
             if assigned_endpoint.is_empty() {
                 log::info!("[+] MASQUE key enrolled");
@@ -1344,11 +1331,6 @@ pub async fn renew_masque_certificate(identity: &Identity) -> Result<MasqueEnrol
                 assigned_endpoint,
             })
         }
-        // A refusal must not be softened by the fallback below. The device is
-        // gone, so the certificate on disk — however fresh — belongs to an account
-        // that no longer exists, and keeping it produces exactly the failure this
-        // whole change is meant to surface: a tunnel that handshakes and carries
-        // nothing. Propagate it so the caller can re-register.
         Err(AetherError::IdentityRefused(reason)) => Err(AetherError::IdentityRefused(reason)),
         Err(error) if cert_still_usable(identity) => {
             log::warn!(
@@ -1375,7 +1357,7 @@ pub fn cert_still_usable(identity: &Identity) -> bool {
     }
     let now = now_unix();
     if now < identity.cert_issued_at {
-        return false;
+        return true;
     }
     now - identity.cert_issued_at < MASQUE_CERT_LIFETIME_SECS
 }
@@ -1428,8 +1410,31 @@ mod tests {
     }
 
     #[test]
-    fn a_certificate_issued_in_the_future_counts_as_expiring() {
-        assert!(masque_cert_expiring(now_unix() + 86_400));
+    fn a_certificate_issued_in_the_future_is_not_expiring() {
+        assert!(!masque_cert_expiring(now_unix() + 86_400));
+    }
+
+    #[test]
+    fn a_clock_that_is_behind_keeps_the_certificate_usable() {
+        let identity = sample_identity(now_unix() + 86_400, true);
+        assert!(cert_still_usable(&identity));
+        assert!(identity.has_masque_credentials());
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_is_behind_does_not_ask_the_api_for_a_certificate() {
+        let issued_at = now_unix() + 86_400;
+        let identity = sample_identity(issued_at, true);
+        let enrollment = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ensure_masque_enrolled(&identity),
+        )
+        .await
+        .expect("no network round trip")
+        .expect("the saved certificate");
+        assert!(!enrollment.renewed);
+        assert_eq!(enrollment.cert_pem, b"cert".to_vec());
+        assert_eq!(enrollment.issued_at, issued_at);
     }
 
     /// 401, 404 and 410 mean the device record is gone.
@@ -1444,10 +1449,6 @@ mod tests {
         }
     }
 
-    /// 403 is the flagged-address case, and it is the one that must NOT trigger a
-    /// re-registration: on an Iranian carrier Cloudflare returns it for the
-    /// network, not the device. Treating it as a dead identity would throw away a
-    /// perfectly good registration on every connect from a flagged IP.
     #[test]
     fn a_flagged_network_is_not_mistaken_for_a_dead_identity() {
         assert!(
@@ -1476,9 +1477,6 @@ mod tests {
         }
     }
 
-    /// The two classifications must never overlap: retrying a dead identity wastes
-    /// five attempts, and re-registering on a retryable error throws away a good
-    /// account. Checked across the whole 4xx/5xx range rather than by example.
     #[test]
     fn anything_worth_retrying_is_never_called_a_dead_identity() {
         for code in 400..600u16 {
@@ -1490,9 +1488,6 @@ mod tests {
         }
     }
 
-    /// The camouflaged API route reports a bare `u16`, so it classifies the codes
-    /// itself. That duplicate list is the thing most likely to drift out of step
-    /// with `refuses_identity`, so pin them together.
     #[test]
     fn the_camouflaged_route_agrees_with_refuses_identity() {
         for code in 400..600u16 {

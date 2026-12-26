@@ -54,6 +54,7 @@ x86_64      494154A10429A43494D14AC1A78F44870206121D6E8AFBEE6ED94CF3CF68999A
 - License: GNU Affero GPL v3
 - Bundled license and trademark notice: `core/aether/LICENSE` and `core/aether/TRADEMARK.md`
 - Location: `core/aether/` (plus `core/quiche/` for QUIC)
+- STUN opener adapted from [CluvexStudio/Aether](https://github.com/CluvexStudio/Aether/blob/88393a60b4976f334446ce59f125fa7426fa4ec7/aether/src/opener.rs)
 
 ## UAC Direct Core
 
@@ -74,6 +75,14 @@ x86_64      494154A10429A43494D14AC1A78F44870206121D6E8AFBEE6ED94CF3CF68999A
 - License: BSD-2-Clause
 - Location: `core/quiche/`
 - Upstream: https://github.com/cloudflare/quiche
+
+## smoltcp
+
+- Version: `0.12.0`, with one change in `src/socket/tcp.rs`
+- Purpose: TCP/IP stack inside the WARP cores
+- License: 0BSD
+- Location and license: `core/smoltcp/`, `core/smoltcp/LICENSE-0BSD.txt`
+- Upstream: https://github.com/smoltcp-rs/smoltcp
 
 ## Psiphon tunnel-core
 

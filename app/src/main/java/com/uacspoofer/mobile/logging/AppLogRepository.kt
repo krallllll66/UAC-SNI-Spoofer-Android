@@ -17,15 +17,12 @@ object AppLogRepository {
 
     val entries: StateFlow<List<AppLogEntry>> = mutableEntries.asStateFlow()
 
-    /** Mirror POW lines to logcat (tag UAC-POW) so release builds can be read over adb. */
     @Volatile var powLogcatMirror: Boolean = true
     private const val LOGCAT_TAG = "UAC-POW"
 
-    /** Mirror TOR lines to logcat (tag UAC-TOR). */
     @Volatile var torLogcatMirror: Boolean = true
     private const val TOR_LOGCAT_TAG = "UAC-TOR"
 
-    /** Mirror Auto/ECH (ADAPTIVE) lines to logcat (tag UAC-ADAPT). */
     @Volatile var adaptLogcatMirror: Boolean = true
     private const val ADAPT_LOGCAT_TAG = "UAC-ADAPT"
 
@@ -62,6 +59,7 @@ object AppLogRepository {
             .lineSequence()
             .joinToString(" ") { it.trim() }
             .trim()
+            .let { HomeFolder.hidden(it) }
             .take(2_000)
         if (message.isEmpty()) return
         if (source == LogSource.POW && powLogcatMirror) mirrorToLogcat(level, message)
@@ -93,7 +91,6 @@ object AppLogRepository {
             LogLevel.WARNING -> android.util.Log.WARN
             LogLevel.ERROR -> android.util.Log.ERROR
         }
-        // runCatching: android.util.Log is a stub in JVM unit tests.
         runCatching { android.util.Log.println(priority, tag, message) }
     }
 

@@ -8,8 +8,7 @@
 package com.uacspoofer.mobile.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -60,13 +59,17 @@ import androidx.compose.material.icons.outlined.Speed
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.uacspoofer.mobile.engine.EngineMode
 import com.uacspoofer.mobile.engine.EngineModeStore
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.ui.res.painterResource
 import com.uacspoofer.mobile.R
+import androidx.compose.material3.DrawerState
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -84,6 +87,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -137,6 +141,8 @@ internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (thi
     DrawerDestination.POW_SETTINGS -> mode.isPow
     DrawerDestination.TOR_SETTINGS -> mode.isTor
     DrawerDestination.DIRECT_SETTINGS -> mode.isDirect
+    DrawerDestination.APP_BYPASS -> PlatformFeatures.PER_APP_ROUTING
+    DrawerDestination.BATTERY -> PlatformFeatures.BATTERY_MANAGEMENT
     else -> true
 }
 
@@ -151,8 +157,8 @@ private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
         add(DrawerItem(DrawerDestination.ROUTE_SPEED_TEST, "Route Speed Test", Icons.Outlined.Speed))
     }
     add(DrawerItem(DrawerDestination.LIVE_LOGS, "Logs", Icons.AutoMirrored.Outlined.ListAlt))
-    add(DrawerItem(DrawerDestination.APP_BYPASS, "App Bypass", Icons.Outlined.Block))
-    add(DrawerItem(DrawerDestination.BATTERY, "Battery Management", Icons.Outlined.BatteryChargingFull))
+    if (PlatformFeatures.PER_APP_ROUTING) add(DrawerItem(DrawerDestination.APP_BYPASS, "App Bypass", Icons.Outlined.Block))
+    if (PlatformFeatures.BATTERY_MANAGEMENT) add(DrawerItem(DrawerDestination.BATTERY, "Battery Management", Icons.Outlined.BatteryChargingFull))
     add(DrawerItem(DrawerDestination.SETTINGS, "General settings", Icons.Outlined.Settings))
     when {
         mode.isPow -> add(DrawerItem(DrawerDestination.POW_SETTINGS, "PoW settings", Icons.Outlined.Tune))
@@ -160,8 +166,22 @@ private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
         mode.isDirect -> add(DrawerItem(DrawerDestination.DIRECT_SETTINGS, "Direct settings", Icons.Outlined.Tune))
         else -> add(DrawerItem(DrawerDestination.ADVANCED_SETTINGS, "Xray settings", Icons.Outlined.Tune))
     }
-    // Support is always the last item, for every engine.
     add(DrawerItem(DrawerDestination.SUPPORT, "Support", Icons.Outlined.SupportAgent))
+}
+
+@Suppress("DEPRECATION")
+internal suspend fun DrawerState.moveTo(open: Boolean) {
+    if (open) {
+        animateTo(DrawerValue.Open, UacMotion.page())
+    } else {
+        animateTo(DrawerValue.Closed, UacMotion.standard())
+    }
+}
+
+private fun colorBetween(from: Color, to: Color, fraction: Float): Color = when {
+    fraction <= 0f -> from
+    fraction >= 1f -> to
+    else -> lerp(from, to, fraction)
 }
 
 @Composable
@@ -176,8 +196,8 @@ internal fun DrawerOverlay(
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = visible,
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(180)),
+            enter = fadeIn(UacMotion.standard()),
+            exit = fadeOut(UacMotion.standard()),
         ) {
             Box(
                 modifier = Modifier
@@ -197,12 +217,12 @@ internal fun DrawerOverlay(
             modifier = Modifier.align(Alignment.TopStart),
             enter = slideInHorizontally(
                 initialOffsetX = { -it },
-                animationSpec = tween(310, easing = FastOutSlowInEasing),
-            ) + fadeIn(tween(180)),
+                animationSpec = UacMotion.page(),
+            ) + fadeIn(UacMotion.standard()),
             exit = slideOutHorizontally(
                 targetOffsetX = { -it },
-                animationSpec = tween(250, easing = FastOutSlowInEasing),
-            ) + fadeOut(tween(150)),
+                animationSpec = UacMotion.standard(),
+            ) + fadeOut(UacMotion.quick()),
         ) {
             AppDrawer(
                 selectedDestination = selectedDestination,
@@ -297,8 +317,6 @@ internal fun AppDrawer(
                     ),
             ) {
             val viewportHeight = maxHeight
-            // Fills the panel when there is room (bottom block sits at the bottom, no gap under it),
-            // and scrolls when the screen is too short.
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -429,11 +447,16 @@ private fun DrawerNavItem(
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(16.dp)
-    val background = if (selected) {
+    val highlight by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = UacMotion.standard(),
+        label = "drawer-highlight",
+    )
+    val background = if (highlight > 0f) {
         Brush.horizontalGradient(
             colors = listOf(
-                DrawerBlue.copy(alpha = 0.18f),
-                DrawerBlue.copy(alpha = 0.075f),
+                DrawerBlue.copy(alpha = 0.18f * highlight),
+                DrawerBlue.copy(alpha = 0.075f * highlight),
             ),
         )
     } else {
@@ -447,18 +470,18 @@ private fun DrawerNavItem(
             .clip(shape)
             .background(background)
             .then(
-                if (selected) Modifier.border(1.dp, DrawerBlue.copy(alpha = 0.19f), shape)
+                if (highlight > 0f) Modifier.border(1.dp, DrawerBlue.copy(alpha = 0.19f * highlight), shape)
                 else Modifier,
             )
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
     ) {
-        if (selected) {
+        if (highlight > 0f) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .width(3.dp)
                     .height(if (compact) 20.dp else 26.dp)
-                    .background(DrawerBlue, RoundedCornerShape(50)),
+                    .background(colorBetween(Color.Transparent, DrawerBlue, highlight), RoundedCornerShape(50)),
             )
         }
         Row(
@@ -473,7 +496,7 @@ private fun DrawerNavItem(
             Icon(
                 imageVector = item.icon,
                 contentDescription = null,
-                tint = if (selected) DrawerBlue else DrawerMuted,
+                tint = colorBetween(DrawerMuted, DrawerBlue, highlight),
                 modifier = Modifier.size(if (compact) 18.dp else 22.dp),
             )
             Spacer(Modifier.width(if (compact) 11.dp else 14.dp))
@@ -483,7 +506,7 @@ private fun DrawerNavItem(
                     when (item.destination) {
                         DrawerDestination.HOME -> "خانه"
                         DrawerDestination.CONFIGS -> if (engineMode.isXray) "کانفیگ‌ها" else "انتخاب کشور"
-                        DrawerDestination.SNI_SCANNER -> "SNI Scanner"
+                        DrawerDestination.SNI_SCANNER -> "اسکنر SNI"
                         DrawerDestination.SNI_MAKER -> "ساخت کانفیگ"
                         DrawerDestination.ROUTE_SPEED_TEST -> "تست سرعت مسیر"
                         DrawerDestination.LIVE_LOGS -> "لاگ‌ها"
@@ -497,10 +520,11 @@ private fun DrawerNavItem(
                         DrawerDestination.SUPPORT -> "پشتیبانی"
                     },
                 ),
-                color = if (selected) DrawerText else DrawerMuted,
+                color = colorBetween(DrawerMuted, DrawerText, highlight),
                 fontSize = if (compact) 12.5.sp else 14.sp,
                 fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                 fontFamily = homeLocalizedFont(),
+                style = LocalTextStyle.current.copy(textDirection = TextDirection.Content),
             )
         }
     }

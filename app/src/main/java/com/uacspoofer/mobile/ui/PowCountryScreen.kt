@@ -66,6 +66,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal fun powCountryTopGapDp(topInsetPx: Int, imeVisible: Boolean): Int =
+    countryHeaderGap(noStatusBar = topInsetPx <= 0, imeVisible = imeVisible)
+
 @Composable
 internal fun PowCountryScreen(onMenuClick: () -> Unit) {
     val context = LocalContext.current
@@ -138,6 +141,7 @@ internal fun PowCountryScreen(onMenuClick: () -> Unit) {
     val baseTextStyle = LocalTextStyle.current
     val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val topGap = powCountryTopGapDp(WindowInsets.safeDrawing.getTop(LocalDensity.current), imeVisible).dp
     CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
         ToolPageBackground(accent = accent) {
             Box(Modifier.fillMaxSize()) {
@@ -151,7 +155,7 @@ internal fun PowCountryScreen(onMenuClick: () -> Unit) {
                     WideSplitColumn(
                         headerPadding = 16.dp,
                         header = {
-                            Spacer(Modifier.height(if (imeVisible) 4.dp else 8.dp))
+                            Spacer(Modifier.height(topGap))
                             TorCountryTopBar(
                                 subtitle = selectedLabel,
                                 compact = imeVisible,

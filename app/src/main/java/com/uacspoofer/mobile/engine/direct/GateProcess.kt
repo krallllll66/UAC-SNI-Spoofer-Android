@@ -21,7 +21,6 @@ import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** The only outer destination OpenVPN can dial is the Direct loopback SOCKS proxy. */
 internal class GateProcess(private val ctx: Context) {
     private var process: Process? = null
     private var server: LocalServerSocket? = null
@@ -49,7 +48,6 @@ internal class GateProcess(private val ctx: Context) {
             "--management-query-passwords", "--script-security", "0")
             .directory(dir).redirectErrorStream(true).apply {
                 environment()["LD_LIBRARY_PATH"] = lib
-                // OpenVPN checks TMPDIR before opening management, even with all keys on stdin.
                 environment()["TMPDIR"] = dir.absolutePath
             }.start()
         process = child
@@ -75,7 +73,7 @@ internal class GateProcess(private val ctx: Context) {
                 if (!stopping) child.destroy()
             }
         }
-        check(withTimeoutOrNull(18_000) { ready.await(); true } == true) { "OpenVPN timed out: ${diagnostic.detail}" }
+        check(withTimeoutOrNull(OPENVPN_START_LIMIT_MS) { ready.await(); true } == true) { "OpenVPN timed out: ${diagnostic.detail}" }
     }
 
     private fun manage(control: LocalSocket, port: Int) {
@@ -142,7 +140,9 @@ internal class GateProcess(private val ctx: Context) {
         }
     }
 
-    fun isRunning() = process?.let { runCatching { it.exitValue(); false }.getOrDefault(true) } == true && stack?.isAlive == true
+    fun isRunning() = processAlive() && stack?.isAlive == true
+
+    fun processAlive() = process?.let { runCatching { it.exitValue(); false }.getOrDefault(true) } == true
 
     fun stop() {
         stopping = true

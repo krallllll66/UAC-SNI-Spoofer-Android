@@ -7,17 +7,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
-import android.os.Looper
 import android.os.Message
 import android.os.Messenger
-import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import android.util.Log
 import ca.psiphon.PsiphonTunnel
 import org.json.JSONObject
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 open class PowPsiphonService : Service() {
@@ -76,7 +72,7 @@ open class PowPsiphonService : Service() {
             GoJniLoader.forcePowLibrary()
             val serverEntries = readServerEntries()
             val next = PsiphonTunnel.newPsiphonTunnel(host)
-            next.setVpnMode(false)
+            next.setVpnMode(true)
             tunnel = next
             next.startTunneling(serverEntries)
             Log.i(TAG, "Psiphon tunneling started entries=${serverEntries.length}")
@@ -131,38 +127,7 @@ open class PowPsiphonService : Service() {
             GoJniLoader.load()
         }
 
-        override fun bindToDevice(fd: Long) {
-            val target = callback ?: throw PsiphonTunnel.Exception("protect callback missing")
-            val pfd = ParcelFileDescriptor.fromFd(fd.toInt())
-            val result = Handler(Looper.getMainLooper())
-            val latch = CountDownLatch(1)
-            val ok = AtomicBoolean(false)
-            val reply = Messenger(Handler(result.looper) { replyMsg ->
-                if (replyMsg.what == PowPsiphonIpc.MSG_PROTECT_RESULT) {
-                    ok.set(replyMsg.arg1 == 1)
-                    latch.countDown()
-                }
-                true
-            })
-            val payload = Bundle().apply {
-                putParcelable(PowPsiphonIpc.KEY_FD, pfd)
-            }
-            val message = Message.obtain(null, PowPsiphonIpc.MSG_PROTECT).apply {
-                data = payload
-                replyTo = reply
-            }
-            try {
-                target.send(message)
-                if (!latch.await(5, TimeUnit.SECONDS)) {
-                    throw PsiphonTunnel.Exception("protect(fd=$fd) timed out")
-                }
-                if (!ok.get()) {
-                    throw PsiphonTunnel.Exception("protect(fd=$fd) failed")
-                }
-            } finally {
-                runCatching { pfd.close() }
-            }
-        }
+        override fun bindToDevice(fd: Long) = Unit
 
         override fun onListeningSocksProxyPort(port: Int) {
             emit(PowPsiphonIpc.MSG_SOCKS_PORT, arg1 = port)

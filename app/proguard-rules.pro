@@ -27,11 +27,9 @@
 -dontwarn libv2ray.**
 -dontwarn tun2socks.**
 
-# Keep entire internal application classes, methods, and fields
 -keep class com.uacspoofer.mobile.** { *; }
 -keepclassmembers class com.uacspoofer.mobile.** { *; }
 
-# Preserve annotations and type signatures for serialization/reflection
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
 # Keep JSON serialization models (Gson, Moshi, Kotlinx)

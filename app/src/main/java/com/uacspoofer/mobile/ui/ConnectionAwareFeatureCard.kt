@@ -20,26 +20,20 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Public
-import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,13 +47,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.em
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.uacspoofer.mobile.core.ConnectionState
 import com.uacspoofer.mobile.engine.pow.PowEngineStore
@@ -75,7 +71,6 @@ import com.uacspoofer.mobile.ui.theme.UacThemeState
 import com.uacspoofer.mobile.ui.theme.styleTokens
 import com.uacspoofer.mobile.ui.theme.UacColors
 import com.uacspoofer.mobile.ui.theme.neonDp
-import com.uacspoofer.mobile.ui.theme.neonSp
 import com.uacspoofer.mobile.vpn.ConnectionMetricsStore
 import com.uacspoofer.mobile.vpn.ExitIpInfoRepository
 import com.uacspoofer.mobile.vpn.ExitIpInfoState
@@ -160,7 +155,6 @@ internal fun ConnectionAwareFeatureCard(
                 latencyMs = metrics.latencyMs,
                 measuringLatency = metrics.isMeasuringLatency,
                 country = displayedCountry,
-                countryFallback = profile.serverHost,
                 logCount = entries.size,
                 errorCount = errorCount,
                 compact = compact,
@@ -181,6 +175,7 @@ internal fun ConnectionAwareFeatureCard(
         metrics = metrics,
         throughTor = engineMode.isTor,
         throughPow = engineMode.isPow,
+        throughDirect = engineMode.isDirect,
         onRefresh = {
             context.startService(
                 Intent(context, UacVpnService::class.java)
@@ -194,6 +189,7 @@ internal fun ConnectionAwareFeatureCard(
         state = exitInfoState,
         throughTor = engineMode.isTor,
         throughPow = engineMode.isPow,
+        throughDirect = engineMode.isDirect,
         onRefresh = { scope.launch { exitInfoRepository.refresh(profile.id, force = true) } },
         onDismissRequest = { activeDialog = null },
     )
@@ -209,7 +205,6 @@ private fun ConnectedInsightsCard(
     latencyMs: Long?,
     measuringLatency: Boolean,
     country: CountryMetadata,
-    countryFallback: String,
     logCount: Int,
     errorCount: Int,
     compact: Boolean,
@@ -226,7 +221,7 @@ private fun ConnectedInsightsCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(if (tuned != null) neonDp(compact, 94f, 86f, tuned.insightHeight) else if (compact) 86.dp else 94.dp)
+            .height(HomeFit.insightCard(tuned))
             .then(if (tuned != null) Modifier.graphicsLayer { alpha = tuned.insightAlpha } else Modifier)
             .background(tuned?.insightFill ?: UacColors.Surface.copy(alpha = 0.82f), shape)
             .border(
@@ -243,163 +238,105 @@ private fun ConnectedInsightsCard(
                 },
                 shape,
             )
-            .padding(horizontal = 5.dp, vertical = if (compact) 7.dp else 9.dp),
+            .padding(horizontal = 5.dp, vertical = HomeFit.InsightPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val pingQuality = latencyColor(latencyMs)
+        val measured = !measuringLatency && latencyMs != null
+        val iconSize = HomeFit.insightIcon(tuned)
+        val iconColor = tuned?.insightIconColor ?: UacColors.DisconnectedBlue
         InsightItem(
-            title = homeText("PING", "پینگ"),
-            value = if (measuringLatency) "…" else latencyMs?.let { "$it ms" } ?: "—",
-            valueColor = if (solaris && latencyMs != null) UacColors.ConnectedGreen else pingQuality,
-            detail = if (measuringLatency) {
-                homeText("Testing route", "در حال تست مسیر")
-            } else {
-                latencyQuality(latencyMs, isPersian)
+            value = buildAnnotatedString {
+                if (measuringLatency || latencyMs == null) {
+                    append('…')
+                } else {
+                    append(latencyMs.toString())
+                    withStyle(SpanStyle(color = UacColors.TextSecondary, fontSize = 0.72f.em, fontWeight = FontWeight.Medium)) {
+                        append(" ms")
+                    }
+                }
             },
-            detailColor = if (measuringLatency) UacColors.DisconnectedBlue else pingQuality,
-            iconTint = if (solaris) UacColors.NeonCyan else null,
-            icon = Icons.Outlined.Speed,
-            loading = measuringLatency,
-            compact = compact,
+            label = homeText("Ping", "پینگ"),
+            valueSize = HomeFit.insightHeroSize(tuned),
+            valueColor = if (measured) pingQuality else Color.White,
             onClick = onPingClick,
             remoteSlot = HomeRemoteSlot.Ping,
             modifier = Modifier.weight(1f),
-        )
+        ) {
+            if (measuringLatency) {
+                CircularProgressIndicator(Modifier.size(iconSize - 2.dp), color = UacColors.DisconnectedBlue, strokeWidth = 2.dp)
+            } else {
+                PingBars(latencyMs, pingQuality, iconSize)
+            }
+        }
         InsightDivider()
+        val flag = CountryFlagResources.drawableFor(country.countryCode)
         InsightItem(
-            title = homeText("COUNTRY", "کشور"),
-            value = country.countryName.takeIf { country.isKnown } ?: homeText("Unknown", "نامشخص"),
-            valueColor = Color.White,
-            detail = country.countryCode ?: countryFallback,
-            detailColor = UacColors.TextSecondary,
-            iconTint = if (solaris) UacColors.ConnectedGreen else null,
-            icon = Icons.Outlined.Public,
-            leadingValue = if (country.isKnown) ({ CountryFlagIcon(country, size = 14.dp) }) else null,
-            compact = compact,
+            value = AnnotatedString(homeCountryName(country, isPersian) ?: homeText("Unknown", "نامشخص")),
+            label = homeText("Country", "کشور"),
+            // Only information, so a little quieter than the other two.
+            valueSize = HomeFit.insightValueSize(tuned) - 1f,
+            valueColor = Color.White.copy(alpha = 0.84f),
             onClick = onCountryClick,
             remoteSlot = HomeRemoteSlot.Country,
             modifier = Modifier.weight(1f),
-        )
+        ) {
+            if (flag != null) {
+                HomeCardFlag(flag, iconSize)
+            } else {
+                Icon(Icons.Outlined.Public, null, tint = if (solaris) UacColors.ConnectedGreen else iconColor, modifier = Modifier.size(iconSize))
+            }
+        }
         InsightDivider()
         InsightItem(
-            title = homeText("LOG", "لاگ"),
-            value = logCount.toString(),
-            valueColor = Color.White,
-            detail = if (errorCount == 0) {
-                homeText("No errors", "بدون خطا")
-            } else {
-                if (isPersian) "$errorCount خطا" else "$errorCount errors"
-            },
-            detailColor = if (errorCount == 0) {
-                UacColors.ConnectedGreen
-            } else if (com.uacspoofer.mobile.ui.theme.UacThemeState.isNeon) {
-                UacColors.ErrorRed
-            } else {
-                Color(0xFFFF7483)
-            },
-            iconTint = if (solaris) UacColors.ConnectedGreen else null,
-            icon = Icons.Outlined.Description,
-            compact = compact,
+            value = AnnotatedString(logCount.toString()),
+            label = homeText("Logs", "لاگ"),
             onClick = onLogClick,
             remoteSlot = HomeRemoteSlot.Log,
             modifier = Modifier.weight(1f),
-        )
+        ) {
+            val red = if (UacThemeState.isNeon) UacColors.ErrorRed else Color(0xFFFF7483)
+            HomeCardBadged(errorCount, red) {
+                Icon(
+                    Icons.Outlined.Description,
+                    null,
+                    tint = if (errorCount == 0) latencyColor(0L) else red,
+                    modifier = Modifier.size(iconSize),
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun InsightItem(
-    title: String,
-    value: String,
-    valueColor: Color,
-    detail: String,
-    detailColor: Color,
-    icon: ImageVector,
-    iconTint: Color? = null,
-    loading: Boolean = false,
-    compact: Boolean,
+    value: AnnotatedString,
     onClick: () -> Unit,
+    remoteSlot: HomeRemoteSlot,
     modifier: Modifier,
-    remoteSlot: HomeRemoteSlot? = null,
-    leadingValue: (@Composable () -> Unit)? = null,
+    label: String = "",
+    detail: String = "",
+    detailColor: Color = UacColors.TextSecondary,
+    valueSize: Float? = null,
+    valueColor: Color = Color.White,
+    icon: @Composable () -> Unit,
 ) {
-    val localizedFont = homeLocalizedFont()
-    val tuned = styleTokens()
-    Column(
+    HomeCardItem(
+        value = value,
+        label = label,
+        detail = detail,
+        detailColor = detailColor,
+        valueSize = valueSize,
+        valueColor = valueColor,
+        icon = icon,
         modifier = modifier
             .fillMaxHeight()
-            .then(if (remoteSlot != null) Modifier.trackHomeSlot(remoteSlot) else Modifier)
+            .trackHomeSlot(remoteSlot)
             .clip(RoundedCornerShape(12.dp))
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 3.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Box(Modifier.size(25.dp), contentAlignment = Alignment.Center) {
-            if (loading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(19.dp),
-                    color = UacColors.DisconnectedBlue,
-                    strokeWidth = 2.dp,
-                )
-            } else {
-                Icon(
-                    icon,
-                    null,
-                    tint = iconTint ?: tuned?.insightIconColor ?: UacColors.DisconnectedBlue,
-                    modifier = Modifier.size(tuned?.insightIcon?.dp ?: 21.dp),
-                )
-            }
-        }
-        Spacer(Modifier.height(1.dp))
-        Text(
-            title,
-            color = if (UacThemeState.theme == AppTheme.SOLARIS) UacColors.NeonCyan else Color.White,
-            fontSize = if (tuned != null) neonSp(compact, 9f, 8.5f, tuned.insightLabelSize) else if (compact) 8.5.sp else 9.sp,
-            fontWeight = if (tuned != null) FontWeight(tuned.insightLabelWeight) else FontWeight.SemiBold,
-            fontFamily = localizedFont,
-        )
-        Spacer(Modifier.height(2.dp))
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            leadingValue?.invoke()
-            if (leadingValue != null) Spacer(Modifier.width(4.dp))
-            Text(
-                value,
-                color = valueColor,
-                fontSize = if (tuned != null) neonSp(compact, 13f, 12f, tuned.insightValueSize) else if (compact) 12.sp else 13.sp,
-                fontWeight = if (tuned != null) FontWeight(tuned.insightValueWeight) else FontWeight.Bold,
-                fontFamily = localizedFont,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-        }
-        Spacer(Modifier.height(2.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Box(Modifier.size(5.dp).background(detailColor, CircleShape))
-            Spacer(Modifier.width(4.dp))
-            Text(
-                detail,
-                color = detailColor,
-                fontSize = if (tuned != null) neonSp(compact, 8.5f, 8f, tuned.insightDetailSize) else if (compact) 8.sp else 8.5.sp,
-                fontFamily = localizedFont,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
+            .padding(horizontal = 3.dp, vertical = HomeFit.InsightItemPad),
+    )
 }
-
 private enum class HomeMetricDialog {
     PING,
     COUNTRY,
@@ -408,15 +345,7 @@ private enum class HomeMetricDialog {
 
 @Composable
 private fun InsightDivider() {
-    Box(Modifier.fillMaxHeight(0.62f).width(1.dp).background(Color.White.copy(alpha = 0.10f)))
-}
-
-private fun latencyQuality(latencyMs: Long?, isPersian: Boolean): String = when {
-    latencyMs == null -> if (isPersian) "در حال سنجش" else "Measuring"
-    latencyMs <= 120L -> if (isPersian) "عالی" else "Excellent"
-    latencyMs <= 250L -> if (isPersian) "خوب" else "Good"
-    latencyMs <= 500L -> if (isPersian) "متوسط" else "Fair"
-    else -> if (isPersian) "کند" else "Slow"
+    Box(Modifier.fillMaxHeight(0.52f).width(1.dp).background(Color.White.copy(alpha = 0.10f)))
 }
 
 private fun latencyColor(latencyMs: Long?): Color = when {

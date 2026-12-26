@@ -1,22 +1,22 @@
 package com.uacspoofer.mobile.update
 
 import android.app.DownloadManager
-import android.content.ClipData
-import android.content.ContentResolver
+import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.uacspoofer.mobile.BuildConfig
+import com.uacspoofer.mobile.logging.AppLogRepository
+import com.uacspoofer.mobile.logging.LogSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.math.max
 
 internal data class AppRelease(
@@ -27,6 +27,8 @@ internal data class AppRelease(
     val apkName: String,
     val apkUrl: String,
     val releaseUrl: String,
+    val size: Long = 0L,
+    val sha256: String = "",
 )
 
 internal sealed interface UpdateCheckResult {
@@ -40,7 +42,7 @@ internal sealed interface UpdateUiState {
     data object UpToDate : UpdateUiState
     data class Available(val release: AppRelease) : UpdateUiState
     data class Downloading(val release: AppRelease, val progress: Int?) : UpdateUiState
-    data class Ready(val release: AppRelease, val apkUri: Uri, val message: String) : UpdateUiState
+    data class Ready(val release: AppRelease, val fileName: String) : UpdateUiState
     data class Error(val message: String, val release: AppRelease? = null) : UpdateUiState
 }
 
@@ -49,27 +51,28 @@ internal class AppUpdateManager(context: Context) {
     private val preferences = appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
 
     suspend fun checkForUpdate(): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val connection = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
-            connectTimeout = NETWORK_TIMEOUT_MS
-            readTimeout = NETWORK_TIMEOUT_MS
+        val json = firstWorkingRoute(currentUpdateRoutes(appContext).map(::opener)) { open -> readLatestRelease(open) }
+        val release = parseRelease(json, resolveInstalledApkVariant())
+        if (isVersionNewer(release.version, BuildConfig.VERSION_NAME)) {
+            UpdateCheckResult.Available(release)
+        } else {
+            UpdateCheckResult.Current
+        }
+    }
+
+    private fun opener(route: UpdateRoute): UpdateOpener = { address -> openUpdateConnection(address, route, USER_AGENT) }
+
+    private fun readLatestRelease(open: UpdateOpener): String {
+        val connection = open(LATEST_RELEASE_API).apply {
             requestMethod = "GET"
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "UAC-SNI-Spoofer-Android/${BuildConfig.VERSION_NAME}")
         }
         try {
             val status = connection.responseCode
             if (status != HttpURLConnection.HTTP_OK) {
                 error("GitHub Releases returned HTTP $status")
             }
-            val release = parseRelease(
-                connection.inputStream.bufferedReader().use { it.readText() },
-                resolveInstalledApkVariant(),
-            )
-            if (isVersionNewer(release.version, BuildConfig.VERSION_NAME)) {
-                UpdateCheckResult.Available(release)
-            } else {
-                UpdateCheckResult.Current
-            }
+            return connection.inputStream.bufferedReader().use { it.readText() }
         } finally {
             connection.disconnect()
         }
@@ -78,7 +81,7 @@ internal class AppUpdateManager(context: Context) {
     suspend fun downloadUpdate(
         release: AppRelease,
         onProgress: (Int?) -> Unit,
-    ): Uri = withContext(Dispatchers.IO) {
+    ): String = withContext(Dispatchers.IO) {
         require(Uri.parse(release.apkUrl).scheme.equals("https", ignoreCase = true)) {
             "The release APK does not use HTTPS"
         }
@@ -86,6 +89,25 @@ internal class AppUpdateManager(context: Context) {
             ?: error("Android Download Manager is unavailable")
         val safeVersion = release.version.replace(Regex("[^0-9A-Za-z._-]"), "_")
         val fileName = "UAC-SNI-Spoofer-$safeVersion-${System.currentTimeMillis()}.apk"
+        val proxied = currentUpdateRoutes(appContext).filterNot { it.direct }
+        if (proxied.isNotEmpty()) {
+            try {
+                downloadThroughApp(release, fileName, proxied.map(::opener), onProgress)
+                return@withContext fileName
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (refused: UpdateFileRefused) {
+                throw refused
+            } catch (failed: Exception) {
+                runCatching {
+                    AppLogRepository.warning(
+                        LogSource.APP,
+                        "Update download through the app's proxy failed (${failed.javaClass.simpleName}); " +
+                            "the system downloader takes over",
+                    )
+                }
+            }
+        }
         val request = DownloadManager.Request(Uri.parse(release.apkUrl))
             .setTitle("UAC SNI Spoofer ${release.version}")
             .setDescription("Downloading the verified GitHub release")
@@ -93,46 +115,122 @@ internal class AppUpdateManager(context: Context) {
             .setAllowedOverMetered(true)
             .setAllowedOverRoaming(false)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            // Since Android 10 the system registers completed public Downloads in MediaStore.
             .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
 
         val downloadId = downloadManager.enqueue(request)
         try {
             awaitDownload(downloadManager, downloadId, onProgress)
         } catch (cancelled: CancellationException) {
-            // DownloadManager can finish and show its notification if the app leaves the screen.
             throw cancelled
         } catch (error: Exception) {
             runCatching { downloadManager.remove(downloadId) }
             throw error
         }
+        if (release.sha256.isNotEmpty()) {
+            val hash = runCatching { hashOfDownload(downloadManager, downloadId, fileName) }.getOrNull()
+            if (hash == null) {
+                runCatching {
+                    AppLogRepository.warning(LogSource.APP, "The downloaded update could not be read for its check")
+                }
+            } else if (!hash.equals(release.sha256, ignoreCase = true)) {
+                runCatching { downloadManager.remove(downloadId) }
+                throw UpdateFileRefused("Downloaded file is damaged")
+            }
+        }
+        fileName
     }
 
-    fun openInstaller(apkUri: Uri) {
-        require(apkUri.scheme == ContentResolver.SCHEME_CONTENT)
-        appContext.startActivity(Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(apkUri, APK_MIME_TYPE)
-            clipData = ClipData.newRawUri("APK", apkUri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        })
+    private class UpdateFileRefused(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
+    @Suppress("DEPRECATION")
+    private fun hashOfDownload(downloadManager: DownloadManager, downloadId: Long, fileName: String): String? {
+        val stream = downloadManager.getUriForDownloadedFile(downloadId)
+            ?.let { uri -> runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull() }
+            ?: if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), fileName)
+                    .takeIf { it.isFile }?.inputStream()
+            } else {
+                null
+            }
+        return stream?.use { sha256Of(it) }
+    }
+
+    private suspend fun downloadThroughApp(
+        release: AppRelease,
+        fileName: String,
+        routes: List<UpdateOpener>,
+        onProgress: (Int?) -> Unit,
+    ) {
+        val folder = File(appContext.cacheDir, "update").apply { mkdirs() }
+        val partial = File(folder, release.apkName.replace(Regex("[^0-9A-Za-z._-]"), "_") + ".part")
+        // The part of an older version is of no use any more.
+        folder.listFiles()?.filterNot { it.name.startsWith(partial.name) }?.forEach { it.delete() }
+        val checkAndSave: suspend () -> Unit = {
+            try {
+                // On the complete file, whatever number of tries it came in.
+                if (release.sha256.isNotEmpty() && !sha256Of(partial).equals(release.sha256, ignoreCase = true)) {
+                    throw UpdateFileRefused("Downloaded file is damaged")
+                }
+                try {
+                    saveToDownloads(partial, fileName)
+                } catch (failed: Exception) {
+                    throw UpdateFileRefused("The file could not be saved in Downloads", failed)
+                }
+            } finally {
+                discardPartial(partial)
+            }
+        }
+        downloadWithResume(release.apkUrl, partial, release.size, routes, whenComplete = checkAndSave) { progress ->
+            withContext(Dispatchers.Main.immediate) { onProgress(progress) }
+        }
+    }
+
+    private fun saveToDownloads(source: File, fileName: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appContext.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, APK_MIME_TYPE)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("The Downloads folder is unavailable")
+            try {
+                val output = resolver.openOutputStream(uri) ?: error("The Downloads folder is unavailable")
+                output.use { target -> source.inputStream().use { it.copyTo(target) } }
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            } catch (failed: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw failed
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            downloads.mkdirs()
+            val target = File(downloads, fileName)
+            val writing = File(downloads, "$fileName.part")
+            try {
+                source.inputStream().use { input -> writing.outputStream().use { input.copyTo(it) } }
+                check(writing.renameTo(target)) { "The file could not be saved" }
+            } catch (failed: Exception) {
+                writing.delete()
+                throw failed
+            }
+        }
     }
 
     private suspend fun awaitDownload(
         downloadManager: DownloadManager,
         downloadId: Long,
         onProgress: (Int?) -> Unit,
-    ): Uri {
+    ) {
         var lastProgress: Int? = 0
         withContext(Dispatchers.Main.immediate) { onProgress(lastProgress) }
         while (true) {
             val snapshot = queryDownload(downloadManager, downloadId)
             when (snapshot.status) {
-                DownloadManager.STATUS_SUCCESSFUL -> {
-                    if (snapshot.mediaStoreUri != null) return snapshot.mediaStoreUri
-                    return downloadManager.getUriForDownloadedFile(downloadId)
-                        ?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT }
-                        ?: error("Downloaded APK URI is unavailable")
-                }
+                DownloadManager.STATUS_SUCCESSFUL -> return
                 DownloadManager.STATUS_FAILED -> error("Download failed (code ${snapshot.reason})")
                 DownloadManager.STATUS_PENDING,
                 DownloadManager.STATUS_PAUSED,
@@ -177,6 +275,9 @@ internal class AppUpdateManager(context: Context) {
                     ReleaseApkAsset(
                         name = name,
                         url = asset.getString("browser_download_url"),
+                        size = asset.optLong("size"),
+                        sha256 = asset.optString("digest").takeIf { it.startsWith("sha256:") }
+                            ?.removePrefix("sha256:").orEmpty(),
                     ),
                 )
             }
@@ -191,6 +292,8 @@ internal class AppUpdateManager(context: Context) {
             apkName = apk.name,
             apkUrl = apk.url,
             releaseUrl = root.getString("html_url"),
+            size = apk.size,
+            sha256 = apk.sha256,
         )
     }
 
@@ -198,7 +301,6 @@ internal class AppUpdateManager(context: Context) {
         val status: Int,
         val reason: Int,
         val progress: Int?,
-        val mediaStoreUri: Uri?,
     )
 
     private fun queryDownload(downloadManager: DownloadManager, downloadId: Long): DownloadSnapshot {
@@ -209,16 +311,7 @@ internal class AppUpdateManager(context: Context) {
             val received = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
             val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
             val progress = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else null
-            val mediaStoreUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                status == DownloadManager.STATUS_SUCCESSFUL
-            ) {
-                val column = cursor.getColumnIndex(DownloadManager.COLUMN_MEDIAPROVIDER_URI)
-                val uri = if (column >= 0) cursor.getString(column)?.let(Uri::parse) else null
-                uri?.takeIf {
-                    it.scheme == ContentResolver.SCHEME_CONTENT && it.authority == MediaStore.AUTHORITY
-                }
-            } else null
-            return DownloadSnapshot(status, reason, progress, mediaStoreUri)
+            return DownloadSnapshot(status, reason, progress)
         }
     }
 
@@ -229,7 +322,7 @@ internal class AppUpdateManager(context: Context) {
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private const val PREFERENCES_NAME = "app_update_state"
         private const val KEY_INSTALLED_APK_VARIANT = "installed_apk_variant"
-        private const val NETWORK_TIMEOUT_MS = 12_000
+        private val USER_AGENT = "UAC-SNI-Spoofer-Android/${BuildConfig.VERSION_NAME}"
         private const val DOWNLOAD_POLL_MS = 450L
 
     }

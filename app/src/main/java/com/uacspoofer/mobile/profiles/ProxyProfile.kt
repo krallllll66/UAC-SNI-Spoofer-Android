@@ -32,13 +32,9 @@ data class ProxyProfile(
     val xhttpMode: String = "",
     val xhttpExtra: String = "",
     val packetEncoding: String = "",
-    /** TCP header obfuscation, `http` or blank. Only meaningful when [network] is `tcp`. */
     val headerType: String = "",
-    /** TLS ECH config list: base64 key or `domain+udp://resolver` query form. */
     val ech: String = "",
-    /** Per-link TLS cipher suite list (`cs`), colon separated. */
     val cipherSuites: String = "",
-    /** Per-link Xray finalmask JSON object (`fm`), compacted. */
     val finalmask: String = "",
     val realityPublicKey: String = "",
     val realityShortId: String = "",
@@ -49,7 +45,6 @@ data class ProxyProfile(
 ) {
     fun usesAdvancedSettingsIdentity(): Boolean = isBuiltIn && id == BUILT_IN_ID
 
-    /** The Auto (Patterniha) entry: not a real link, resolved to a tested config at connect. */
     val isAuto: Boolean get() = id == AUTO_ID
 
     fun runtimeIdentity(settings: AdvancedSettingsData): RuntimeProxyIdentity =
@@ -110,18 +105,11 @@ data class ProxyProfile(
         }
 
     companion object {
-        /**
-         * Former built-in 1. No longer selectable (build 443); the id only backs
-         * [ADVANCED_SETTINGS_TEMPLATE], the identity the Advanced Xray settings and tests build on.
-         */
         const val BUILT_IN_ID = "builtin:mci"
         const val AUTO_ID = "auto:patterniha"
-        /** Ids of the concrete configs Auto connects with (never stored in the profile list). */
         const val AUTO_RUN_PREFIX = "auto-run:"
-        /** Removed in build 442 (dead server); kept only to migrate saved selections. */
         const val LEGACY_BUILT_IN_2_ID = "builtin:mci2"
 
-        /** Not user-selectable; see [BUILT_IN_ID]. */
         val ADVANCED_SETTINGS_TEMPLATE = ProxyProfile(
             id = BUILT_IN_ID,
             name = "Advanced settings identity",
@@ -159,9 +147,11 @@ data class ProxyProfile(
 
         val BUILT_IN_PROFILES = listOf(AUTO)
 
+        fun displayName(name: String, persian: Boolean): String =
+            if (name == AUTO.name) { if (persian) "خودکار" else "Auto" } else name
+
         fun isProtectedBuiltIn(id: String): Boolean = id == AUTO_ID
 
-        /** Both removed built-ins (and anything Auto picked) map onto Auto. */
         fun migrateSelectedId(id: String): String = when {
             id == BUILT_IN_ID || id == LEGACY_BUILT_IN_2_ID -> AUTO_ID
             id.startsWith(AUTO_RUN_PREFIX) -> AUTO_ID
@@ -201,7 +191,6 @@ data class RuntimeProxyIdentity(
     val usesReality: Boolean get() = security == "reality"
     val usesEch: Boolean get() = usesTls && ech.isNotBlank()
 
-    /** ECH and REALITY must dial the link's own address; clean-IP swaps break them. */
     val pinnedToOwnAddress: Boolean get() = usesEch || usesReality
 }
 

@@ -6,14 +6,14 @@
 
 #![allow(non_snake_case)]
 
+mod race;
 mod route;
+mod switch;
 
 use std::ffi::c_char;
 
 use route_support::{direct_support, set_socket_protector, SocketProtector};
 
-/// # Safety
-/// The configuration must be a valid NUL-terminated string for the duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn direct_start(json: *const c_char) -> i32 {
     unsafe { direct_support::run_session(json, None, "UAC Direct", route::run) }
@@ -45,6 +45,17 @@ pub extern "C" fn direct_last_log() -> *const c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn direct_take_scan() -> *const c_char {
+    thread_local! {
+        static TEXT: std::cell::RefCell<std::ffi::CString> = std::cell::RefCell::default();
+    }
+    TEXT.with_borrow_mut(|text| {
+        *text = std::ffi::CString::new(race::BOARD.take()).unwrap_or_default();
+        text.as_ptr()
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn direct_set_socket_protector(protector: Option<SocketProtector>) {
     set_socket_protector(protector);
 }
@@ -54,8 +65,6 @@ pub extern "C" fn direct_set_idle(idle: i32) {
     direct_support::DIRECT_IDLE.store(idle != 0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Takes ownership of a private SOCK_SEQPACKET endpoint. Peer closure stops
-/// both the runtime and all its connections without opening a system TUN.
 #[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn direct_gate_stack(fd: i32, addr: u32, mtu: i32, port: i32) -> i32 {
@@ -117,4 +126,24 @@ pub unsafe extern "C" fn direct_gate_stack(fd: i32, addr: u32, mtu: i32, port: i
     } else {
         -1
     }
+}
+
+#[cfg(windows)]
+#[no_mangle]
+pub unsafe extern "C" fn direct_set_binding(
+    index: i32,
+    ip4: *const c_char,
+    ip6: *const c_char,
+    dns: *const c_char,
+) -> i32 {
+    unsafe { route_support::underlay::aether_set_binding(index, ip4, ip6, dns) }
+}
+
+#[cfg(windows)]
+mod gate_windows;
+
+#[cfg(windows)]
+#[no_mangle]
+pub extern "C" fn direct_gate_stack(_fd: i32, _addr: u32, _mtu: i32, _port: i32) -> i32 {
+    -1
 }

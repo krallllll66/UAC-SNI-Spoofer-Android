@@ -1,7 +1,3 @@
-//! Receive-side backpressure for a reliable HTTP/2 capsule stream.
-//!
-//! This runs in its own task: a full netstack queue must not block the
-//! controller's Close/PING/PONG handling or the independent upload task.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -39,8 +35,6 @@ where
     let mut validations = 0u32;
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|error| format!("h2 body: {error}"))?;
-        // Decode one DATA chunk at a time. Do not accumulate 32 frames before
-        // parsing: that can overrun the capsule parser's bounded reassembly buffer.
         let packets = decode(&chunk)?;
         let got_data = !packets.is_empty();
         for packet in packets {
@@ -59,16 +53,11 @@ where
             }
             stats.delivered_packets.fetch_add(1, Ordering::Relaxed);
         }
-        // Promise room for more data only after every complete packet decoded
-        // from this chunk has entered the bounded netstack queue. A partial
-        // capsule stays in the bounded parser and may need the following chunk.
         body.flow_control().release_capacity(chunk.len())
             .map_err(|error| format!("h2 receive credit: {error}"))?;
         stats.released_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         if got_data && validations < validation_limit {
             validations += 1;
-            // Coalesce startup notifications; never add a per-packet control
-            // queue or any periodic work once data-plane validation is done.
             progress.send_replace(validations);
         }
     }

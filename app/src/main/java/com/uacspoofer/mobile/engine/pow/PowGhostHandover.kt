@@ -3,21 +3,13 @@ package com.uacspoofer.mobile.engine.pow
 import android.os.SystemClock
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.platform.LocalPorts
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Level C: Ghost Handover — zero-downtime migration.
- * Instead of hard-cut retune (stop everything then start), warms a
- * secondary outer+inner on shadow ports (1821/1822) and atomically
- * flips upstream. TunFd stays open, user sees no RST.
- *
- * Isolated to PoW: uses shadow ports that never collide with
- * Xray (10808) or Tor (19050/19051). Hev TUN is NOT restarted.
- */
 internal object PowGhostHandover {
-    const val SHADOW_CHAIN_PORT = 1821
-    const val SHADOW_SOCKS_PORT = 1822
+    val SHADOW_CHAIN_PORT: Int get() = LocalPorts.of(1821)
+    val SHADOW_SOCKS_PORT: Int get() = LocalPorts.of(1822)
 
     data class WarmResult(val outerLabel: String, val socksPort: Int, val probeMs: Long)
 
@@ -49,7 +41,7 @@ internal object PowGhostHandover {
                 continue
             }
             delay(800)
-            val probe = PowPathProbe.measureMs(SHADOW_SOCKS_PORT)
+            val probe = PowPathProbe.measureMs(SHADOW_SOCKS_PORT, PowQualityPolicy.QUALITY_PROBE_TIMEOUT_MS)
             if (probe <= 0L) {
                 AppLogRepository.warning(LogSource.POW, "Ghost shadow $label probe failed")
                 continue
@@ -99,6 +91,7 @@ internal object PowGhostHandover {
         return runCatching {
             val obj = org.json.JSONObject(base)
             obj.put("listen", "127.0.0.1:$chainPort")
+            if (protocol == "masque") obj.remove("wireguard_config_path")
             obj.toString()
         }.getOrDefault(base)
     }

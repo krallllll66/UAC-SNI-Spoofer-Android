@@ -28,7 +28,6 @@ data class MiniStep(
     val detail: String = "",
 )
 
-/** Pure mapping of engine live state into the compact connect stepper (unit-tested). */
 object ConnectProgressModel {
 
     private data class Group(val key: String, val english: String, val persian: String, val ids: List<TorFlowStageId>)
@@ -60,7 +59,6 @@ object ConnectProgressModel {
                 ?: stages.lastOrNull { it.state == TorFlowState.DONE })?.detail.orEmpty()
             MiniStep(g.key, g.english, g.persian, state, detail)
         }
-        // Partial group (some done, rest pending) counts as done once a later group has started.
         val lastStarted = raw.indexOfLast { it.state != MiniStepState.PENDING && it.state != MiniStepState.SKIPPED }
         return raw.mapIndexed { i, s ->
             if (s.state == MiniStepState.RUNNING && i < lastStarted &&
@@ -77,7 +75,6 @@ object ConnectProgressModel {
         Triple("bridge", "Bridge", "پل"),
     )
 
-    /** [lastActive] is the last non-failed phase seen, so a failure can be pinned to its stage. */
     fun powSteps(phase: PowPhase, lastActive: PowPhase): List<MiniStep> {
         val failed = phase == PowPhase.FAILED
         val pos = when (val p = if (failed) lastActive else phase) {
@@ -96,7 +93,6 @@ object ConnectProgressModel {
         }
     }
 
-    /** Engine 1 Auto bootstrap stages (operator, list, clean IP, test, connect). */
     fun autoSteps(snap: AutoBootstrapSnapshot): List<MiniStep> = AutoStage.values().map { stage ->
         val state = when (snap.state(stage)) {
             AutoStageState.PENDING -> MiniStepState.PENDING
@@ -115,7 +111,6 @@ object ConnectProgressModel {
         DirectPhase.CHECKING to Triple("check", "Verify", "تأیید"),
     )
 
-    /** Engine 4 (UAC Direct) steps. */
     fun directSteps(status: DirectStatus): List<MiniStep> {
         val step = status.openDirectStep
             ?: return directSteps(status.phase, status.lastActivePhase, status.ipScan != null)
@@ -203,7 +198,18 @@ object ConnectProgressModel {
         }
     }
 
-    /** Index of the step the card highlights. */
+    fun isLowWindow(heightDp: Int): Boolean = heightDp in 1 until LOW_WINDOW_DP
+
+    internal fun shownPanel(
+        stored: ConnectPanelMode,
+        lowWindow: Boolean,
+        connecting: Boolean,
+        openedHere: Boolean,
+    ): ConnectPanelMode =
+        if (lowWindow && connecting && stored == ConnectPanelMode.OPEN && !openedHere) ConnectPanelMode.COLLAPSED else stored
+
+    private const val LOW_WINDOW_DP = 560
+
     fun focusIndex(steps: List<MiniStep>): Int {
         if (steps.isEmpty()) return -1
         steps.indexOfFirst { it.state == MiniStepState.FAILED }.let { if (it >= 0) return it }

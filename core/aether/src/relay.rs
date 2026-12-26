@@ -1,19 +1,3 @@
-//! WARP registration relay transport.
-//!
-//! A tiny HTTPS client that hands the register / enroll / device-refresh calls
-//! to the user's Cloudflare Worker relay instead of talking to
-//! `api.cloudflareclient.com` directly. The relay forwards them to Cloudflare
-//! from Cloudflare's own edge, so the SNI that leaves the phone is the relay
-//! host (e.g. a `*.workers.dev` name), which MCI does not filter, and the
-//! censored `api.cloudflareclient.com` / `cloudflare-ech.com` names never
-//! appear on the wire.
-//!
-//! The relay list comes from `AETHER_API_RELAY` (comma-separated), defaulting
-//! to the built-in Worker URL. The hosts are resolved through the core's own
-//! DoH-by-IP / Shecan / system race (not the system resolver alone, which the
-//! user's proxy DNS may bend), and the TLS connection is pinned to the resolved
-//! Cloudflare address while still presenting a normal SNI of the relay host.
-
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -22,17 +6,9 @@ use rand::seq::SliceRandom;
 use crate::apifront::{ApiRequest, ApiResponse, ReadySession};
 use crate::error::{AetherError, Result};
 
-/// Built-in relay used when `AETHER_API_RELAY` is unset. The app overrides it
-/// from config so a refreshed list can be pushed without a core rebuild.
 const RELAY_DEFAULT: &str = "https://dark-brook-3ef5.behroozuac5.workers.dev/";
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Budget for resolve + TCP probe + TLS handshake on one relay URL.
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Cloudflare anycast edges that served the default relay host from MCI.
-/// The IPv6 pair is raced from the first moment too: on an MCI phone hotspot
-/// (2026-10-22) every IPv4 TLS handshake to Cloudflare timed out while IPv6
-/// was ready at once, and DoH-by-IP only returns A records. Without IPv6
-/// routing those two fail instantly ("network unreachable"), costing nothing.
 const FALLBACK_EDGES: &[&str] = &[
     "104.21.60.172",
     "172.67.198.113",
@@ -46,7 +22,6 @@ fn note(message: &str) {
     crate::ffi::record_log(line);
 }
 
-/// The relay URLs to try, shuffled for load-spreading and fail-over.
 pub fn relay_urls() -> Vec<String> {
     let raw = std::env::var("AETHER_API_RELAY").unwrap_or_default();
     let mut urls: Vec<String> = raw
@@ -74,7 +49,6 @@ fn host_of(url: &str) -> Option<String> {
     }
 }
 
-/// A relay URL whose host has been resolved to live Cloudflare addresses.
 pub struct RelayTarget {
     pub url: String,
     pub host: String,
@@ -105,8 +79,6 @@ struct RelayEnvelope {
 fn build_payload(request: &ApiRequest) -> RelayRequest {
     let mut headers = serde_json::Map::new();
     for (name, value) in &request.headers {
-        // The Content-Type is set by the relay; forwarding it is harmless but
-        // the relay only keeps its allow-list anyway.
         headers.insert(name.clone(), serde_json::Value::String(value.clone()));
     }
     let body = request
@@ -131,7 +103,6 @@ fn path_of(url: &str) -> String {
     }
 }
 
-/// The relay HTTP request that carries `request` (the normal API call).
 fn wrap(target: &RelayTarget, request: &ApiRequest) -> Result<ApiRequest> {
     let payload = serde_json::to_vec(&build_payload(request))
         .map_err(|e| AetherError::Api(format!("relay encode: {e}")))?;
@@ -151,7 +122,6 @@ fn wrap(target: &RelayTarget, request: &ApiRequest) -> Result<ApiRequest> {
     })
 }
 
-/// Decode the relay envelope into the upstream Cloudflare status and body.
 fn unwrap(host: &str, address: SocketAddr, response: ApiResponse) -> Result<ApiResponse> {
     let envelope: RelayEnvelope = serde_json::from_str(&response.body).map_err(|e| {
         AetherError::Api(format!(
@@ -182,10 +152,6 @@ fn spawn_handshake(
     set.spawn(async move { crate::apifront::open_relay_session(&host, &[addr]).await });
 }
 
-/// Resolve + handshake as fast as possible: TLS handshakes start at once on the
-/// built-in Cloudflare edges (every Cloudflare edge serves every proxied host),
-/// and on each Cloudflare address the resolver race returns as it arrives. The
-/// first ready session wins; nothing is sent yet.
 pub async fn connect(url: &str) -> Result<(RelayTarget, ReadySession)> {
     let host = host_of(url)
         .ok_or_else(|| AetherError::Api(format!("relay url has no host: {url}")))?;
@@ -198,9 +164,6 @@ pub async fn connect(url: &str) -> Result<(RelayTarget, ReadySession)> {
             spawn_handshake(&mut set, &host, addr);
         }
     }
-    // Every resolver answer is used, not only the first: the DoH-by-IP race
-    // returns A records only, and the system resolver (A + AAAA) or DoH AAAA
-    // may be the one that brings the address family that actually works.
     let mut resolvers: tokio::task::JoinSet<(Vec<IpAddr>, String)> = tokio::task::JoinSet::new();
     {
         let host = host.clone();
@@ -281,7 +244,6 @@ pub async fn connect(url: &str) -> Result<(RelayTarget, ReadySession)> {
     Err(last.unwrap_or_else(|| AetherError::Api(format!("relay {host}: no Cloudflare address answered"))))
 }
 
-/// Send `request` through an open relay session and return the upstream answer.
 pub async fn send_on(
     target: &RelayTarget,
     session: ReadySession,
@@ -302,7 +264,6 @@ pub async fn send_on(
     unwrap(&target.host, address, response)
 }
 
-/// Manual-route entry point: shuffle the relay list, resolve and fail over.
 pub async fn fetch(request: &ApiRequest) -> Result<ApiResponse> {
     let urls = relay_urls();
     let mut last: Option<AetherError> = None;

@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,6 +49,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -78,13 +81,18 @@ import com.uacspoofer.mobile.core.ConnectionState
 import com.uacspoofer.mobile.core.ConnectionStateStore
 import com.uacspoofer.mobile.core.VpnController
 import com.uacspoofer.mobile.engine.tor.TorEngineStore
+import com.uacspoofer.mobile.engine.tor.TorExitCensus
 import com.uacspoofer.mobile.engine.tor.TorExitCountry
+import com.uacspoofer.mobile.engine.tor.TorStatusStore
+import com.uacspoofer.mobile.platform.PlatformBackArrow
 import com.uacspoofer.mobile.profiles.CountryMetadata
 import com.uacspoofer.mobile.ui.theme.UacColors
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun TorCountryScreen(onMenuClick: () -> Unit) {
@@ -104,20 +112,29 @@ internal fun TorCountryScreen(onMenuClick: () -> Unit) {
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val selectedCode = settings.exitCountryCode
-    val recommendedSet = remember { TorExitCountry.RECOMMENDED.toSet() }
-    val recommended = remember(query) {
-        TorExitCountry.RECOMMENDED.filter { TorExitCountry.matches(it, query) }
+    val exitFallback by TorStatusStore.exitFallback.collectAsStateWithLifecycle()
+    val exits by produceState<Map<String, Int>?>(null, context) {
+        value = withContext(Dispatchers.IO) { TorExitCensus.load(context) }
     }
-    val moreCountries = remember(query) {
-        TorExitCountry.allCodes.filter { code ->
-            code !in recommendedSet && TorExitCountry.matches(code, query)
-        }
+    val recommendedSet = remember(exits) {
+        TorExitCountry.RECOMMENDED.filter { TorExitCountry.hasExits(it, exits) }.toSet()
+    }
+    val recommended = remember(query, recommendedSet) {
+        recommendedSet.filter { TorExitCountry.matches(it, query) }
+    }
+    val moreCountries = remember(query, recommendedSet) {
+        TorExitCountry.usableFirst(
+            TorExitCountry.allCodes.filter { code -> code !in recommendedSet && TorExitCountry.matches(code, query) },
+            exits,
+        )
     }
     val showAutomatic = TorExitCountry.matchesAutomatic(query)
     val hasListRows = showAutomatic || recommended.isNotEmpty() || moreCountries.isNotEmpty()
     val accent = UacColors.DisconnectedBlue
     val selectedLabel = if (selectedCode.isEmpty()) {
         homeText("Automatic", "خودکار")
+    } else if (selectedCode == exitFallback) {
+        TorExitCountry.fallbackNotice(selectedCode, isPersian)
     } else {
         TorExitCountry.displayName(selectedCode, nameLocale)
     }
@@ -163,6 +180,7 @@ internal fun TorCountryScreen(onMenuClick: () -> Unit) {
     val baseTextStyle = LocalTextStyle.current
     val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val noStatusBar = WindowInsets.safeDrawing.getTop(LocalDensity.current) == 0
     CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
         ToolPageBackground(accent = accent) {
             Box(Modifier.fillMaxSize()) {
@@ -176,7 +194,7 @@ internal fun TorCountryScreen(onMenuClick: () -> Unit) {
                     WideSplitColumn(
                         headerPadding = 16.dp,
                         header = {
-                            Spacer(Modifier.height(if (imeVisible) 4.dp else 8.dp))
+                            Spacer(Modifier.height(countryHeaderGap(noStatusBar, imeVisible).dp))
                             TorCountryTopBar(
                                 subtitle = selectedLabel,
                                 compact = imeVisible,
@@ -302,7 +320,11 @@ internal fun TorCountryScreen(onMenuClick: () -> Unit) {
                                 val selected = selectedCode == code
                                 TorCountryRow(
                                     title = TorExitCountry.displayName(code, nameLocale),
-                                    subtitle = countrySubtitle(code),
+                                    subtitle = if (TorExitCountry.hasExits(code, exits)) {
+                                        countrySubtitle(code)
+                                    } else {
+                                        homeText("No Tor exit here now", "فعلاً خروجی Tor ندارد")
+                                    },
                                     country = CountryMetadata.resolve(code, null),
                                     selected = selected,
                                     applying = applying && selected,
@@ -352,12 +374,15 @@ internal fun TorCountryTopBar(
         ) {
             Icon(Icons.Outlined.Menu, homeText("Open navigation", "بازکردن منو"), tint = Color.White)
         }
+        PlatformBackArrow()
         Column(Modifier.weight(1f)) {
             Text(
                 homeText("Select country", "انتخاب کشور"),
                 color = Color.White,
                 fontSize = if (compact) 18.sp else 22.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 textAlign = if (isPersian) TextAlign.Right else TextAlign.Start,
                 style = LocalTextStyle.current.copy(
                     textDirection = if (isPersian) TextDirection.Rtl else TextDirection.Content,
@@ -380,6 +405,12 @@ internal fun TorCountryTopBar(
             }
         }
     }
+}
+
+internal fun countryHeaderGap(noStatusBar: Boolean, imeVisible: Boolean): Int = when {
+    imeVisible -> if (noStatusBar) 8 else 4
+    noStatusBar -> 14
+    else -> 8
 }
 
 @Composable
@@ -407,23 +438,32 @@ internal fun TorCountryRow(
     val accent = if (selected) UacColors.ConnectedGreen else UacColors.DisconnectedBlue
     val shape = RoundedCornerShape(16.dp)
     val (interaction, remoteFocused) = rememberRemoteRowFocus()
+    val fill by animateColorAsState(
+        when {
+            remoteFocused -> UacColors.DisconnectedBlue.copy(alpha = 0.18f)
+            selected -> accent.copy(alpha = 0.075f)
+            else -> Color(0xC9101C29)
+        },
+        UacMotion.quick(),
+        label = "countryRowFill",
+    )
+    val edge by animateColorAsState(
+        when {
+            remoteFocused -> UacColors.DisconnectedBlue
+            else -> accent.copy(alpha = if (selected) 0.48f else 0.13f)
+        },
+        UacMotion.quick(),
+        label = "countryRowEdge",
+    )
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(
-                when {
-                    remoteFocused -> UacColors.DisconnectedBlue.copy(alpha = 0.18f)
-                    selected -> accent.copy(alpha = 0.075f)
-                    else -> Color(0xC9101C29)
-                },
-                shape,
-            )
+            // The press feedback stays inside the rounded row.
+            .clip(shape)
+            .background(fill, shape)
             .border(
                 width = if (remoteFocused) 2.dp else 1.dp,
-                color = when {
-                    remoteFocused -> UacColors.DisconnectedBlue
-                    else -> accent.copy(alpha = if (selected) 0.48f else 0.13f)
-                },
+                color = edge,
                 shape,
             )
             .semantics {
@@ -446,7 +486,7 @@ internal fun TorCountryRow(
                 color = Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(3.dp))
@@ -454,7 +494,8 @@ internal fun TorCountryRow(
                 subtitle,
                 color = if (selected) accent.copy(alpha = 0.92f) else UacColors.TextSecondary,
                 fontSize = 10.sp,
-                maxLines = 1,
+                lineHeight = 14.sp,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (status != null) {

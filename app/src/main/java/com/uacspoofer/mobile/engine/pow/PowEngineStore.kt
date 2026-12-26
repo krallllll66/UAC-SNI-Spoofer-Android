@@ -2,6 +2,7 @@ package com.uacspoofer.mobile.engine.pow
 
 import android.content.Context
 import com.uacspoofer.mobile.logging.AppLogRepository
+import com.uacspoofer.mobile.logging.LogSource
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,9 +19,9 @@ internal data class PowLastConnect(
         if (protocol.isBlank()) return ""
         if (protocol == "psiphon") return "Psiphon"
         val name = when (protocol) {
-            "wireguard" -> "WireGuard"
+            "wireguard" -> PowCoreConfig.WIREGUARD_C6_LABEL
             "gool" -> "WARP-in-WARP"
-            "masque" -> "MASQUE"
+            "masque" -> PowCoreConfig.routeLabel(protocol, transport)
             else -> protocol
         }
         val transportLabel = when (transport) {
@@ -45,7 +46,6 @@ class PowEngineStore private constructor(context: Context) {
     private val appContext = context.applicationContext
 
     init {
-        // Toggles removed: force seamless/H2 speed features on for everyone.
         if (!prefs.getBoolean(KEY_ADV_ALWAYS_ON_MIGRATION, false)) {
             prefs.edit()
                 .putBoolean(KEY_GHOST_HANDOVER, true)
@@ -66,23 +66,26 @@ class PowEngineStore private constructor(context: Context) {
                 "wireguard" -> PowCoreConfig.RECIPE_WARP_ANY
                 "gool" -> PowCoreConfig.RECIPE_WOW_ANY
                 "masque" -> PowCoreConfig.RECIPE_MASQUE_H3
-                else -> PowCoreConfig.RECIPE_MASQUE_H2
+                else -> PowCoreConfig.RECIPE_AUTO
             }
             prefs.edit().putString(KEY_LINK_RECIPE, recipe).apply()
         }
-        if (!prefs.getBoolean(KEY_MASQUE_H2_DEFAULT_MIGRATION, false)) {
-            // One-time: everyone still on Automatic moves to MASQUE HTTP/2.
-            // A recipe the user picked by hand is left alone.
-            val current = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO)
-            val edit = prefs.edit().putBoolean(KEY_MASQUE_H2_DEFAULT_MIGRATION, true)
-            if (current.isNullOrBlank() || current == PowCoreConfig.RECIPE_AUTO) {
-                edit.putString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_MASQUE_H2)
-            }
-            edit.apply()
+        if (!prefs.getBoolean(KEY_AUTO_DEFAULT_MIGRATION, false)) {
+            prefs.edit()
+                .putString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO)
+                .putString(KEY_MASQUE_IP_VERSION, PowEngineSettings.MASQUE_IP_AUTO)
+                .putBoolean(KEY_AUTO_DEFAULT_MIGRATION, true)
+                .apply()
+        }
+        val storedRecipe = prefs.getString(KEY_LINK_RECIPE, null)?.trim()?.lowercase()
+        if (storedRecipe != null && PowCoreConfig.reachableRecipe(storedRecipe) != storedRecipe) {
+            prefs.edit().putString(KEY_LINK_RECIPE, PowCoreConfig.reachableRecipe(storedRecipe)).apply()
+            AppLogRepository.info(
+                LogSource.POW,
+                "Stored method $storedRecipe is no longer offered; using ${PowCoreConfig.reachableRecipe(storedRecipe)} instead",
+            )
         }
         if (!prefs.getBoolean(KEY_CONNECT_FIRST_MIGRATION, false)) {
-            // Previous connects recorded last-good WARP/WoW after MASQUE and
-            // WireGuard were killed mid-scan. Auto then always started there.
             PowNetworkScoreboard.clearAll(prefs)
             prefs.edit()
                 .remove(KEY_OUTER_PROTOCOL)
@@ -135,13 +138,14 @@ class PowEngineStore private constructor(context: Context) {
             .putString(KEY_H2_FINGERPRINT, validated.h2Fingerprint)
             .putString(KEY_MASQUE_IP_VERSION, validated.masqueIpVersion)
             .putString(KEY_MASQUE_H2_SNI, validated.masqueH2Sni)
+            .putBoolean(KEY_ADAPTIVE_SHAPING, validated.adaptiveShaping)
+            .putString(KEY_CUSTOM_OPENER, validated.customOpener)
             .apply()
         AppLogRepository.powLogcatMirror = validated.logcatMirror
         mutableSettings.value = validated
         return validated
     }
 
-    // Level B: per-network scoreboard — try netKey first, fallback to global.
     fun rememberedOuterProtocol(): String? {
         val netKey = PowNetworkScoreboard.networkKey(appContext)
         PowNetworkScoreboard.loadOuter(prefs, netKey)?.let { return it }
@@ -183,11 +187,11 @@ class PowEngineStore private constructor(context: Context) {
     fun strategyRtts(strategies: List<String>): Map<String, Long> =
         PowNetworkScoreboard.loadStrategyRtts(prefs, PowNetworkScoreboard.networkKey(appContext), strategies)
 
-    fun rememberedRegion(): String? =
-        PowNetworkScoreboard.loadRegion(prefs, PowNetworkScoreboard.networkKey(appContext))
+    fun rememberedRegion(networkKey: String?): String? =
+        networkKey?.let { PowNetworkScoreboard.loadRegion(prefs, it, System.currentTimeMillis()) }
 
-    fun saveRegion(region: String) {
-        PowNetworkScoreboard.saveRegion(prefs, PowNetworkScoreboard.networkKey(appContext), region)
+    fun saveRegion(networkKey: String, region: String) {
+        PowNetworkScoreboard.saveRegion(prefs, networkKey, region, System.currentTimeMillis())
     }
 
     fun availableRegions(): List<String> =
@@ -207,9 +211,15 @@ class PowEngineStore private constructor(context: Context) {
         val clean = protocol.trim().lowercase()
         if (clean.isEmpty()) return
         val paths = learnedPaths()
-        val peer = when (clean) {
-            "gool" -> paths.wowLastPeer.orEmpty()
-            "psiphon" -> ""
+        val peer = when {
+            clean == "gool" -> paths.wowLastPeer.orEmpty()
+            clean == "wireguard" || transport == PowCoreConfig.NATIVE_WIREGUARD_C6 -> paths.wireGuardLastPeer.orEmpty()
+            clean == "psiphon" -> ""
+            clean == "masque" && transport == PowCoreConfig.NATIVE_H3_STUN ->
+                runCatching { PowPathMemory.parseTomlPeer(PowCoreConfig.h3StunLastconnPath(appContext).readText()) }
+                    .getOrNull().orEmpty()
+            clean == "masque" && transport == PowCoreConfig.NATIVE_XHOPE ->
+                PowStatusStore.autoRoutes.value.firstOrNull { it.path == PowAutoPath.XHOPE && it.state.active }?.peer.orEmpty()
             else -> paths.masqueLastPeer.orEmpty().ifBlank { paths.wowLastPeer.orEmpty() }
         }
         prefs.edit()
@@ -234,19 +244,18 @@ class PowEngineStore private constructor(context: Context) {
         scanMode = prefs.getString(KEY_SCAN_MODE, PowCoreConfig.SCAN_BALANCED).orEmpty(),
         optimizedMode = prefs.getBoolean(KEY_OPTIMIZED_MODE, true),
         firewallProfile = prefs.getString(KEY_FIREWALL, PowCoreConfig.FIREWALL_AUTO).orEmpty(),
-        linkRecipe = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_MASQUE_H2).orEmpty(),
+        linkRecipe = prefs.getString(KEY_LINK_RECIPE, PowCoreConfig.RECIPE_AUTO).orEmpty(),
         chainPsiphon = prefs.getBoolean(KEY_CHAIN_PSIPHON, true),
-        // Migration: no exit_mode yet -> derive from the old chain/WARP boolean.
         exitMode = prefs.getString(KEY_EXIT_MODE, null)
             ?: if (prefs.getBoolean(KEY_CHAIN_PSIPHON, true)) PowEngineSettings.EXIT_CHAIN else PowEngineSettings.EXIT_WARP,
         keyFetch = prefs.getString(KEY_FETCH, PowCoreConfig.KEY_AUTO).orEmpty(),
         psiphonTunnelPool = prefs.getBoolean(KEY_PSIPHON_POOL, false),
         quicTuned = prefs.getBoolean(KEY_QUIC_TUNED, false),
-        ghostHandover = true, // always on (UI toggle removed)
+        ghostHandover = true,
         logcatMirror = prefs.getBoolean(KEY_LOGCAT_MIRROR, true),
-        h2LargeWindows = true, // always on (UI toggle removed)
-        h2SocketTuning = true, // always on (UI toggle removed)
-        h2SpeedPick = true, // always on (UI toggle removed)
+        h2LargeWindows = true,
+        h2SocketTuning = true,
+        h2SpeedPick = true,
         psiphonStrategy = prefs.getString(KEY_PSIPHON_STRATEGY, "auto").orEmpty(),
         startupSpeedTest = prefs.getBoolean(KEY_STARTUP_SPEED_TEST, false),
         h2Obfuscation = prefs.getString(KEY_H2_OBFUSCATION, PowEngineSettings.H2_OBFS_UNCHANGED).orEmpty(),
@@ -256,6 +265,8 @@ class PowEngineStore private constructor(context: Context) {
         h2Fingerprint = prefs.getString(KEY_H2_FINGERPRINT, PowEngineSettings.H2_FP_DEFAULT).orEmpty(),
         masqueIpVersion = prefs.getString(KEY_MASQUE_IP_VERSION, PowEngineSettings.MASQUE_IP_AUTO).orEmpty(),
         masqueH2Sni = prefs.getString(KEY_MASQUE_H2_SNI, PowEngineSettings.MASQUE_SNI_AUTO).orEmpty(),
+        adaptiveShaping = prefs.getBoolean(KEY_ADAPTIVE_SHAPING, false),
+        customOpener = prefs.getString(KEY_CUSTOM_OPENER, "").orEmpty(),
     ).validated()
 
     private fun readLastConnect(): PowLastConnect {
@@ -272,7 +283,11 @@ class PowEngineStore private constructor(context: Context) {
         val outer = prefs.getString(KEY_OUTER_PROTOCOL, null)?.trim()?.lowercase().orEmpty()
         if (outer !in PowCoreConfig.OUTER_LADDER) return PowLastConnect()
         val paths = learnedPaths()
-        val peer = if (outer == "gool") paths.wowLastPeer.orEmpty() else paths.masqueLastPeer.orEmpty()
+        val peer = when (outer) {
+            "gool" -> paths.wowLastPeer
+            "wireguard" -> paths.wireGuardLastPeer
+            else -> paths.masqueLastPeer
+        }.orEmpty()
         return PowLastConnect(protocol = outer, peer = peer, throughPsiphon = true)
     }
 
@@ -303,7 +318,6 @@ class PowEngineStore private constructor(context: Context) {
         private const val KEY_TUN_MTU = "adv_tun_mtu"
         private const val KEY_H2_FRAGMENT_MODE = "adv_h2_fragment_mode"
         private const val KEY_SOCKET_PROTECT = "socket_protect_enabled"
-        /** Old MASQUE H2 OOB switch (builds 514-517); only removed from prefs now. */
         private const val KEY_H2_OOB_FALLBACK = "adv_h2_oob_fallback"
         private const val KEY_H2_FINGERPRINT = "adv_h2_fingerprint"
         private const val KEY_MASQUE_IP_VERSION = "adv_masque_ip_version"
@@ -315,7 +329,9 @@ class PowEngineStore private constructor(context: Context) {
         private const val KEY_LAST_PEER = "last_connect_peer"
         private const val KEY_H2_QUALITY_MIGRATION = "h2_fragment_off_for_quality"
         private const val KEY_CONNECT_FIRST_MIGRATION = "connect_first_outer_v1"
-        private const val KEY_MASQUE_H2_DEFAULT_MIGRATION = "masque_h2_default_v1"
+        private const val KEY_AUTO_DEFAULT_MIGRATION = "auto_default_v2"
+        private const val KEY_ADAPTIVE_SHAPING = "adv_adaptive_shaping"
+        private const val KEY_CUSTOM_OPENER = "custom_opener"
         private const val KEY_OUTER_PROTOCOL = "outer_protocol"
         private const val KEY_STRATEGY_INDEX = "psiphon_winning_strategy_chained"
         private const val KEY_STRATEGY_SHAPE = "psiphon_winning_strategy_chained_shape"

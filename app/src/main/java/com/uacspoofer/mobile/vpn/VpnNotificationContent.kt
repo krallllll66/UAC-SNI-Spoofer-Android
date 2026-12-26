@@ -47,7 +47,6 @@ internal fun NotificationCompat.Builder.setVpnContent(
         .setCustomBigContentView(views)
 }
 
-/** Android 7 uses the same weighted layout but has no framework TextView autosizing. */
 private fun RemoteViews.setLegacyVpnTextSizes(
     context: Context,
     country: VpnNotificationCountry?,

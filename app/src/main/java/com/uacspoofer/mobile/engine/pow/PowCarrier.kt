@@ -3,10 +3,6 @@ package com.uacspoofer.mobile.engine.pow
 import android.content.Context
 import com.uacspoofer.mobile.vpn.NetworkFingerprintResolver
 
-/**
- * Engine 3 only. Irancell stays on the H3 / IPv4 path.
- * Hamrah Aval (MCC 43211) gets the MCI outer ladder.
- */
 internal data class PowRadioIdentity(
     val transport: String,
     val dataSubscriptionId: Int,
@@ -16,12 +12,6 @@ internal data class PowRadioIdentity(
     fun summary(): String =
         "$transport|sub=$dataSubscriptionId|op=$operatorCode|class=$carrierClass"
 
-    /**
-     * True when the default-data SIM / operator changed (Irancell ↔ MCI, etc.).
-     * Same-SIM tower handoffs keep the same subId + MCC-MNC and return false.
-     * Incomplete / unknown snapshots never count as a SIM change (avoids VPN
-     * bring-up and subscription-listener false positives).
-     */
     fun isSimOrOperatorChange(previous: PowRadioIdentity): Boolean {
         if (previous == this) return false
         if (transport == "unknown" || previous.transport == "unknown") return false
@@ -29,7 +19,6 @@ internal data class PowRadioIdentity(
         val wasCell = previous.transport == "cellular"
         val isCell = transport == "cellular"
         if (wasCell != isCell) {
-            // Wi-Fi ↔ cell is a hard radio change — but only when both sides are known.
             return true
         }
         if (!isCell) return false
@@ -52,7 +41,6 @@ internal data class PowRadioIdentity(
         return false
     }
 
-    /** Irancell ↔ MCI (or any known carrier class / MCC-MNC flip). */
     fun isConfirmedCarrierFlip(previous: PowRadioIdentity): Boolean {
         if (!isSimOrOperatorChange(previous)) return false
         val classFlip = carrierClass != "unknown" && previous.carrierClass != "unknown" &&

@@ -12,12 +12,6 @@ import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Tiny local SOCKS5 (no auth, CONNECT only) that Tor hands to the WebTunnel PT through
- * Socks5Proxy / TOR_PT_PROXY. It touches only the WebTunnel HTTPS hop: the first TLS
- * record the PT writes (its ClientHello) is split into small TCP writes, then bytes are
- * piped untouched. Inner Tor traffic is never fragmented.
- */
 internal class TorFragmentProxy(
     private val chunkBytes: Int,
     private val delayMs: Int,
@@ -39,8 +33,14 @@ internal class TorFragmentProxy(
         running.set(true)
         Thread({
             while (running.get()) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                Thread({ handle(client) }, "tor-frag-session").apply { isDaemon = true; start() }
+                val client = runCatching { socket.accept() }.getOrNull()
+                if (client == null) {
+                    if (socket.isClosed || runCatching { Thread.sleep(100) }.isFailure) break
+                    continue
+                }
+                runCatching {
+                    Thread({ handle(client) }, "tor-frag-session").apply { isDaemon = true; start() }
+                }.onFailure { runCatching { client.close() } }
             }
         }, "tor-frag-accept").apply { isDaemon = true; start() }
         AppLogRepository.info(
@@ -70,12 +70,12 @@ internal class TorFragmentProxy(
             val output = client.getOutputStream()
             val target = Socks5.readConnect(input, output) ?: return
             val remote = Socket()
+            upstream = remote
             remote.tcpNoDelay = true
             if (socketBufferBytes > 0) {
                 runCatching { remote.sendBufferSize = socketBufferBytes; remote.receiveBufferSize = socketBufferBytes }
             }
             remote.connect(InetSocketAddress(InetAddress.getByName(target.first), target.second), CONNECT_TIMEOUT_MS)
-            upstream = remote
             output.write(Socks5.SUCCESS_REPLY)
             output.flush()
             client.soTimeout = 0
@@ -127,7 +127,6 @@ internal object Socks5 {
     val SUCCESS_REPLY = byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)
     private val FAIL_REPLY = byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0)
 
-    /** Reads greeting + CONNECT. Returns host/port, or null after replying with an error. */
     fun readConnect(input: DataInputStream, output: OutputStream): Pair<String, Int>? {
         if (input.readUnsignedByte() != 5) return null
         val methods = input.readUnsignedByte()
@@ -171,7 +170,6 @@ internal object TlsRecordSplitter {
         return buffer.copyOf(read)
     }
 
-    /** Pieces of [chunk] bytes (at most [MAX_PIECES], remainder in the last write). */
     fun pieces(data: ByteArray, chunk: Int): List<ByteArray> {
         val size = chunk.coerceIn(1, 256)
         val out = mutableListOf<ByteArray>()

@@ -1,12 +1,5 @@
 package com.uacspoofer.mobile.engine.pow
 
-/**
- * Normalizes PEM blobs so BoringSSL/OpenSSL never see blank lines inside the
- * base64 body (PEM_R_NOT_PROC_TYPE / NOT_PROC_TYPE).
- *
- * Android Base64.DEFAULT wraps at 76 cols; re-chunking that string into 64-char
- * lines can leave a lone "\n" as its own "line", which breaks cert parsing.
- */
 internal object PemUtil {
     fun normalizePem(pem: String): String {
         if (pem.isBlank()) return pem
@@ -51,7 +44,6 @@ internal object PemUtil {
         return normalizePem(raw)
     }
 
-    /** Rewrites cert_pem / key_pem in an identity TOML if they contain blank lines or odd wrapping. */
     fun sanitizeIdentityFile(file: java.io.File): Boolean {
         if (!file.isFile) return false
         val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return false

@@ -108,7 +108,6 @@ internal class PowPsiphonClient(
         bindWaiter = waiter
         val intent = serviceIntent()
         withContext(Dispatchers.Main) {
-            // A stop must release a service request even before onServiceConnected arrives.
             started.set(true)
             runCatching { vpn.startService(intent) }
             val ok = vpn.bindService(
@@ -255,7 +254,6 @@ internal suspend fun completePsiphonStop(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: RuntimeException) {
-            // Binder can already be unbound or dead. No acknowledgement can arrive.
             return
         }
         awaitAck()

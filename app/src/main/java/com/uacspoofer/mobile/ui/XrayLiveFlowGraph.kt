@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -45,12 +47,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,11 +66,14 @@ import com.uacspoofer.mobile.auto.XrayFlowStage
 import com.uacspoofer.mobile.auto.XrayFlowStageId
 import com.uacspoofer.mobile.auto.XrayFlowState
 import com.uacspoofer.mobile.auto.XrayLiveFlow
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import kotlinx.coroutines.delay
 import com.uacspoofer.mobile.ui.theme.UacColors
 
 private val FlowRunning = Color(0xFFFFB547)
 private val FlowPending = Color(0xFF5B6B80)
+
+private val FlowPendingText = Color(0xFFA3B3C8)
 
 private fun XrayFlowState.color(): Color = when (this) {
     XrayFlowState.DONE -> UacColors.ConnectedGreen
@@ -118,11 +126,7 @@ private fun XrayFlowStageId.hint(): String = when (this) {
     XrayFlowStageId.HEALTH -> homeText("Every 30 s when idle; 3 fails → failover", "هر ۳۰ ثانیه در بیکاری؛ ۳ خطا ← کانفیگ بعدی")
 }
 
-private val TechRun = Regex("[A-Za-z0-9\\[][A-Za-z0-9.:/_%+\\-\\[\\]@=,]*")
-
-/** Wraps technical runs (IPs, ports, ms, ids, hashes, times) as LTR with Latin digits. */
-private fun tech(text: String): androidx.compose.ui.text.AnnotatedString =
-    homeLatinDigits(TechRun.replace(text) { m -> if (m.value.any { it.isDigit() }) homeLtr(m.value) else m.value })
+private fun tech(text: String): androidx.compose.ui.text.AnnotatedString = flowTechText(text)
 
 private fun formatMs(ms: Long): String = when {
     ms <= 0L -> ""
@@ -149,6 +153,7 @@ internal fun XrayLiveFlowButton(accent: Color, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(shape)
             .background(Brush.linearGradient(listOf(Color(0xE6142231), Color(0xD90B1724))), shape)
             .border(1.dp, accent.copy(alpha = 0.28f), shape)
             .clickable(onClick = onClick)
@@ -170,9 +175,13 @@ internal fun XrayLiveFlowButton(accent: Color, onClick: () -> Unit) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
-        Box(Modifier.size(8.dp).background(dot, CircleShape))
+        val dotColor by animateColorAsState(dot, UacMotion.standard(), label = "xrayFlowDot")
+        Box(Modifier.size(8.dp).background(dotColor, CircleShape))
         Spacer(Modifier.width(8.dp))
-        Icon(Icons.Outlined.ChevronLeft, null, tint = UacColors.TextSecondary, modifier = Modifier.size(18.dp))
+        Icon(
+            if (LocalLayoutDirection.current == LayoutDirection.Rtl) Icons.Outlined.ChevronLeft else Icons.Outlined.ChevronRight,
+            null, tint = UacColors.TextSecondary, modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -196,7 +205,6 @@ private fun XrayLiveFlowContent() {
     val snap by XrayLiveFlow.snapshot.collectAsStateWithLifecycle()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val ticking = snap.stages.values.any { it.state == XrayFlowState.RUNNING }
-    // Composed only while the overlay is shown, so this 1 s clock never runs in background.
     LaunchedEffect(ticking) {
         while (ticking) {
             now = System.currentTimeMillis()
@@ -215,17 +223,17 @@ private fun XrayLiveFlowContent() {
     val off = homeText("off", "خاموش")
     fun flag(b: Boolean) = if (b) on else off
     val proxyMode = adv.connectionMode == com.uacspoofer.mobile.settings.CONNECTION_MODE_PROXY
-    val featureFacts = listOf(
+    val featureFacts = listOfNotNull(
         homeText("Mode", "حالت") to (if (proxyMode) homeText("Proxy · SOCKS ", "پروکسی · SOCKS ") + adv.socksPort else homeText("Tunnel (VPN)", "تونل (VPN)")),
         homeText("Iranian sites direct", "سایت ایرانی مستقیم") to flag(adv.iranDirect),
         "DNS" to com.uacspoofer.mobile.vpn.AdaptiveDnsResolvers.idFor(adv.dnsResolverUrl),
         homeText("Smart DNS cache", "کش هوشمند DNS") to flag(adv.dnsServeStale),
-        "TCP Fast Open" to (if (adv.tcpFastOpen && !com.uacspoofer.mobile.mci.TcpFastOpenSupport.kernelSupports) homeText("kernel lacks it", "کرنل پشتیبانی نمی‌کند") else flag(adv.tcpFastOpen)),
+        if (!PlatformFeatures.TCP_FAST_OPEN) null else "TCP Fast Open" to (if (adv.tcpFastOpen && !com.uacspoofer.mobile.mci.TcpFastOpenSupport.kernelSupports) homeText("kernel lacks it", "کرنل پشتیبانی نمی‌کند") else flag(adv.tcpFastOpen)),
         homeText("Larger buffers", "بافر بزرگ‌تر") to (if (adv.bigBuffers) "256 KB" else "64 KB"),
-        homeText("Screen-on warm-up", "آماده‌سازی با روشن شدن صفحه") to flag(adv.prewarm),
-        homeText("QUIC blocker", "مسدودکننده QUIC") to (if (guard.quicBlock) homeText("on · ICMP reject", "روشن · رد فوری ICMP") else off),
+        if (!PlatformFeatures.SCREEN_STATE) null else homeText("Screen-on warm-up", "آماده‌سازی با روشن شدن صفحه") to flag(adv.prewarm),
+        if (!PlatformFeatures.PACKET_FILTER) null else homeText("QUIC blocker", "مسدودکننده QUIC") to (if (guard.quicBlock) homeText("on · ICMP reject", "روشن · رد فوری ICMP") else off),
         "Mux" to (if (adv.muxEnabled) "${on} · ${adv.muxConcurrency}" else off),
-        "MTU" to adv.tunMtu.toString(),
+        if (!PlatformFeatures.TUN_INTERFACE) null else "MTU" to adv.tunMtu.toString(),
         homeText("IPv4 only", "فقط IPv4") to flag(adv.ipv4Only),
         homeText("Domain strategy", "روش resolve") to adv.domainStrategy,
         "Keep-alive" to "${adv.keepAliveIdleSeconds}s / ${adv.keepAliveIntervalSeconds}s",
@@ -236,10 +244,10 @@ private fun XrayLiveFlowContent() {
         state = if (connState == com.uacspoofer.mobile.core.ConnectionState.CONNECTED) XrayFlowState.DONE else XrayFlowState.PENDING,
         detail = listOfNotNull(
             homeText("Iran direct", "ایرانی مستقیم").takeIf { adv.iranDirect },
-            "Fast Open".takeIf { adv.tcpFastOpen },
+            "Fast Open".takeIf { PlatformFeatures.TCP_FAST_OPEN && adv.tcpFastOpen },
             "Mux".takeIf { adv.muxEnabled },
-            "QUIC".takeIf { guard.quicBlock },
-        ).joinToString(" · ").ifEmpty { homeText("defaults", "پیش‌فرض") } + " · MTU ${adv.tunMtu}",
+            "QUIC".takeIf { PlatformFeatures.PACKET_FILTER && guard.quicBlock },
+        ).joinToString(" · ").ifEmpty { homeText("defaults", "پیش‌فرض") } + if (PlatformFeatures.TUN_INTERFACE) " · MTU ${adv.tunMtu}" else "",
         facts = featureFacts,
     )
     val connectLive = buildList {
@@ -359,14 +367,16 @@ private fun FlowNode(
     onClick: () -> Unit,
 ) {
     val font = homeLocalizedFont()
-    val color = stage.state.color()
+    val color by animateColorAsState(stage.state.color(), UacMotion.standard(), label = "xrayFlowState")
     val shape = RoundedCornerShape(12.dp)
     val skipped = stage.state == XrayFlowState.SKIPPED
     val pending = stage.state == XrayFlowState.PENDING
+    val dim by animateFloatAsState(if (pending) 0.88f else 1f, UacMotion.standard(), label = "xrayFlowDim")
     Column(
         Modifier
             .fillMaxWidth()
-            .alpha(if (pending) 0.6f else 1f)
+            .alpha(dim)
+            .clip(shape)
             .background(Color(0xCC0F1E30), shape)
             .then(
                 if (skipped) {
@@ -390,11 +400,13 @@ private fun FlowNode(
                 Text(stage.id.title() + suffix, color = UacColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, fontFamily = font)
                 Text(
                     tech(stage.detail.takeIf { it.isNotBlank() } ?: stage.id.hint()),
-                    color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = UacColors.TextSecondary, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = font,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }
+            Spacer(Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
-                Text(stage.state.label(), color = color, fontSize = 10.5.sp, fontFamily = font)
+                Text(stage.state.label(), color = if (pending || skipped) FlowPendingText else color, fontSize = 10.5.sp, fontFamily = font)
                 val elapsed = formatMs(stage.elapsedMs(now))
                 if (elapsed.isNotEmpty()) Text(tech(elapsed), color = UacColors.TextPrimary, fontSize = 11.sp, fontFamily = font)
             }
@@ -407,7 +419,7 @@ private fun FlowNode(
             }
             Text(tech("$percent% · $phase"), color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        AnimatedVisibility(visible = expanded, enter = UacMotion.expandIn, exit = UacMotion.collapseOut) {
             Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 DetailRow(homeText("Status", "وضعیت"), stage.state.label())
                 if (stage.startedAt > 0L) DetailRow(homeText("Started", "شروع"), clock(stage.startedAt))

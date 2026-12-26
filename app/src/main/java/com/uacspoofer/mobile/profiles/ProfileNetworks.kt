@@ -10,6 +10,8 @@ object ProfileNetworks {
 
     fun normalize(raw: String): String = when (val value = raw.trim().lowercase()) {
         "splithttp" -> XHTTP
+        // The new name of the same transport in Xray.
+        "raw" -> "tcp"
         else -> value
     }
 

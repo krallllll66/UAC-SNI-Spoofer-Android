@@ -16,6 +16,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -107,6 +108,7 @@ import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.core.ConnectionState
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.platform.platformText
 import com.uacspoofer.mobile.profiles.PhoneImportQr
 import com.uacspoofer.mobile.profiles.PhoneImportServer
 import com.uacspoofer.mobile.profiles.ProfileLibrary
@@ -118,6 +120,8 @@ import com.uacspoofer.mobile.profiles.ProfileStore
 import com.uacspoofer.mobile.profiles.ProfileUriParser
 import com.uacspoofer.mobile.profiles.ProxyProfile
 import com.uacspoofer.mobile.profiles.ProxyProtocol
+import com.uacspoofer.mobile.platform.PlatformBackArrow
+import com.uacspoofer.mobile.platform.PlatformFullHeader
 import com.uacspoofer.mobile.ui.theme.UacColors
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -157,6 +161,7 @@ internal fun ConfigsScreen(
     val wideShell = LocalWideShell.current
     val store = remember(context) { ProfileStore(context) }
     var library by remember { mutableStateOf(store.snapshot()) }
+    LaunchedEffect(connectionState) { library = store.snapshot() }
     val latencyCache = remember(context) { ProfileLatencyCache(context) }
     var resolvedCountries by remember { mutableStateOf<Map<String, CountryMetadata>>(emptyMap()) }
     var editorVisible by rememberSaveable { mutableStateOf(false) }
@@ -261,10 +266,10 @@ internal fun ConfigsScreen(
         if (!selectionChanged && (connectionState != ConnectionState.CONNECTED || !activeChanged)) return
         if (selectionChanged) library = store.select(profile.id)
         if (connectionState == ConnectionState.CONNECTED && activeChanged) {
-            notify(if (isPersian) "در حال تغییر به ${profile.name}…" else "Switching to ${profile.name}...")
+            notify(if (isPersian) "در حال تغییر به ${ProxyProfile.displayName(profile.name, true)}…" else "Switching to ${ProxyProfile.displayName(profile.name, false)}...")
             onSwitchProfile()
         } else if (selectionChanged) {
-            notify(if (isPersian) "${profile.name} برای اتصال بعدی انتخاب شد" else "${profile.name} selected for the next connection")
+            notify(if (isPersian) "${ProxyProfile.displayName(profile.name, true)} برای اتصال بعدی انتخاب شد" else "${ProxyProfile.displayName(profile.name, false)} selected for the next connection")
         }
     }
 
@@ -370,21 +375,19 @@ internal fun ConfigsScreen(
         profileListState.scrollToItem(0)
     }
 
-    val baseTextStyle = LocalTextStyle.current
-    val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
-    CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
+    PageDirection {
     ToolPageBackground(accent = accent) {
         Box(Modifier.fillMaxSize()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(WindowInsets.safeDrawing.asPaddingValues()),
+                    .pageSafeDrawingPadding(),
             ) {
                 WideSplitColumn(
                     headerPadding = 16.dp,
                     header = {
                         Spacer(Modifier.height(8.dp))
-                        ConfigsTopBar(
+                        PageHeaderDirection { PlatformFullHeader(arrow = !selectionMode) { ConfigsTopBar(
                     count = library.customProfiles.size,
                     selectionMode = selectionMode,
                     selectedCount = markedIds.size,
@@ -403,7 +406,7 @@ internal fun ConfigsScreen(
                     onSelectAll = { markedIds = library.customProfiles.mapTo(linkedSetOf(), ProxyProfile::id) },
                     onExportSelected = ::exportMarkedProfiles,
                     onDeleteSelected = { if (markedIds.isNotEmpty()) bulkDeletePending = true },
-                )
+                ) } }
                     },
                 ) {
                 Spacer(Modifier.height(12.dp))
@@ -415,6 +418,14 @@ internal fun ConfigsScreen(
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 104.dp),
                 ) {
                     items(displayedProfiles, key = ProxyProfile::id) { profile ->
+                        // A profile that changes its place after sorting slides there.
+                        Box(
+                            Modifier.animateItem(
+                                fadeInSpec = UacMotion.standard(),
+                                placementSpec = UacMotion.standard(),
+                                fadeOutSpec = UacMotion.quick(),
+                            ),
+                        ) {
                         ProfileRow(
                             profile = profile,
                             country = resolvedCountries[profile.id] ?: profile.country,
@@ -444,6 +455,7 @@ internal fun ConfigsScreen(
                             }),
                             onDelete = if (profile.isBuiltIn) null else ({ deleteTarget = profile }),
                         )
+                        }
                     }
 
                     if (library.customProfiles.isEmpty()) {
@@ -462,7 +474,8 @@ internal fun ConfigsScreen(
                     editorVisible = true
                 },
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
+                    // The button stays at the bottom right in every language.
+                    .align(androidx.compose.ui.AbsoluteAlignment.BottomRight)
                     .padding(WindowInsets.safeDrawing.asPaddingValues())
                     .padding(20.dp),
                 containerColor = accent,
@@ -534,8 +547,8 @@ internal fun ConfigsScreen(
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             containerColor = Color(0xFF101C29),
-            title = { Text(homeText("Delete ${target.name}?", "کانفیگ ${target.name} حذف بشه؟"), color = Color.White) },
-            text = { Text(homeText("The profile will be removed from this device.", "این کانفیگ از دستگاه حذف می‌شه."), color = UacColors.TextSecondary) },
+            title = { PageDirection { Text(homeText("Delete ${target.name}?", "کانفیگ ${target.name} حذف بشه؟"), color = Color.White) } },
+            text = { PageDirection { Text(homeText("The profile will be removed from this device.", "این کانفیگ از دستگاه حذف می‌شه."), color = UacColors.TextSecondary) } },
             confirmButton = {
                 Button(
                     onClick = {
@@ -556,8 +569,8 @@ internal fun ConfigsScreen(
         AlertDialog(
             onDismissRequest = { bulkDeletePending = false },
             containerColor = Color(0xFF101C29),
-            title = { Text(homeText("Delete ${markedIds.size} profiles?", "${markedIds.size} کانفیگ حذف بشه؟"), color = Color.White) },
-            text = { Text(homeText("Selected profiles will be removed from this device.", "کانفیگ‌های انتخاب‌شده از دستگاه حذف می‌شن."), color = UacColors.TextSecondary) },
+            title = { PageDirection { Text(homeText("Delete ${markedIds.size} profiles?", "${markedIds.size} کانفیگ حذف بشه؟"), color = Color.White) } },
+            text = { PageDirection { Text(homeText("Selected profiles will be removed from this device.", "کانفیگ‌های انتخاب‌شده از دستگاه حذف می‌شن."), color = UacColors.TextSecondary) } },
             confirmButton = {
                 Button(
                     onClick = {
@@ -583,8 +596,8 @@ internal fun ConfigsScreen(
             onFailed = {
                 phoneImportVisible = false
                 notify(
-                    if (isPersian) "وای‌فای محلی پیدا نشد. موبایل و این دستگاه باید روی یک شبکه باشند."
-                    else "No local Wi-Fi address. Phone and this device must share the same network.",
+                    if (isPersian) platformText("وای‌فای محلی پیدا نشد. موبایل و این دستگاه باید روی یک شبکه باشند.")
+                    else platformText("No local Wi-Fi address. Phone and this device must share the same network."),
                 )
             },
         )
@@ -630,11 +643,12 @@ private fun ConfigsTopBar(
                 tint = Color.White,
             )
         }
+        if (!selectionMode) PlatformBackArrow()
         Column(Modifier.weight(1f)) {
-            Text(
+            OneLineTitle(
                 if (selectionMode) homeText("$selectedCount selected", "$selectedCount انتخاب‌شده") else homeText("Configs", "کانفیگ‌ها"),
                 color = Color.White,
-                fontSize = 22.sp,
+                fontSp = 22f,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = if (isPersian) TextAlign.Right else TextAlign.Start,
                 style = LocalTextStyle.current.copy(
@@ -793,6 +807,7 @@ private fun ProfileRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize(UacMotion.size)
             .background(
                 if (selected) accent.copy(alpha = 0.075f) else Color(0xC9101C29),
                 RoundedCornerShape(16.dp),
@@ -818,7 +833,7 @@ private fun ProfileRow(
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    profile.name,
+                    ProxyProfile.displayName(profile.name, LocalHomePersian.current),
                     modifier = Modifier.weight(1f, fill = false),
                     color = Color.White,
                     fontSize = 14.sp,
@@ -1032,6 +1047,7 @@ private fun ProfileEditorSheet(
             Box(Modifier.padding(top = 10.dp).size(width = 38.dp, height = 4.dp).background(Color.White.copy(alpha = 0.24f), CircleShape))
         },
     ) {
+        PageDirection {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1091,7 +1107,7 @@ private fun ProfileEditorSheet(
                 },
                 placeholder = { Text("vless://…  trojan://…  vmess://…") },
                 colors = toolTextFieldColors(accent),
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp),
+                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, textDirection = TextDirection.Ltr),
                 isError = error != null,
                 supportingText = error?.let { message ->
                     { Text(if (LocalHomePersian.current) localizedConfigError(message) else message, color = Color(0xFFFF7A88)) }
@@ -1118,6 +1134,7 @@ private fun ProfileEditorSheet(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
+        }
         }
     }
 }
@@ -1153,9 +1170,10 @@ private fun PhoneImportQrDialog(
         onDismissRequest = onDismiss,
         containerColor = Color(0xFF101C29),
         title = {
-            Text(homeText("Add configs from phone", "افزودن کانفیگ با موبایل"), color = Color.White)
+            PageDirection { Text(homeText("Add configs from phone", "افزودن کانفیگ با موبایل"), color = Color.White) }
         },
         text = {
+            PageDirection {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     homeText(
@@ -1184,6 +1202,7 @@ private fun PhoneImportQrDialog(
                         fontSize = 12.sp,
                     )
                 }
+            }
             }
         },
         confirmButton = {

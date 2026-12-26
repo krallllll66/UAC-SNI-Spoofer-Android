@@ -40,7 +40,6 @@ internal interface CometMaskRasterizer : AutoCloseable {
     override fun close() = Unit
 }
 
-/** One in-flight job, one replaceable request, and bounded CPU-only output storage. */
 internal class CometMaskWorker(
     private val onReady: (CometMaskWorker) -> Unit = {},
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { task ->
@@ -81,7 +80,6 @@ internal class CometMaskWorker(
         ready.also { ready = null }
     }
 
-    // UI returns storage only after its synchronous pixel copy is complete.
     fun release(pixels: CometMaskPixels) {
         val start = synchronized(lock) {
             if (closed || failed) return
@@ -178,14 +176,11 @@ internal class CometMaskWorker(
             free.clear()
             used
         }
-        // Cleanup runs after any native blur already in progress; UI never joins it.
         if (cleanup) {
             try {
                 executor.execute(::disposeRasterizer)
             } catch (_: Exception) {
-                // The executor may already be shut down after a scheduling failure.
             } catch (_: OutOfMemoryError) {
-                // Shutdown still happens if the cleanup task cannot be allocated.
             }
         }
         executor.shutdown()

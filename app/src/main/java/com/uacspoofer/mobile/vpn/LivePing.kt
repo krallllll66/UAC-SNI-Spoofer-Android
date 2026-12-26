@@ -7,24 +7,15 @@ import com.uacspoofer.mobile.engine.pow.PowCoreConfig
 import com.uacspoofer.mobile.engine.pow.PowLiveExit
 import com.uacspoofer.mobile.engine.pow.PowUiProbeGate
 import com.uacspoofer.mobile.engine.tor.TorEngineStore
+import com.uacspoofer.mobile.platform.ChipProbe
+import com.uacspoofer.mobile.platform.LocalPorts
 import com.uacspoofer.mobile.settings.AdvancedSettingsStore
 import com.uacspoofer.mobile.settings.CONNECTION_MODE_PROXY
 import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.Socket
-import java.net.URL
 import kotlinx.coroutines.delay
 
-/**
- * Latency probes.
- *
- * The home chip uses HTTPS `generate_204` through the local SOCKS proxy so the
- * number matches a typical browser-style fetch. The first TLS handshake is
- * discarded so the chip does not publish the cold sample. Config delay tests
- * keep the SOCKS5 HTTP/80 path in [measure].
- */
 internal object LivePing {
     const val INTERVAL_MS = 5_000L
     const val SETTLE_MS = 1_200L
@@ -62,8 +53,8 @@ internal object LivePing {
         val proxy = advanced.connectionMode == CONNECTION_MODE_PROXY
         return when {
             engine.isPow -> "127.0.0.1" to if (proxy) advanced.socksPort else PowLiveExit.tunSocksPort()
-            engine.isTor -> "127.0.0.1" to TorEngineStore.get(context).snapshot().socksPort
-            else -> advanced.socksAddress.ifBlank { "127.0.0.1" } to advanced.socksPort
+            engine.isTor -> "127.0.0.1" to LocalPorts.of(TorEngineStore.get(context).snapshot().socksPort)
+            else -> advanced.socksAddress.ifBlank { "127.0.0.1" } to LocalPorts.of(advanced.socksPort)
         }
     }
 
@@ -82,8 +73,7 @@ internal object LivePing {
 
     fun measureChip(socksHost: String, socksPort: Int, timeoutMs: Int): Long? {
         for (url in CHIP_URLS) {
-            measureChipUrl(url, socksHost, socksPort, timeoutMs) ?: continue
-            measureChipUrl(url, socksHost, socksPort, timeoutMs)?.let { return it }
+            ChipProbe.measure(url, socksHost, socksPort, timeoutMs)?.let { return it }
         }
         return null
     }
@@ -100,28 +90,6 @@ internal object LivePing {
         if (parts.size != 4) return false
         return parts.all { part -> part.toIntOrNull()?.let { it in 0..255 } == true }
     }
-
-    private fun measureChipUrl(
-        url: String,
-        socksHost: String,
-        socksPort: Int,
-        timeoutMs: Int,
-    ): Long? = runCatching {
-        val started = System.nanoTime()
-        val connection = URL(url).openConnection(
-            Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)),
-        ) as HttpURLConnection
-        try {
-            connection.connectTimeout = timeoutMs
-            connection.readTimeout = timeoutMs
-            connection.requestMethod = "GET"
-            connection.instanceFollowRedirects = false
-            check(connection.responseCode in 200..399) { "HTTP ${connection.responseCode}" }
-            ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-        } finally {
-            connection.disconnect()
-        }
-    }.getOrNull()
 
     private fun measureOne(
         target: Target,

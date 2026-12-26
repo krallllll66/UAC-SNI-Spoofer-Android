@@ -3,7 +3,6 @@ package com.uacspoofer.mobile.engine.tor
 import android.content.Context
 import org.json.JSONObject
 
-/** Per-network (operator + transport fingerprint) memory of each WebTunnel bridge. */
 data class TorBridgeScore(
     val success: Int = 0,
     val fail: Int = 0,
@@ -11,13 +10,11 @@ data class TorBridgeScore(
     val latencyMs: Int = 0,
     val lastSeen: Long = 0L,
     val lastFail: Long = 0L,
-    /** Measured download speed through this bridge, KB/s (0 = unknown). */
     val throughputKbps: Int = 0,
 ) {
     fun coolingDown(now: Long): Boolean =
-        consecutiveFail >= COOLDOWN_AFTER && now - lastFail < COOLDOWN_MS
+        consecutiveFail >= COOLDOWN_AFTER && now - lastFail in 0 until COOLDOWN_MS
 
-    /** Higher is better. */
     fun rank(): Double {
         val latencyPenalty = if (latencyMs > 0) latencyMs / 1000.0 else 1.5
         val speedBonus = (throughputKbps / 100.0).coerceAtMost(5.0)
@@ -31,7 +28,6 @@ data class TorBridgeScore(
 }
 
 internal object TorBridgeRanking {
-    /** Scored order: healthy by rank, then unknown (keep input order), cooled-down last. */
     fun order(
         bridges: List<WebTunnelBridge>,
         scores: Map<String, TorBridgeScore>,
@@ -46,7 +42,22 @@ internal object TorBridgeRanking {
         return (known + unknown + cooling).map { it.value }
     }
 
-    fun key(bridge: WebTunnelBridge): String = bridge.url.lowercase()
+    fun key(bridge: WebTunnelBridge): String =
+        if (bridge.kind == TorTransport.WEBTUNNEL) bridge.url.lowercase() else "${bridge.transport}:${bridge.endpoint}"
+}
+
+internal object TorBridgeDedupe {
+    private fun endpoint(bridge: WebTunnelBridge) = "${bridge.address}:${bridge.port}"
+
+    fun apply(pool: List<WebTunnelBridge>, fresh: List<WebTunnelBridge>): List<WebTunnelBridge> {
+        val newest = fresh.filter { it.fingerprint.isNotBlank() }.associateBy(::endpoint)
+        return pool
+            .filter { bridge ->
+                val known = newest[endpoint(bridge)] ?: return@filter true
+                bridge.kind != known.kind || bridge.fingerprint.equals(known.fingerprint, ignoreCase = true)
+            }
+            .distinctBy { if (it.kind == TorTransport.SNOWFLAKE) it.raw else endpoint(it) }
+    }
 }
 
 class TorBridgeScoreStore(context: Context) {
@@ -100,6 +111,18 @@ class TorBridgeScoreStore(context: Context) {
             val k = TorBridgeRanking.key(bridge)
             val old = map[k] ?: TorBridgeScore()
             map[k] = old.copy(fail = old.fail + 1, consecutiveFail = old.consecutiveFail + 1, lastFail = now)
+        }
+    }
+
+    fun recordDead(networkKey: String, bridges: List<WebTunnelBridge>) = update(networkKey) { map, now ->
+        bridges.forEach { bridge ->
+            val k = TorBridgeRanking.key(bridge)
+            val old = map[k] ?: TorBridgeScore()
+            map[k] = old.copy(
+                fail = old.fail + 1,
+                consecutiveFail = maxOf(old.consecutiveFail + 1, TorBridgeScore.COOLDOWN_AFTER),
+                lastFail = now,
+            )
         }
     }
 

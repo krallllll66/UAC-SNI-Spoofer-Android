@@ -58,7 +58,6 @@ static void check_packet_backpressure(Zeptun *tun, const int fd[2]) {
     const uint64_t total = 25 + 32 + 192;
     send_dns_burst(fd[1], 192);
     stats = await_dns_answers(tun, total);
-    // The fresh burst fills the 128-slot queue. Stop while accepted writes are still pending.
     assert(stats.tx_dropped > 0);
     assert(stats.tx_packets + stats.tx_dropped < total);
     assert(total - stats.tx_packets - stats.tx_dropped <= 128);

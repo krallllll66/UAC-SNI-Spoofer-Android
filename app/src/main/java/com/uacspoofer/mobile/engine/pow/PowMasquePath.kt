@@ -2,6 +2,7 @@ package com.uacspoofer.mobile.engine.pow
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -35,8 +36,21 @@ internal class PowMasquePath {
         while (true) {
             val lease = current.filterNotNull().first()
             if (verify() && isCurrent(lease)) return lease
-            // Readiness and the local listener can become visible in either order.
             delay(100)
+        }
+    }
+
+    private suspend fun awaitVerifiedWhile(coreAlive: () -> Boolean, verify: () -> Boolean): Lease? = coroutineScope {
+        val lease = async { awaitVerified(verify) }
+        val ended = async { while (coreAlive()) delay(250) }
+        try {
+            select {
+                lease.onAwait { it }
+                ended.onAwait { null }
+            }
+        } finally {
+            lease.cancel()
+            ended.cancel()
         }
     }
 
@@ -45,15 +59,16 @@ internal class PowMasquePath {
         peerStartupMs: Long,
         nowMs: () -> Long,
         peerSelectedAtMs: () -> Long?,
+        coreAlive: () -> Boolean = { true },
         verify: () -> Boolean,
     ): Lease? {
         val scanDeadline = nowMs() + scanMs
-        withTimeoutOrNull(scanMs) { awaitVerified(verify) }?.let { return it }
+        withTimeoutOrNull(scanMs) { awaitVerifiedWhile(coreAlive, verify) }?.let { return it }
+        if (!coreAlive()) return null
 
         val selected = peerSelectedAtMs() ?: return null
         if (selected > scanDeadline) return null
-        // Reserve setup time for the peer already selected when the scan budget ran out.
-        while (peerSelectedAtMs() == selected) {
+        while (peerSelectedAtMs() == selected && coreAlive()) {
             val remaining = powOuterStartupRemainingMs(nowMs(), scanDeadline, selected, peerStartupMs)
             if (remaining == 0L) return null
             val lease = current.value

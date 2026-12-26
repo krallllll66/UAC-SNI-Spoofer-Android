@@ -16,7 +16,11 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -82,7 +86,6 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DashboardCustomize
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Menu
@@ -107,13 +110,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -125,6 +133,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -159,6 +168,9 @@ import com.uacspoofer.mobile.location.GpsSpoofRuntime
 import com.uacspoofer.mobile.location.GpsSpoofStore
 import com.uacspoofer.mobile.location.GpsSpoofTarget
 import com.uacspoofer.mobile.logging.CrashReportStore
+import com.uacspoofer.mobile.platform.PlatformBackArrow
+import com.uacspoofer.mobile.platform.PlatformConnectionRows
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.profiles.ProfileStore
 import com.uacspoofer.mobile.settings.AdvancedSettingsStore
 import com.uacspoofer.mobile.settings.TunBackend
@@ -166,6 +178,7 @@ import com.uacspoofer.mobile.settings.TunBackendStore
 import com.uacspoofer.mobile.settings.CONNECTION_MODE_PROXY
 import com.uacspoofer.mobile.settings.CONNECTION_MODE_TUNNEL
 import com.uacspoofer.mobile.settings.LanShareMode
+import com.uacspoofer.mobile.settings.NetworkGuardSettings
 import com.uacspoofer.mobile.settings.NetworkGuardStore
 import com.uacspoofer.mobile.ui.theme.UacColors
 import com.uacspoofer.mobile.vpn.AutoConnectCoordinator
@@ -179,6 +192,27 @@ import com.uacspoofer.mobile.vpn.UacQuickSettingsTileService
 private val SettingsGroupShape = RoundedCornerShape(20.dp)
 private val SettingsGroupColor get() = UacColors.SettingsSurface
 private val SettingsRowTextInset = 58.dp
+private val SettingsRowPressShape = RoundedCornerShape(12.dp)
+
+private val LocalSettingsAdvancedStore = staticCompositionLocalOf<AdvancedSettingsStore?> { null }
+
+@Composable
+private fun settingsAdvancedStore(): AdvancedSettingsStore {
+    val context = LocalContext.current
+    return LocalSettingsAdvancedStore.current ?: remember(context) { AdvancedSettingsStore(context) }
+}
+
+@Composable
+private fun settingsProxyMode(): Boolean {
+    val state = settingsAdvancedStore().state.collectAsStateWithLifecycle()
+    return remember(state) { derivedStateOf { state.value.connectionMode == CONNECTION_MODE_PROXY } }.value
+}
+
+@Composable
+private fun <T> guardSetting(store: NetworkGuardStore, pick: (NetworkGuardSettings) -> T): T {
+    val state = store.settings.collectAsStateWithLifecycle()
+    return remember(state) { derivedStateOf { pick(state.value) } }.value
+}
 
 private enum class SettingsSection(val icon: ImageVector) {
     APPEARANCE(Icons.Outlined.Palette),
@@ -201,6 +235,8 @@ internal fun SettingsScreen(
     val listState = rememberLazyListState()
     val end = if (LocalHomePersian.current) -1 else 1
     BackHandler(enabled = domainsOpen) { domainsOpen = false }
+    val parked = LocalPageParked.current
+    LaunchedEffect(parked) { if (parked) domainsOpen = false }
 
     AnimatedContent(
         targetState = domainsOpen,
@@ -262,13 +298,59 @@ private fun GeneralSettingsContent(
     val diagnosticsOpen = remember { mutableStateOf(false) }
     val secretTaps = remember { mutableIntStateOf(0) }
     val lastSecretTapAt = remember { mutableLongStateOf(0L) }
+    val advancedStore = remember(context) { AdvancedSettingsStore(context) }
+    val scrolledSection = remember(listState) {
+        derivedStateOf {
+            settingsSectionIndex(
+                firstVisibleItem = listState.firstVisibleItemIndex,
+                canScrollBackward = listState.canScrollBackward,
+                canScrollForward = listState.canScrollForward,
+                sectionCount = SettingsSection.entries.size,
+            )
+        }
+    }
+    val tappedSection = remember { mutableStateOf<Int?>(null) }
+    val tapSettledAt = remember { mutableStateOf<Int?>(null) }
+    val tapCount = remember { intArrayOf(0) }
+    val markedSection = remember(scrolledSection) {
+        derivedStateOf {
+            settingsMarkedSection(tappedSection.value, tapSettledAt.value, scrolledSection.value)
+        }
+    }
+    LaunchedEffect(scrolledSection) {
+        snapshotFlow { settingsTapIsOver(tappedSection.value, tapSettledAt.value, scrolledSection.value) }
+            .collect { over ->
+                if (over) {
+                    tappedSection.value = null
+                    tapSettledAt.value = null
+                }
+            }
+    }
+    val onSectionClick: (SettingsSection) -> Unit = remember(listState, scope, scrolledSection) {
+        { section: SettingsSection ->
+            val tap = ++tapCount[0]
+            tappedSection.value = section.ordinal
+            tapSettledAt.value = null
+            scope.launch {
+                try {
+                    listState.animateScrollToItem(section.ordinal)
+                } finally {
+                    if (tapCount[0] == tap) tapSettledAt.value = scrolledSection.value
+                }
+            }
+            Unit
+        }
+    }
 
     if (diagnosticsOpen.value) {
         RuntimeDiagnosticsScreen(onClose = { diagnosticsOpen.value = false })
         return
     }
 
-    CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
+    CompositionLocalProvider(
+        LocalLayoutDirection provides layoutDirection,
+        LocalSettingsAdvancedStore provides advancedStore,
+    ) {
         ToolPageScaffold(
             accent = accent,
             verticalSpacing = 22.dp,
@@ -277,9 +359,8 @@ private fun GeneralSettingsContent(
             header = {
                 SettingsPageHeader(
                     onMenuClick = onMenuClick,
-                    onSectionClick = { section ->
-                        scope.launch { listState.animateScrollToItem(section.ordinal) }
-                    },
+                    markedSection = markedSection,
+                    onSectionClick = onSectionClick,
                 )
             },
         ) {
@@ -291,7 +372,8 @@ private fun GeneralSettingsContent(
             item(key = SettingsSection.CONNECTION) {
                 SettingsGroup(homeText("Connection and network", "اتصال و شبکه")) {
                     ConnectionModeSettingsRow(showDivider = true)
-                    TunBackendSettingsRow()
+                    PlatformConnectionRows()
+                    if (PlatformFeatures.TUN_INTERFACE) TunBackendSettingsRow()
                     if (engineMode.isPow) {
                         SettingsNavRow(
                             icon = Icons.Outlined.Hub,
@@ -343,7 +425,7 @@ private fun GeneralSettingsContent(
                     }
                     AutoConnectSettingsRow(showDivider = true)
                     LanShareSettingsRow(showDivider = true)
-                    QuicBlockSettingsRow(showDivider = true)
+                    if (PlatformFeatures.PACKET_FILTER) QuicBlockSettingsRow(showDivider = true)
                     IranDirectSettingsRow(showDivider = true)
                     ManualDirectDomainsSettingsRow(showDivider = true, onClick = onDomainsClick)
                     TrafficUsageSettingsRow(showDivider = false)
@@ -352,17 +434,19 @@ private fun GeneralSettingsContent(
             item(key = SettingsSection.PRIVACY) {
                 SettingsGroup(homeText("Privacy and security", "امنیت و حریم خصوصی")) {
                     KillSwitchSettingsRow(showDivider = true)
-                    GpsSpoofSettingsRow(showDivider = true)
-                    DnsSinkholeSettingsRow(showDivider = true)
-                    WebRtcBlockSettingsRow(showDivider = true)
-                    Ipv6BlockSettingsRow(showDivider = false)
+                    if (PlatformFeatures.GPS_LOCATION) GpsSpoofSettingsRow(showDivider = true)
+                    DnsSinkholeSettingsRow(showDivider = PlatformFeatures.PACKET_FILTER)
+                    if (PlatformFeatures.PACKET_FILTER) WebRtcBlockSettingsRow(showDivider = true)
+                    if (PlatformFeatures.PACKET_FILTER) Ipv6BlockSettingsRow(showDivider = false)
                 }
             }
             item(key = SettingsSection.TOOLS) {
                 SettingsGroup(homeText("Tools and maintenance", "ابزارها و نگهداری")) {
-                    SettingsBackupRows(isPersian = isPersian)
-                    CrashReportSettingsRow(showDivider = true)
-                    QuickSettingsTileRow(
+                    Column(Modifier.fillMaxWidth().animateContentSize(UacMotion.size)) {
+                        SettingsBackupRows(isPersian = isPersian)
+                    }
+                    CrashReportSettingsRow(showDivider = PlatformFeatures.HOME_SCREEN_EXTRAS)
+                    if (PlatformFeatures.HOME_SCREEN_EXTRAS) QuickSettingsTileRow(
                         notice = tileNotice,
                         onAdd = {
                             requestQuickSettingsTile(context) { result ->
@@ -407,6 +491,7 @@ private fun GeneralSettingsContent(
 @Composable
 private fun SettingsPageHeader(
     onMenuClick: () -> Unit,
+    markedSection: State<Int>,
     onSectionClick: (SettingsSection) -> Unit,
 ) {
     val shape = RoundedCornerShape(16.dp)
@@ -424,6 +509,7 @@ private fun SettingsPageHeader(
                     fontWeight = FontWeight.Bold,
                     lineHeight = 35.sp,
                 )
+                PlatformBackArrow(Modifier.padding(end = 12.dp))
                 IconButton(
                     onClick = onMenuClick,
                     modifier = Modifier
@@ -449,32 +535,51 @@ private fun SettingsPageHeader(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 for (section in SettingsSection.entries) {
-                    Column(
-                        modifier = Modifier.weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable(role = Role.Button) { onSectionClick(section) }
-                            .padding(vertical = 7.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Icon(section.icon, null, tint = UacColors.DisconnectedBlue, modifier = Modifier.size(18.dp))
-                        Text(
-                            when (section) {
-                                SettingsSection.APPEARANCE -> homeText("Appearance", "ظاهر")
-                                SettingsSection.CONNECTION -> homeText("Connection", "اتصال")
-                                SettingsSection.PRIVACY -> homeText("Security", "امنیت")
-                                SettingsSection.TOOLS -> homeText("Tools", "ابزارها")
-                            },
-                            color = UacColors.TextPrimary,
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                    SettingsSectionTab(section, markedSection, onSectionClick, Modifier.weight(1f))
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsSectionTab(
+    section: SettingsSection,
+    markedSection: State<Int>,
+    onClick: (SettingsSection) -> Unit,
+    modifier: Modifier,
+) {
+    val marked = markedSection.value == section.ordinal
+    val fill by animateColorAsState(
+        targetValue = UacColors.DisconnectedBlue.copy(alpha = if (marked) 0.12f else 0f),
+        animationSpec = UacMotion.quick(),
+        label = "settings-tab",
+    )
+    Column(
+        modifier = modifier
+            .clip(SettingsRowPressShape)
+            .background(fill)
+            .clickable(role = Role.Button) { onClick(section) }
+            .semantics { selected = marked }
+            .defaultMinSize(minHeight = 48.dp)
+            .padding(vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+    ) {
+        Icon(section.icon, null, tint = UacColors.DisconnectedBlue, modifier = Modifier.size(18.dp))
+        Text(
+            when (section) {
+                SettingsSection.APPEARANCE -> homeText("Appearance", "ظاهر")
+                SettingsSection.CONNECTION -> homeText("Connection", "اتصال")
+                SettingsSection.PRIVACY -> homeText("Security", "امنیت")
+                SettingsSection.TOOLS -> homeText("Tools", "ابزارها")
+            },
+            color = UacColors.TextPrimary,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 
@@ -537,8 +642,7 @@ private fun TunBackendSettingsRow() {
 
 @Composable
 private fun ConnectionModeSettingsRow(showDivider: Boolean) {
-    val context = LocalContext.current
-    val store = remember(context) { AdvancedSettingsStore(context) }
+    val store = settingsAdvancedStore()
     val advanced by store.state.collectAsStateWithLifecycle()
     val proxy = advanced.connectionMode == CONNECTION_MODE_PROXY
     var open by remember { mutableStateOf(false) }
@@ -570,9 +674,11 @@ private fun ConnectionModeSettingsRow(showDivider: Boolean) {
             showDivider = false,
             onClick = { open = true },
         )
-        if (proxy) {
+        AnimatedVisibility(visible = proxy, enter = UacMotion.expandIn, exit = UacMotion.collapseOut) {
             Column(
-                modifier = Modifier.padding(start = SettingsRowTextInset, end = 14.dp, bottom = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = SettingsRowTextInset, end = 14.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
@@ -667,28 +773,35 @@ private fun SocksPortField(value: Int, onValid: (Int) -> Unit) {
 private fun KillSwitchSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
+    val killSwitch = guardSetting(store) { it.killSwitch }
     val blocking by NetworkGuardStore.blocking.collectAsStateWithLifecycle()
-    val connection by ConnectionStateStore.state.collectAsStateWithLifecycle()
-    val advancedStore = remember(context) { AdvancedSettingsStore(context) }
-    val advanced by advancedStore.state.collectAsStateWithLifecycle()
-    val proxyMode = advanced.connectionMode == CONNECTION_MODE_PROXY
+    val connectionState = ConnectionStateStore.state.collectAsStateWithLifecycle()
+    val connected by remember(connectionState) {
+        derivedStateOf { connectionState.value == ConnectionState.CONNECTED }
+    }
+    val proxyMode = settingsProxyMode()
+    val onCheckedChange = remember(store, context) {
+        { checked: Boolean ->
+            store.setKillSwitch(checked)
+            VpnController.applyNetworkGuard(context)
+        }
+    }
     val summary = when {
         proxyMode -> homeText("Tunnel mode only", "فقط حالت تونل")
         blocking -> homeText("Internet access blocked", "دسترسی به اینترنت مسدود است")
-        settings.killSwitch && connection == ConnectionState.CONNECTED ->
+        killSwitch && connected ->
             homeText("Armed", "فعال")
-        settings.killSwitch -> homeText("On", "روشن")
+        killSwitch -> homeText("On", "روشن")
         else -> homeText("Off", "خاموش")
     }
     SettingsToggleRow(
         icon = Icons.Outlined.Block,
         title = homeText("Kill switch", "کلید قطع اضطراری"),
         summary = summary,
-        enabled = settings.killSwitch,
+        enabled = killSwitch,
         summaryColor = when {
             blocking -> UacColors.DisconnectingAmber
-            settings.killSwitch -> UacColors.ConnectedGreen
+            killSwitch -> UacColors.ConnectedGreen
             else -> UacColors.TextSecondary
         },
         help = homeText(
@@ -696,10 +809,7 @@ private fun KillSwitchSettingsRow(showDivider: Boolean) {
             "اگر VPN قطع شود، دسترسی برنامه‌ها به اینترنت بسته می‌شود. برای برقراری دسترسی، VPN را دوباره وصل کنید یا این گزینه را خاموش کنید. فقط در حالت تونل فعال است.",
         ),
         showDivider = showDivider,
-        onCheckedChange = { checked ->
-            store.setKillSwitch(checked)
-            VpnController.applyNetworkGuard(context)
-        },
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -707,24 +817,27 @@ private fun KillSwitchSettingsRow(showDivider: Boolean) {
 private fun AutoConnectSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
-    SettingsToggleRow(
-        icon = Icons.Outlined.Bolt,
-        title = homeText("Auto connect", "اتصال خودکار"),
-        summary = if (settings.autoConnect) homeText("On", "روشن") else homeText("Off", "خاموش"),
-        enabled = settings.autoConnect,
-        help = homeText(
-            "Connects after reboot and when the app opens, if VPN permission is already granted.",
-            "اگر مجوز VPN را داده باشید، پس از روشن شدن دستگاه یا باز کردن برنامه، اتصال به‌طور خودکار برقرار می‌شود.",
-        ),
-        showDivider = showDivider,
-        onCheckedChange = { checked ->
+    val autoConnect = guardSetting(store) { it.autoConnect }
+    val onCheckedChange = remember(store, context) {
+        { checked: Boolean ->
             store.setAutoConnect(checked)
             if (checked) {
                 AutoConnectCoordinator.ensureWatching(context)
                 AutoConnectCoordinator.tryStart(context, AutoConnectOrigin.SETTING)
             }
-        },
+        }
+    }
+    SettingsToggleRow(
+        icon = Icons.Outlined.Bolt,
+        title = homeText("Auto connect", "اتصال خودکار"),
+        summary = if (autoConnect) homeText("On", "روشن") else homeText("Off", "خاموش"),
+        enabled = autoConnect,
+        help = homeText(
+            "Connects after reboot and when the app opens, if VPN permission is already granted.",
+            "اگر مجوز VPN را داده باشید، پس از روشن شدن دستگاه یا باز کردن برنامه، اتصال به‌طور خودکار برقرار می‌شود.",
+        ),
+        showDivider = showDivider,
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -864,14 +977,15 @@ private fun IranDirectSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val isPersian = LocalHomePersian.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
+    val iranDirect = guardSetting(store) { it.iranDirect }
+    val onCheckedChange = remember(store) { { checked: Boolean -> store.setIranDirect(checked) } }
     val scope = rememberCoroutineScope()
     var statusText by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     fun pick(en: String, fa: String) = if (isPersian) fa else en
-    fun refreshStatus() {
-        val st = runCatching { GeoAssets.status(context) }.getOrNull()
+    suspend fun refreshStatus() {
+        val st = withContext(Dispatchers.IO) { runCatching { GeoAssets.status(context) }.getOrNull() }
         statusText = if (st == null) {
             pick("Not ready yet", "هنوز آماده نیست")
         } else {
@@ -893,8 +1007,8 @@ private fun IranDirectSettingsRow(showDivider: Boolean) {
     SettingsToggleRow(
         icon = Icons.AutoMirrored.Outlined.AltRoute,
         title = homeText("Direct access to Iranian sites", "دسترسی مستقیم به سایت‌های ایرانی"),
-        summary = if (settings.iranDirect) homeText("On", "روشن") else homeText("Off", "خاموش"),
-        enabled = settings.iranDirect,
+        summary = if (iranDirect) homeText("On", "روشن") else homeText("Off", "خاموش"),
+        enabled = iranDirect,
         help = homeText(
             "Traffic to Iranian sites uses your regular internet connection.",
             "ترافیک سایت‌های ایرانی از اتصال عادی اینترنت عبور می‌کند.",
@@ -964,9 +1078,7 @@ private fun IranDirectSettingsRow(showDivider: Boolean) {
             }
         },
         showDivider = showDivider,
-        onCheckedChange = { checked ->
-            store.setIranDirect(checked)
-        },
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -975,11 +1087,13 @@ private fun ManualDirectDomainsSettingsRow(showDivider: Boolean, onClick: () -> 
     val context = LocalContext.current
     val store = remember(context) { DirectDomainWhitelist.get(context) }
     val domains by store.domains.collectAsStateWithLifecycle()
+    val isPersian = LocalHomePersian.current
+    val count = directDomainsCount(domains.size)
     SettingsNavRow(
         icon = Icons.Outlined.Link,
         title = homeText("My direct domains", "دامنه‌های مستقیم من"),
-        summary = directDomainsCount(domains.size),
-        isPersian = LocalHomePersian.current,
+        summary = if (isPersian) settingsPersianDigits(count) else count,
+        isPersian = isPersian,
         showDivider = showDivider,
         onClick = onClick,
     )
@@ -989,29 +1103,30 @@ private fun ManualDirectDomainsSettingsRow(showDivider: Boolean, onClick: () -> 
 private fun QuicBlockSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
-    val advancedStore = remember(context) { AdvancedSettingsStore(context) }
-    val advanced by advancedStore.state.collectAsStateWithLifecycle()
-    val proxyMode = advanced.connectionMode == CONNECTION_MODE_PROXY
+    val quicBlock = guardSetting(store) { it.quicBlock }
+    val proxyMode = settingsProxyMode()
+    val onCheckedChange = remember(store, context) {
+        { checked: Boolean ->
+            store.setQuicBlock(checked)
+            VpnController.applyNetworkGuard(context)
+        }
+    }
     val summary = when {
         proxyMode -> homeText("Tunnel mode only", "فقط حالت تونل")
-        settings.quicBlock -> homeText("On", "روشن")
+        quicBlock -> homeText("On", "روشن")
         else -> homeText("Off", "خاموش")
     }
     SettingsToggleRow(
         icon = Icons.Outlined.Speed,
         title = homeText("Block QUIC", "مسدود کردن QUIC"),
         summary = summary,
-        enabled = settings.quicBlock,
+        enabled = quicBlock,
         help = homeText(
             "Blocks UDP 443 so apps like YouTube, Instagram, and browsers fall back to TCP. That often fixes slow or stuck video loading.",
             "ترافیک UDP روی پورت 443 مسدود می‌شود تا برنامه‌های سازگار به TCP برگردند. این گزینه ممکن است به رفع مشکل بارگذاری ویدیو کمک کند.",
         ),
         showDivider = showDivider,
-        onCheckedChange = { checked ->
-            store.setQuicBlock(checked)
-            VpnController.applyNetworkGuard(context)
-        },
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -1023,7 +1138,8 @@ private fun TrafficUsageSettingsRow(showDivider: Boolean) {
     SettingsToggleRow(
         icon = Icons.Outlined.Schedule,
         title = homeText("Traffic usage", "مصرف ترافیک"),
-        summary = homeText("$monthTotal this month", "مصرف این ماه $monthTotal"),
+        summary = homeText("$monthTotal this month", "مصرف این ماه ${homeLtr(monthTotal)}"),
+        softSummary = false,
         enabled = false,
         help = homeText(
             "VPN traffic on this phone. Session resets when you disconnect.",
@@ -1039,29 +1155,30 @@ private fun TrafficUsageSettingsRow(showDivider: Boolean) {
 private fun DnsSinkholeSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
-    val advancedStore = remember(context) { AdvancedSettingsStore(context) }
-    val advanced by advancedStore.state.collectAsStateWithLifecycle()
-    val proxyMode = advanced.connectionMode == CONNECTION_MODE_PROXY
+    val dnsSinkhole = guardSetting(store) { it.dnsSinkhole }
+    val proxyMode = settingsProxyMode()
+    val onCheckedChange = remember(store, context) {
+        { checked: Boolean ->
+            store.setDnsSinkhole(checked)
+            VpnController.applyNetworkGuard(context)
+        }
+    }
     val summary = when {
         proxyMode -> homeText("Tunnel mode only", "فقط حالت تونل")
-        settings.dnsSinkhole -> homeText("On", "روشن")
+        dnsSinkhole -> homeText("On", "روشن")
         else -> homeText("Off", "خاموش")
     }
     SettingsToggleRow(
         icon = Icons.Outlined.Dns,
         title = homeText("Block Trackers & Ads", "مسدودسازی ردیاب و تبلیغات"),
         summary = summary,
-        enabled = settings.dnsSinkhole,
+        enabled = dnsSinkhole,
         help = homeText(
             "DNS Sinkhole. Locally blocks known tracker domains to improve speed and privacy.",
             "درخواست‌های DNS برای دامنه‌های شناخته‌شدهٔ تبلیغاتی و ردیاب‌ها روی دستگاه مسدود می‌شوند.",
         ),
         showDivider = showDivider,
-        onCheckedChange = { checked ->
-            store.setDnsSinkhole(checked)
-            VpnController.applyNetworkGuard(context)
-        },
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -1069,29 +1186,30 @@ private fun DnsSinkholeSettingsRow(showDivider: Boolean) {
 private fun WebRtcBlockSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
-    val advancedStore = remember(context) { AdvancedSettingsStore(context) }
-    val advanced by advancedStore.state.collectAsStateWithLifecycle()
-    val proxyMode = advanced.connectionMode == CONNECTION_MODE_PROXY
+    val webRtcBlock = guardSetting(store) { it.webRtcBlock }
+    val proxyMode = settingsProxyMode()
+    val onCheckedChange = remember(store, context) {
+        { checked: Boolean ->
+            store.setWebRtcBlock(checked)
+            VpnController.applyNetworkGuard(context)
+        }
+    }
     val summary = when {
         proxyMode -> homeText("Tunnel mode only", "فقط حالت تونل")
-        settings.webRtcBlock -> homeText("On", "روشن")
+        webRtcBlock -> homeText("On", "روشن")
         else -> homeText("Off", "خاموش")
     }
     SettingsToggleRow(
         icon = Icons.Outlined.VideocamOff,
         title = homeText("Prevent WebRTC IP Leak", "جلوگیری از نشت IP در WebRTC"),
         summary = summary,
-        enabled = settings.webRtcBlock,
+        enabled = webRtcBlock,
         help = homeText(
             "Drops STUN/TURN packets so WebRTC cannot leak your real IP. May break in-browser voice/video calls such as Google Meet.",
             "با مسدود کردن بسته‌های STUN و TURN از افشای آدرس IP در WebRTC جلوگیری می‌کند. ممکن است تماس‌های تحت وب، مثل Google Meet، دچار اختلال شوند.",
         ),
         showDivider = showDivider,
-        onCheckedChange = { checked ->
-            store.setWebRtcBlock(checked)
-            VpnController.applyNetworkGuard(context)
-        },
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -1099,29 +1217,30 @@ private fun WebRtcBlockSettingsRow(showDivider: Boolean) {
 private fun Ipv6BlockSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { NetworkGuardStore.get(context) }
-    val settings by store.settings.collectAsStateWithLifecycle()
-    val advancedStore = remember(context) { AdvancedSettingsStore(context) }
-    val advanced by advancedStore.state.collectAsStateWithLifecycle()
-    val proxyMode = advanced.connectionMode == CONNECTION_MODE_PROXY
+    val ipv6Block = guardSetting(store) { it.ipv6Block }
+    val proxyMode = settingsProxyMode()
+    val onCheckedChange = remember(store, context) {
+        { checked: Boolean ->
+            store.setIpv6Block(checked)
+            VpnController.applyNetworkGuard(context)
+        }
+    }
     val summary = when {
         proxyMode -> homeText("Tunnel mode only", "فقط حالت تونل")
-        settings.ipv6Block -> homeText("On", "روشن")
+        ipv6Block -> homeText("On", "روشن")
         else -> homeText("Off", "خاموش")
     }
     SettingsToggleRow(
         icon = Icons.Outlined.PublicOff,
         title = homeText("Prevent IPv6 Leak", "جلوگیری از نشت IPv6"),
         summary = summary,
-        enabled = settings.ipv6Block,
+        enabled = ipv6Block,
         help = homeText(
             "Drops all IPv6 on the tunnel so your real IPv6 address cannot leak.",
             "ترافیک IPv6 در تونل مسدود می‌شود تا آدرس واقعی IPv6 دستگاه فاش نشود.",
         ),
         showDivider = showDivider,
-        onCheckedChange = { checked ->
-            store.setIpv6Block(checked)
-            VpnController.applyNetworkGuard(context)
-        },
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -1136,8 +1255,10 @@ private fun GpsSpoofSettingsRow(showDivider: Boolean) {
     val torSettings by remember(context) { TorEngineStore.get(context) }.settings.collectAsStateWithLifecycle()
     val powSettings by remember(context) { PowEngineStore.get(context) }.settings.collectAsStateWithLifecycle()
     val exitState by remember(context) { ExitIpInfoRepository.get(context) }.state.collectAsStateWithLifecycle()
-    val profileCountry = remember(engineMode, connection) {
-        ProfileStore(context).selectedProfile().country.countryCode
+    val profileCountry by produceState<String?>(initialValue = null, engineMode, connection) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { ProfileStore(context).selectedProfile().country.countryCode }.getOrNull()
+        }
     }
     val countryCode = GpsSpoofTarget.countryCode(
         engine = engineMode,
@@ -1190,6 +1311,7 @@ private fun GpsSpoofSettingsRow(showDivider: Boolean) {
                         .clip(RoundedCornerShape(10.dp))
                         .background(UacColors.DisconnectingAmber.copy(alpha = 0.10f))
                         .clickable { GpsSpoofRuntime.openDeveloperSettings(context) }
+                        .defaultMinSize(minHeight = 48.dp)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1478,8 +1600,7 @@ private fun SettingsGroup(
                 .fillMaxWidth()
                 .clip(SettingsGroupShape)
                 .background(SettingsGroupColor)
-                .border(1.dp, UacColors.Divider, SettingsGroupShape)
-                .animateContentSize(),
+                .border(1.dp, UacColors.Divider, SettingsGroupShape),
             content = content,
         )
     }
@@ -1496,13 +1617,24 @@ private fun SettingsToggleRow(
     extra: (@Composable () -> Unit)? = null,
     autoExpand: Boolean = false,
     summaryColor: Color? = null,
+    softSummary: Boolean = true,
     onCheckedChange: ((Boolean) -> Unit)? = null,
 ) {
     var expanded by rememberSaveable { mutableStateOf(autoExpand) }
     LaunchedEffect(autoExpand) {
         if (autoExpand) expanded = true
     }
-    val statusColor = summaryColor ?: if (enabled) UacColors.ConnectedGreen else UacColors.TextSecondary
+    val statusColor = animateColorAsState(
+        targetValue = summaryColor ?: if (enabled) UacColors.ConnectedGreen else UacColors.TextSecondary,
+        animationSpec = UacMotion.quick(),
+        label = "settings-status-colour",
+    )
+    // One arrow that turns in the time the row needs to open.
+    val arrowTurn = animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = UacMotion.standard(),
+        label = "settings-arrow",
+    )
     val detailsAction = if (expanded) homeText("Hide details", "بستن توضیحات") else homeText("Show details", "نمایش توضیحات")
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1515,7 +1647,7 @@ private fun SettingsToggleRow(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(SettingsRowPressShape)
                     .clickable(role = Role.Button, onClickLabel = detailsAction) { expanded = !expanded }
                     .defaultMinSize(minHeight = 60.dp)
                     .padding(start = 8.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
@@ -1531,14 +1663,17 @@ private fun SettingsToggleRow(
                         fontWeight = FontWeight.SemiBold,
                         lineHeight = 22.sp,
                     )
-                    Text(
-                        homeLatinDigits(summary),
-                        color = statusColor,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (softSummary) {
+                        Crossfade(
+                            targetState = summary,
+                            animationSpec = UacMotion.quick(),
+                            label = "settings-status",
+                        ) { text ->
+                            SettingsStatusLine(text, statusColor)
+                        }
+                    } else {
+                        SettingsStatusLine(summary, statusColor)
+                    }
                 }
                 Spacer(Modifier.size(4.dp))
                 Box(
@@ -1546,10 +1681,10 @@ private fun SettingsToggleRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        Icons.Outlined.ExpandMore,
                         contentDescription = null,
                         tint = UacColors.TextSecondary.copy(alpha = 0.72f),
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = arrowTurn.value },
                     )
                 }
             }
@@ -1568,9 +1703,12 @@ private fun SettingsToggleRow(
                 )
             }
         }
-        if (expanded) {
+        AnimatedVisibility(visible = expanded, enter = UacMotion.expandIn, exit = UacMotion.collapseOut) {
             Column(
-                modifier = Modifier.padding(start = SettingsRowTextInset, end = 14.dp, bottom = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(UacMotion.size)
+                    .padding(start = SettingsRowTextInset, end = 14.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
@@ -1588,6 +1726,18 @@ private fun SettingsToggleRow(
 }
 
 @Composable
+private fun SettingsStatusLine(text: String, color: State<Color>) {
+    Text(
+        homeLatinDigits(text),
+        color = color.value,
+        fontSize = 13.sp,
+        lineHeight = 19.sp,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
 internal fun SettingsNavRow(
     icon: ImageVector,
     title: String,
@@ -1601,9 +1751,11 @@ internal fun SettingsNavRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+                .clip(SettingsRowPressShape)
                 .clickable(role = Role.Button, onClick = onClick)
-                .defaultMinSize(minHeight = 66.dp)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .defaultMinSize(minHeight = 60.dp)
+                .padding(horizontal = 8.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SettingsRowIcon(icon, enabled = false)
@@ -1639,11 +1791,17 @@ private fun CrashReportSettingsRow(showDivider: Boolean) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var copied by remember { mutableStateOf(false) }
-    var hasReport by remember { mutableStateOf(CrashReportStore.hasReport(context)) }
+    var hasReport by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(context) {
+        hasReport = withContext(Dispatchers.IO) { CrashReportStore.hasReport(context) }
+    }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                hasReport = CrashReportStore.hasReport(context)
+                scope.launch {
+                    hasReport = withContext(Dispatchers.IO) { CrashReportStore.hasReport(context) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1660,15 +1818,17 @@ private fun CrashReportSettingsRow(showDivider: Boolean) {
         isPersian = LocalHomePersian.current,
         showDivider = showDivider,
         onClick = {
-            val payload = CrashReportStore.copyPayload(context)
-            if (payload.isNullOrBlank()) {
-                hasReport = false
-                copied = false
-            } else {
-                context.getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("UAC crash report", payload))
-                hasReport = true
-                copied = true
+            scope.launch {
+                val payload = withContext(Dispatchers.IO) { CrashReportStore.copyPayload(context) }
+                if (payload.isNullOrBlank()) {
+                    hasReport = false
+                    copied = false
+                } else {
+                    context.getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("UAC crash report", payload))
+                    hasReport = true
+                    copied = true
+                }
             }
         },
     )
@@ -1679,7 +1839,7 @@ private fun QuickSettingsTileRow(
     notice: String?,
     onAdd: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth().animateContentSize()) {
+    Column(modifier = Modifier.fillMaxWidth().animateContentSize(UacMotion.size)) {
         SettingsNavRow(
             icon = Icons.Outlined.DashboardCustomize,
             title = homeText("Add a Quick Settings button", "افزودن دکمه به تنظیمات سریع"),
@@ -1703,7 +1863,11 @@ private fun QuickSettingsTileRow(
 
 @Composable
 private fun SettingsRowIcon(icon: ImageVector, enabled: Boolean) {
-    val tint = if (enabled) UacColors.ConnectedGreen else UacColors.TextSecondary
+    val tint by animateColorAsState(
+        targetValue = if (enabled) UacColors.ConnectedGreen else UacColors.TextSecondary,
+        animationSpec = UacMotion.quick(),
+        label = "settings-row-icon",
+    )
     Box(
         modifier = Modifier
             .size(32.dp)

@@ -21,6 +21,7 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::error::{AetherError, Result};
@@ -46,20 +47,10 @@ fn app_queue() -> usize {
     crate::sysprofile::channel_capacity()
 }
 
-/// Packets smoltcp produced that are waiting for room in the outbound
-/// channel. Past this they are dropped (TCP retransmits them).
 fn tx_hold_cap() -> usize {
     (app_queue() * 2).max(256)
 }
 
-/// New TCP socket with congestion control on. Without it smoltcp sends a full
-/// peer window at once, overruns the tunnel queue and loses packets.
-///
-/// Reno, not Cubic: smoltcp 0.12's Cubic recomputes cwnd in `pre_transmit`
-/// every 100 ms from a curve in *bytes* (C = 0.4, w_max starting at 2 KB), so
-/// cwnd sits near one MSS for ~11 s after start or after any loss and then
-/// grows by a few hundred bytes per second. Reno does slow start, halves on
-/// retransmit timeout and grows by an MSS per ACK, which suits this path.
 fn new_tcp_socket(rx: usize, tx: usize) -> tcp::Socket<'static> {
     let rx_buf = tcp::SocketBuffer::new(vec![0u8; rx]);
     let tx_buf = tcp::SocketBuffer::new(vec![0u8; tx]);
@@ -67,6 +58,30 @@ fn new_tcp_socket(rx: usize, tx: usize) -> tcp::Socket<'static> {
     socket.set_nagle_enabled(false);
     socket.set_congestion_control(tcp::CongestionControl::Reno);
     socket
+}
+
+const TCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const TCP_ORPHAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+static LIVE_TCP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn live_tcp() -> usize {
+    LIVE_TCP.load(Ordering::Relaxed)
+}
+
+struct LiveTcp;
+
+impl LiveTcp {
+    fn new() -> Self {
+        LIVE_TCP.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for LiveTcp {
+    fn drop(&mut self) {
+        LIVE_TCP.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 const MAX_INGEST_PER_TICK: usize = 512;
@@ -163,9 +178,6 @@ pub enum Cmd {
         v4: Option<(Ipv4Addr, u8)>,
         v6: Option<(Ipv6Addr, u8)>,
     },
-    /// Enable transparent TCP accept mode.
-    /// When set, any incoming SYN to any destination is accepted,
-    /// and the accepted connection is sent via the channel.
     EnableAccept {
         accept_tx: mpsc::Sender<AcceptedTcp>,
     },
@@ -195,7 +207,6 @@ pub struct UploadChunk {
 
 impl UploadBudget {
     async fn send(&self, id: usize, data: Vec<u8>, channel: &mpsc::Sender<DataIn>) -> Result<()> {
-        // SOCKS normally supplies 16 KiB. Other callers can submit a longer HTTP head.
         let mut data = bytes::Bytes::from(data);
         while !data.is_empty() {
             let bytes = data.split_to(data.len().min(64 * 1024));
@@ -320,9 +331,14 @@ impl UdpSender {
 #[derive(Clone)]
 pub struct StackHandle {
     cmd_tx: mpsc::Sender<Cmd>,
+    arrived: Arc<AtomicU64>,
 }
 
 impl StackHandle {
+    pub fn arrived(&self) -> u64 {
+        self.arrived.load(Ordering::Relaxed)
+    }
+
     pub async fn open_tcp(&self, dst: SocketAddr) -> Result<TcpConn> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.cmd_tx
@@ -379,6 +395,8 @@ struct TcpState {
     pending: Vec<u8>,
     established: bool,
     half_closed: bool,
+    orphan_deadline: Option<Instant>,
+    _live: LiveTcp,
 }
 
 struct UdpState {
@@ -399,7 +417,6 @@ impl DownloadWait {
         self.waiting.entry(id).or_insert_with(|| {
             let sender = sender.clone();
             let (wait, abort) = abortable(async move {
-                // The stack is the only sender. Return capacity before it drains the socket.
                 drop(sender.reserve_owned().await);
                 id
             }.boxed());
@@ -585,9 +602,10 @@ pub fn spawn_with_ipv4_mtu(
         accept_tx: None,
     };
 
-    tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx));
+    let arrived = Arc::new(AtomicU64::new(0));
+    tokio::spawn(run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx, arrived.clone()));
 
-    Ok(StackHandle { cmd_tx })
+    Ok(StackHandle { cmd_tx, arrived })
 }
 
 fn alloc_port(p: &mut u16) -> u16 {
@@ -602,6 +620,7 @@ async fn run(
     mut data_in_rx: mpsc::Receiver<DataIn>,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    arrived: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut rx_total = 0u64;
     let mut tx_total = 0u64;
@@ -617,8 +636,6 @@ async fn run(
     loop {
         #[cfg(feature = "pow")]
         {
-            // The ingress arm is biased for packet throughput. Give app work a bounded
-            // turn before each ingress batch even when that arm is always ready.
             for _ in 0..MAX_COMMANDS_PER_TICK {
                 match cmd_rx.try_recv() {
                     Ok(cmd) => handle_cmd(&mut s, cmd),
@@ -640,7 +657,7 @@ async fn run(
             s.device.rx.clear();
             s.device.tx.clear();
         }
-        let tcp_busy = service_tcp(&mut s, &mut socket_ids);
+        let tcp_busy = service_tcp(&mut s, &mut socket_ids, now);
         let udp_busy = service_udp(&mut s, &mut socket_ids);
         let flush = flush_tx(&mut s, &outbound_tx, tx_hold_cap());
         tx_total = tx_total.saturating_add(flush.sent);
@@ -664,7 +681,6 @@ async fn run(
         if last_report.elapsed() >= std::time::Duration::from_millis(1000) {
             ffi::emit_traffic(tx_total, rx_total);
             if rx_total == 0 && tx_total == 0 {
-                // Diagnostic: log when no traffic flows (helps debug "Degraded" status)
                 let conns = s.tcp_conns.len() + s.udp_conns.len();
                 log::debug!("[netstack] no traffic: tcp+udp conns={conns}");
             }
@@ -687,10 +703,10 @@ async fn run(
         let delay = if !cfg!(feature = "pow") && (tcp_busy || udp_busy) {
             Some(BACKPRESSURE_RETRY)
         } else {
-            let polled = s
-                .iface
-                .poll_delay(Instant::now(), &s.sockets)
-                .map(|d| std::time::Duration::from_micros(d.total_micros()));
+            let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                s.iface.poll_delay(Instant::now(), &s.sockets)
+            }))
+            .map_or(Some(MAX_IDLE_TICK), |delay| delay.map(|d| std::time::Duration::from_micros(d.total_micros())));
 
             if s.tcp_conns.is_empty() && s.udp_conns.is_empty() {
                 polled
@@ -713,18 +729,8 @@ async fn run(
                 match maybe {
                     Some(pkt) => {
                         rx_total += pkt.len() as u64;
+                        arrived.fetch_add(1, Ordering::Relaxed);
 
-                        // Diagnostic: prove the TUN bridge is delivering packets.
-                        //
-                        // Goes to log::debug!, not ffi::record_log. record_log crosses
-                        // the JNI boundary, appends to a file and pushes onto the
-                        // in-app ring buffer, and this arm fires on *every* inbound
-                        // packet until 5KB has flowed — in the field log that was
-                        // ~25 lines in a single second at connect time, each one
-                        // waking the app process to write to storage while the
-                        // handshake is the only thing that should be running. The
-                        // information is worth keeping for a logcat session; it is
-                        // not worth a file write per packet on a phone battery.
                         if rx_total < 5000 {
                             let pkt_len = pkt.len();
                             let proto_str = if pkt_len > 9 {
@@ -733,14 +739,8 @@ async fn run(
                             log::debug!("[netstack] RX {pkt_len}B {proto_str} (total={rx_total})");
                         }
 
-                        // Transparent accept: intercept TCP SYN before feeding to netstack.
-                        // When accept mode is on, create a listening socket for the SYN's
-                        // destination, then feed the packet so smoltcp can accept it.
                         if s.accept_tx.is_some() && is_tcp_syn(&pkt) {
                             if let Some((dst_ip, dst_port, src_ip, src_port)) = parse_tcp_syn(&pkt) {
-                                // Create a listening socket for this destination
-                                // Transparent accept serves many short app
-                                // connections: normal buffers.
                                 let mut socket = new_tcp_socket(tcp_buf(), tcp_buf());
 
                                 let local_ep = IpEndpoint::new(to_ip_address(dst_ip), dst_port);
@@ -760,6 +760,8 @@ async fn run(
                                             pending: Vec::new(),
                                             established: false,
                                             half_closed: false,
+                                            orphan_deadline: None,
+                                            _live: LiveTcp::new(),
                                         },
                                     );
                                     log::debug!(
@@ -791,8 +793,6 @@ async fn run(
                 }
             }
 
-            // Packets are waiting for the tunnel: wake as soon as it has room
-            // instead of dropping them. Never blocks the other arms.
             permit = outbound_tx.reserve(), if !outbound_closed && !s.device.tx.is_empty() => {
                 match permit {
                     Ok(permit) => {
@@ -842,6 +842,7 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
         Cmd::OpenTcp { dst, resp } => {
             let (rx, tx) = crate::sysprofile::netstack_tcp_outbound_buffers();
             let mut socket = new_tcp_socket(rx, tx);
+            socket.set_timeout(Some(smoltcp::time::Duration::from_secs(TCP_CONNECT_TIMEOUT.as_secs())));
 
             let local_port = alloc_port(&mut s.next_port);
             let remote = to_ip_endpoint(dst);
@@ -868,6 +869,8 @@ fn handle_cmd(s: &mut NetStack, cmd: Cmd) {
                     pending: Vec::new(),
                     established: false,
                     half_closed: false,
+                    orphan_deadline: None,
+                    _live: LiveTcp::new(),
                 },
             );
             log::debug!(
@@ -951,7 +954,7 @@ fn handle_data(s: &mut NetStack, d: DataIn) {
     }
 }
 
-fn service_tcp(s: &mut NetStack, ids: &mut Vec<usize>) -> bool {
+fn service_tcp(s: &mut NetStack, ids: &mut Vec<usize>, now: Instant) -> bool {
     let mut backpressured = false;
     ids.clear();
     ids.extend(s.tcp_conns.keys().copied());
@@ -964,6 +967,7 @@ fn service_tcp(s: &mut NetStack, ids: &mut Vec<usize>) -> bool {
 
         let state = s.sockets.get_mut::<tcp::Socket>(handle).state();
         if !s.tcp_conns[&id].established && state == tcp::State::Established {
+            s.sockets.get_mut::<tcp::Socket>(handle).set_timeout(None);
             if let Some(st) = s.tcp_conns.get_mut(&id) {
                 st.established = true;
                 if let (Some(resp), Some(rx)) = (st.connect_resp.take(), st.from_stack_rx.take()) {
@@ -1003,11 +1007,18 @@ fn service_tcp(s: &mut NetStack, ids: &mut Vec<usize>) -> bool {
                             local,
                             conn,
                         };
-                        // Use try_send to avoid blocking the poll loop
                         let _ = accept_tx.try_send(accepted);
                     }
                 }
             }
+        }
+
+        if s.tcp_conns[&id].connect_resp.as_ref().is_some_and(|resp| resp.is_closed()) {
+            s.sockets.remove(handle);
+            s.tcp_conns.remove(&id);
+            #[cfg(feature = "pow")]
+            s.download_wait.cancel(id);
+            continue;
         }
 
         if !s.tcp_conns[&id].established
@@ -1091,7 +1102,13 @@ fn service_tcp(s: &mut NetStack, ids: &mut Vec<usize>) -> bool {
         }
 
         if app_gone {
-            s.sockets.get_mut::<tcp::Socket>(handle).close();
+            let socket = s.sockets.get_mut::<tcp::Socket>(handle);
+            socket.close();
+            let limit = smoltcp::time::Duration::from_secs(TCP_ORPHAN_TIMEOUT.as_secs());
+            let deadline = *s.tcp_conns.get_mut(&id).unwrap().orphan_deadline.get_or_insert(now + limit);
+            if now >= deadline {
+                socket.abort();
+            }
         }
 
         let socket = s.sockets.get_mut::<tcp::Socket>(handle);
@@ -1102,7 +1119,6 @@ fn service_tcp(s: &mut NetStack, ids: &mut Vec<usize>) -> bool {
         if matches!(st_state, tcp::State::Closed) && s.tcp_conns[&id].established {
             #[cfg(feature = "pow")]
             if !app_gone && socket.can_recv() {
-                // Acknowledging our FIN can close TCP while the app still has bytes to read.
                 let state = s.tcp_conns.get_mut(&id).unwrap();
                 state.queued.clear();
                 state.pending.clear();
@@ -1205,16 +1221,11 @@ fn service_udp(s: &mut NetStack, ids: &mut Vec<usize>) -> bool {
 
 struct Flush {
     sent: u64,
-    /// Packets still queued because the outbound channel is full.
     held: usize,
-    /// Packets dropped because the held queue went past its cap.
     dropped: usize,
     closed: bool,
 }
 
-/// Moves smoltcp's output into the tunnel channel. When the channel is full the
-/// rest stays queued (in order) for the run loop to send once there is room;
-/// only packets past `hold_cap` are dropped. Never awaits.
 fn flush_tx(s: &mut NetStack, outbound_tx: &mpsc::Sender<Vec<u8>>, hold_cap: usize) -> Flush {
     let mut sent = 0u64;
     let mut closed = false;
@@ -1359,7 +1370,7 @@ mod tests {
         stack.udp_conns.get_mut(&0).unwrap().to_app = to_app;
         stack.device.rx.push_back(udp_ip_packet(8));
 
-        let stack = run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx);
+        let stack = run(stack, cmd_rx, data_in_rx, inbound_rx, outbound_tx, Arc::default());
         tokio::pin!(stack);
         let wake = Arc::new(Wake(AtomicBool::new(false)));
         let waker = waker(wake.clone());
@@ -1458,14 +1469,27 @@ mod tests {
         flags: u8,
         payload: &[u8],
     ) -> Vec<u8> {
+        build_tcp_segment(src, dst, seq, ack, flags, &[], payload)
+    }
+
+    fn build_tcp_segment(
+        src: (Ipv4Addr, u16),
+        dst: (Ipv4Addr, u16),
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
         let mut tcp = vec![0u8; 20];
         tcp[0..2].copy_from_slice(&src.1.to_be_bytes());
         tcp[2..4].copy_from_slice(&dst.1.to_be_bytes());
         tcp[4..8].copy_from_slice(&seq.to_be_bytes());
         tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12] = 5 << 4;
+        tcp[12] = ((5 + options.len() / 4) << 4) as u8;
         tcp[13] = flags;
         tcp[14..16].copy_from_slice(&64240u16.to_be_bytes());
+        tcp.extend_from_slice(options);
         tcp.extend_from_slice(payload);
 
         let mut pseudo = Vec::new();
@@ -1524,7 +1548,7 @@ mod tests {
         let mut ids = Vec::new();
         let mut tick = |stack: &mut NetStack| {
             stack.iface.poll(Instant::now(), &mut stack.device, &mut stack.sockets);
-            service_tcp(stack, &mut ids);
+            service_tcp(stack, &mut ids, Instant::now());
         };
         tick(&mut stack);
         let syn = parse_tcp(&stack.device.tx.pop_front().unwrap()).unwrap();
@@ -1555,6 +1579,155 @@ mod tests {
         tick(&mut stack);
         assert_eq!(connection.from_stack.try_recv().expect("TCP must deliver bytes buffered at close"), b"final");
         assert_eq!(connection.from_stack.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+    }
+
+    const FAR: (Ipv4Addr, u16) = (Ipv4Addr::new(203, 0, 113, 9), 443);
+    const NEAR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+
+    fn bare_stack() -> NetStack {
+        let mut device = StackDevice::new(1400);
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, Instant::now());
+        apply_addrs(&mut iface, Some((NEAR, 24)), None);
+        NetStack {
+            upload_budget: None,
+            #[cfg(feature = "pow")]
+            download_wait: DownloadWait::default(),
+            iface,
+            device,
+            sockets: SocketSet::new(Vec::new()),
+            tcp_conns: HashMap::new(),
+            udp_conns: HashMap::new(),
+            next_id: 0,
+            next_port: 49152,
+            data_in_tx: mpsc::channel(1).0,
+            accept_tx: None,
+        }
+    }
+
+    fn tick_at(stack: &mut NetStack, now: Instant) {
+        stack.iface.poll(now, &mut stack.device, &mut stack.sockets);
+        service_tcp(stack, &mut Vec::new(), now);
+    }
+
+    fn silence(stack: &mut NetStack, from: Instant, seconds: u64) -> Instant {
+        let mut now = from;
+        for _ in 0..seconds {
+            now += smoltcp::time::Duration::from_secs(1);
+            tick_at(stack, now);
+            stack.device.tx.clear();
+        }
+        now
+    }
+
+    fn open(stack: &mut NetStack) -> oneshot::Receiver<std::result::Result<TcpConn, String>> {
+        let (resp, answer) = oneshot::channel();
+        handle_cmd(stack, Cmd::OpenTcp { dst: FAR.into(), resp });
+        answer
+    }
+
+    fn establish(stack: &mut NetStack, now: Instant) -> TcpConn {
+        let mut answer = open(stack);
+        tick_at(stack, now);
+        let syn = stack.device.tx.drain(..).find_map(|packet| parse_tcp(&packet)).expect("a SYN");
+        stack.device.rx.push_back(build_tcp(FAR, (NEAR, syn.src_port), 5000, syn.seq.wrapping_add(1), 0x12));
+        tick_at(stack, now);
+        stack.device.tx.clear();
+        answer.try_recv().expect("an answer").expect("a connection")
+    }
+
+    #[test]
+    fn connects_that_never_get_an_answer_are_freed() {
+        let mut stack = bare_stack();
+        let start = Instant::now();
+        let answers: Vec<_> = (0..50).map(|_| open(&mut stack)).collect();
+        assert_eq!(stack.tcp_conns.len(), 50);
+        silence(&mut stack, start, TCP_CONNECT_TIMEOUT.as_secs() - 2);
+        assert_eq!(stack.tcp_conns.len(), 50, "a slow answer still has time");
+        silence(&mut stack, start + smoltcp::time::Duration::from_secs(58), 5);
+        assert_eq!(stack.tcp_conns.len(), 0);
+        assert_eq!(stack.sockets.iter().count(), 0, "the sockets and their buffers are freed");
+        for mut answer in answers {
+            assert!(answer.try_recv().expect("the caller is told").is_err());
+        }
+    }
+
+    #[test]
+    fn a_connect_whose_caller_gave_up_is_freed_at_once() {
+        let mut stack = bare_stack();
+        let start = Instant::now();
+        let answers: Vec<_> = (0..50).map(|_| open(&mut stack)).collect();
+        silence(&mut stack, start, 1);
+        assert_eq!(stack.tcp_conns.len(), 50);
+        drop(answers);
+        silence(&mut stack, start, 1);
+        assert_eq!(stack.tcp_conns.len(), 0);
+        assert_eq!(stack.sockets.iter().count(), 0);
+    }
+
+    #[test]
+    fn an_idle_established_connection_is_not_timed_out() {
+        let mut stack = bare_stack();
+        let start = Instant::now();
+        let _conn = establish(&mut stack, start);
+        silence(&mut stack, start, 15 * 60);
+        assert_eq!(stack.tcp_conns.len(), 1);
+        let handle = stack.tcp_conns.values().next().unwrap().handle;
+        assert_eq!(stack.sockets.get::<tcp::Socket>(handle).state(), tcp::State::Established);
+    }
+
+    #[test]
+    fn a_question_to_a_full_receive_buffer_does_not_end_the_stack() {
+        let mut stack = bare_stack();
+        let start = Instant::now();
+        let mut answer = open(&mut stack);
+        tick_at(&mut stack, start);
+        let syn = stack.device.tx.drain(..).find_map(|packet| parse_tcp(&packet)).expect("a SYN");
+        let (client, ack) = ((NEAR, syn.src_port), syn.seq.wrapping_add(1));
+        stack.device.rx.push_back(build_tcp_segment(FAR, client, 5000, ack, 0x12, &[1, 3, 3, 7], &[]));
+        tick_at(&mut stack, start);
+        answer.try_recv().expect("an answer").expect("a connection");
+        let (to_app, mut from_stack) = mpsc::channel(1);
+        to_app.try_send(Vec::new()).unwrap();
+        let state = stack.tcp_conns.values_mut().next().unwrap();
+        state.to_app = to_app;
+        let room = stack.sockets.get::<tcp::Socket>(state.handle).recv_capacity();
+
+        let mut now = start;
+        let mut sent = 0;
+        while sent < room - 8 {
+            let size = (room - 8 - sent).min(1300);
+            stack.device.rx.push_back(build_tcp_segment(FAR, client, 5001 + sent as u32, ack, 0x18, &[], &vec![7; size]));
+            sent += size;
+        }
+        for _ in 0..20 {
+            now += smoltcp::time::Duration::from_millis(20);
+            tick_at(&mut stack, now);
+        }
+        stack.device.rx.push_back(build_tcp_segment(FAR, client, 5001 + sent as u32, ack, 0x18, &[], &[7]));
+        sent += 1;
+        let mut arrived = 0;
+        for _ in 0..50 {
+            now += smoltcp::time::Duration::from_millis(20);
+            tick_at(&mut stack, now);
+            let _ = stack.iface.poll_delay(now, &stack.sockets);
+            while let Ok(chunk) = from_stack.try_recv() {
+                arrived += chunk.len();
+                tick_at(&mut stack, now);
+            }
+        }
+        assert_eq!(arrived, sent);
+    }
+
+    #[test]
+    fn a_connection_whose_app_and_peer_are_both_gone_is_freed() {
+        let mut stack = bare_stack();
+        let start = Instant::now();
+        let conn = establish(&mut stack, start);
+        let now = silence(&mut stack, start, 5);
+        drop(conn);
+        silence(&mut stack, now, TCP_ORPHAN_TIMEOUT.as_secs() + 5);
+        assert_eq!(stack.tcp_conns.len(), 0);
+        assert_eq!(stack.sockets.iter().count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1685,9 +1858,6 @@ mod tests {
             next_id: 0,
             next_port: 40000,
             data_in_tx: mpsc::channel(1).0,
-            // Accept mode is off in this test; the field was added to the struct
-            // later and the initializer was never updated, which broke `cargo
-            // test` compilation for the whole crate.
             accept_tx: None,
         };
 
@@ -1703,7 +1873,6 @@ mod tests {
         assert!(!flush.closed);
         assert_eq!(outbound_rx.len(), 2, "the channel keeps what fits");
 
-        // Room appears: the held packets go out in order, nothing is lost.
         let mut outbound_rx = outbound_rx;
         outbound_rx.recv().await.unwrap();
         outbound_rx.recv().await.unwrap();

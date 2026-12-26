@@ -128,10 +128,6 @@ private fun EngineMode.shortName(): String = when (this) {
     EngineMode.UAC_DIRECT -> "Direct"
 }
 
-/**
- * Glassy vertical segmented control. A spring-driven indicator slides behind the active
- * engine, which grows to show icon + name; the others show only their icon.
- */
 @Composable
 internal fun EngineSwitchRail(
     selected: EngineMode,
@@ -239,7 +235,6 @@ private fun EngineSwitchItem(
         label = "engine-item-press",
     )
     val scaling by remember(scale) { derivedStateOf { scale.value != 1f } }
-    // Idle engine icons have no visible motion, so do not keep four clocks running.
     val spinDeg = if (spinning) {
         rememberInfiniteTransition(label = "engine-item-spin").animateFloat(
             0f, 360f, infiniteRepeatable(tween(1_100, easing = LinearEasing), RepeatMode.Restart),

@@ -42,7 +42,7 @@
     <string name="settings_restore_bad_file">This file is not a settings backup</string>
     <string name="settings_disconnect_failed">Could not disconnect. Nothing was changed.</string>
     <string name="settings_reset_confirm_title">Reset settings?</string>
-    <string name="settings_reset_confirm_body">Theme, language, engines and connection options return to their defaults. Caches and connection history stay.</string>
+    <string name="settings_reset_confirm_body">Theme, language, engines and connection options return to their defaults. Servers you added are deleted. Caches and connection history stay.</string>
     <string name="settings_reset_confirm_disconnect">The connection will be disconnected first.</string>
     <string name="settings_reset_now">Reset</string>
     <string name="settings_reset_backup_first">Back up first?</string>

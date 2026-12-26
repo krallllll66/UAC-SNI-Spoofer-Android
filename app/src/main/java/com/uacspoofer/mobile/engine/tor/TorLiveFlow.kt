@@ -27,7 +27,6 @@ data class TorFlowStage(
     }
 }
 
-/** A failed attempt that branched to a retry (next batch, or same batch without fragment). */
 data class TorFlowBranch(val title: String, val reason: String, val retry: String, val at: Long)
 
 data class TorFlowSnapshot(
@@ -42,10 +41,6 @@ data class TorFlowSnapshot(
     fun stage(id: TorFlowStageId): TorFlowStage = stages.getValue(id)
 }
 
-/**
- * Live, event-driven view of the Tor connect process for the «مسیر زنده» overlay.
- * Updated only at points the engine already passes through; nothing polls.
- */
 object TorLiveFlow {
     private val mutable = MutableStateFlow(TorFlowSnapshot())
     val snapshot: StateFlow<TorFlowSnapshot> = mutable.asStateFlow()
@@ -79,17 +74,15 @@ object TorLiveFlow {
     fun branch(title: String, reason: String, retry: String) =
         mutable.update { it.copy(branches = it.branches + TorFlowBranch(title, reason.take(160), retry, now())) }
 
-    /** Restart the per-attempt stages for a new batch / retry. */
     fun newAttempt() = mutable.update { snap ->
         val reset = listOf(TorFlowStageId.PT, TorFlowStageId.HANDSHAKE, TorFlowStageId.DIRECTORY, TorFlowStageId.BOOTSTRAP)
         snap.copy(stages = snap.stages + reset.associateWith { TorFlowStage(it) }, percent = 0)
     }
 
-    /** Called from the existing bootstrap watcher on every new percentage. */
     fun onBootstrap(percent: Int, phase: String) {
         mutable.update { it.copy(percent = percent, phaseText = phase.ifBlank { it.phaseText }) }
         val ptState = snapshot.value.stage(TorFlowStageId.PT).state
-        if (percent < 2 && ptState == TorFlowState.PENDING) start(TorFlowStageId.PT, "webtunnel")
+        if (percent < 2 && ptState == TorFlowState.PENDING) start(TorFlowStageId.PT, "transport plugin")
         if (percent >= 2) {
             if (ptState != TorFlowState.DONE) done(TorFlowStageId.PT, "connected to pluggable transport")
             startIfPending(TorFlowStageId.HANDSHAKE)

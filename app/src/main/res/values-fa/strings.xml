@@ -28,7 +28,7 @@
     <string name="settings_restore_bad_file">این فایل پشتیبان تنظیمات نیست</string>
     <string name="settings_disconnect_failed">اتصال قطع نشد. هیچ تغییری اعمال نشد.</string>
     <string name="settings_reset_confirm_title">تنظیمات بازنشانی شود؟</string>
-    <string name="settings_reset_confirm_body">تم، زبان، موتورها و گزینه‌های اتصال به پیش‌فرض برمی‌گردند. کش و سابقهٔ اتصال می‌مانند.</string>
+    <string name="settings_reset_confirm_body">تم، زبان، موتورها و گزینه‌های اتصال به پیش‌فرض برمی‌گردند. سرورهایی که اضافه کرده‌اید پاک می‌شوند. کش و سابقهٔ اتصال می‌مانند.</string>
     <string name="settings_reset_confirm_disconnect">اول اتصال قطع می‌شود.</string>
     <string name="settings_reset_now">بازنشانی</string>
     <string name="settings_reset_backup_first">اول بکاپ بگیرم؟</string>

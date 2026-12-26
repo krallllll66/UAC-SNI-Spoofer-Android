@@ -12,11 +12,6 @@ use tokio::sync::mpsc;
 use crate::error::{AetherError, Result};
 use crate::ffi;
 
-/// Drives the exit-IP measurement while the bridge runs.
-///
-/// Split out of [bridge] so the packet loop stays readable and so the state
-/// machine can be unit-tested without a TUN fd. It owns no I/O: [bridge] asks it
-/// for a packet to send and shows it every inbound packet.
 #[cfg(unix)]
 mod exitprobe {
     use std::net::Ipv4Addr;
@@ -24,9 +19,6 @@ mod exitprobe {
 
     use crate::exitip::Probe;
 
-    /// Wait after the first byte crosses before asking. Sending the probe the
-    /// instant the bridge starts races the handshake settling, and a lost first
-    /// datagram costs a whole retry interval.
     const FIRST_DELAY: Duration = Duration::from_millis(1_200);
     /// Gap between retries of an unanswered probe.
     const RETRY_GAP: Duration = Duration::from_secs(3);
@@ -59,12 +51,6 @@ mod exitprobe {
             }
         }
 
-        /// Whether this probe still needs the bridge to wake up on a timer.
-        ///
-        /// Once the measurement is finished the 400ms wake-up is pure battery
-        /// cost: it drags the loop (and so the CPU) out of sleep several times a
-        /// second for the entire life of the tunnel to ask a question that has
-        /// already been answered. The bridge stops ticking when this goes false.
         pub fn needs_ticking(&self) -> bool {
             !matches!(self.state, State::Done)
         }
@@ -78,8 +64,6 @@ mod exitprobe {
 
         /// A packet to write into the tunnel now, if any is due.
         pub fn due(&mut self, now: Instant) -> Option<Vec<u8>> {
-            // An unmeasurable local address (the identity had no usable v4) means
-            // a reply could never come back to us; skip rather than send noise.
             if self.local_ipv4.is_unspecified() {
                 self.state = State::Done;
                 return None;
@@ -121,11 +105,6 @@ mod exitprobe {
             }
         }
 
-        /// Shows an inbound packet to the state machine.
-        ///
-        /// Returns true when the packet was one of our replies, in which case the
-        /// caller must NOT forward it to Android: the app never sent this query,
-        /// so its resolver would have no matching request outstanding.
         pub fn consume(&mut self, packet: &[u8], now: Instant) -> bool {
             let State::Waiting { probe, .. } = &self.state else {
                 return false;
@@ -136,10 +115,6 @@ mod exitprobe {
             match probe.read(packet) {
                 Some(ip) => {
                     log::info!("[exitip] tunnel exits at {ip}");
-                    // The country is NOT resolved here. Cymru answers from the RIR
-                    // registration, which is US for every Cloudflare range no
-                    // matter where the exit really is; the app resolves the real
-                    // geolocation from this address instead.
                     crate::ffi::emit_exit_ip(ip.to_string());
                     self.state = State::Done;
                 }
@@ -154,27 +129,8 @@ mod exitprobe {
     }
 }
 
-/// IPv4/IPv6 + TCP header overhead subtracted from the proven inner MTU.
-///
-/// IPv6 headers are 20 bytes larger than IPv4, so using the v6 figure for both
-/// costs 20 bytes on v4 and is never wrong. TCP options (timestamps, SACK) live
-/// inside the MSS the peer offers, so they need no allowance here.
 const IP_TCP_OVERHEAD: usize = 40 + 20;
 
-/// Rewrites the TCP MSS option in a SYN so the peer never sends us a segment
-/// bigger than the tunnel proved it can carry.
-///
-/// Why this exists: on Hamrah-e-Aval a WireGuard endpoint completes a handshake,
-/// passes small packets, and silently drops full-size ones. Nothing surfaces —
-/// no ICMP "fragmentation needed", no RST — so TCP keeps retransmitting a
-/// segment that can never arrive. Every site and Telegram hang while the
-/// counters show a trickle: exactly the "connected but nothing loads" report.
-///
-/// Clamping MSS on the SYN and SYN-ACK is the standard fix for a path that
-/// cannot do PMTU discovery, and it is what makes such an endpoint usable
-/// instead of merely diagnosed. Applied to both directions because the
-/// asymmetric case (we advertise small, the server advertises large) still
-/// leaves the inbound half broken.
 pub(crate) fn clamp_tcp_mss(packet: &mut [u8], max_inner: usize) -> bool {
     if packet.is_empty() {
         return false;
@@ -201,9 +157,6 @@ pub(crate) fn clamp_tcp_mss(packet: &mut [u8], max_inner: usize) -> bool {
         return false;
     }
 
-    // Offsets are absolute into `packet` throughout: taking a `&mut` subslice for
-    // the TCP header would keep that borrow alive across the checksum rewrite,
-    // which needs the whole packet (the pseudo-header covers the IP addresses).
     let tcp = ip_header_len;
     // SYN must be set; anything else carries no MSS option.
     if packet[tcp + 13] & 0x02 == 0 {
@@ -235,9 +188,6 @@ pub(crate) fn clamp_tcp_mss(packet: &mut [u8], max_inner: usize) -> bool {
                     return false;
                 }
                 packet[i + 2..i + 4].copy_from_slice(&target.to_be_bytes());
-                // The TCP checksum covers the options, so it must be redone.
-                // Recomputing from scratch is simpler than an incremental update
-                // and this runs once per connection, not per packet.
                 recompute_tcp_checksum(packet, ip_header_len, version);
                 return true;
             }
@@ -291,10 +241,6 @@ fn recompute_tcp_checksum(packet: &mut [u8], ip_header_len: usize, version: u8) 
     packet[ip_header_len + 16..ip_header_len + 18].copy_from_slice(&checksum.to_be_bytes());
 }
 
-/// Bridges Android's packet TUN file descriptor with Aether's raw-IP tunnel.
-///
-/// `local_ipv4` is the tunnel's own inner address, used as the source of the
-/// exit-IP probes. Pass [Ipv4Addr::UNSPECIFIED] to disable that measurement.
 #[cfg(unix)]
 pub async fn bridge(
     tun_fd: i32,
@@ -325,15 +271,6 @@ pub async fn bridge(
     let mut clamped_syns = 0u64;
     // Measures the exit IP from inside the tunnel. See [exitprobe].
     let mut exit_probe = exitprobe::ExitProbe::new(local_ipv4);
-    // Wakes the loop so a due probe is sent even while the tunnel is silent —
-    // otherwise `select!` could block in recv() past the probe's schedule.
-    //
-    // This timer is only needed until the measurement finishes. Left running for
-    // the life of the tunnel it would wake the loop 2.5 times a second forever,
-    // which on a phone means the CPU never gets a long idle window — the single
-    // most expensive shape of background work there is. `probing` disables the
-    // arm the moment the probe is done, after which the loop sleeps until real
-    // traffic arrives.
     let mut probe_tick = tokio::time::interval(std::time::Duration::from_millis(400));
     probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut probing = true;
@@ -343,9 +280,6 @@ pub async fn bridge(
             tunnel_packet = inbound_rx.recv() => match tunnel_packet {
                 Some(mut packet) => {
                     rx_total += packet.len() as u64;
-                    // Our own DNS replies must be swallowed: Android never asked
-                    // these questions, so handing them up would be an unsolicited
-                    // datagram to a resolver with no matching request.
                     if probing && exit_probe.consume(&packet, std::time::Instant::now()) {
                         continue;
                     }
@@ -379,9 +313,6 @@ pub async fn bridge(
             _ = probe_tick.tick(), if probing => {},
         }
 
-        // Sent outside the select! arms so it happens on every wake-up, whichever
-        // arm fired. A send failure means the tunnel is gone and the next loop
-        // iteration will surface that properly.
         if probing {
             if let Some(probe) = exit_probe.due(std::time::Instant::now()) {
                 if outbound_tx.send(probe).await.is_err() {

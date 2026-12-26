@@ -1,12 +1,17 @@
 package com.uacspoofer.mobile.engine.pow
 
-import android.os.SystemClock
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 internal object PowPathProbe {
@@ -27,7 +32,14 @@ internal object PowPathProbe {
         ),
     )
 
-    /** A single request for an explicit method test; never changes routing or connection state. */
+    private val WITNESSES = listOf(
+        TARGETS.first(),
+        ProbeTarget(
+            "www.msftconnecttest.com",
+            "GET /connecttest.txt HTTP/1.1\r\nHost: www.msftconnecttest.com\r\nConnection: close\r\n\r\n",
+        ),
+    )
+
     fun verifyManualHttps(port: Int): String {
         val proxy = java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
         return try {
@@ -55,24 +67,24 @@ internal object PowPathProbe {
         socksPort: Int,
         timeoutMs: Int = PowQualityPolicy.PROBE_TIMEOUT_MS,
     ): Long = withContext(Dispatchers.IO) {
-        val started = SystemClock.elapsedRealtime()
-        // Level A: parallel probes — wall time ~ single target, not sum.
-        val deferred = TARGETS.map { target ->
-            async { measureSingleTargetMs(socksPort, timeoutMs, target) }
+        val started = nowMs()
+        val results = Channel<Long>(TARGETS.size)
+        TARGETS.forEach { target ->
+            launch { results.send(measureSingleTargetMs(socksPort, timeoutMs, target)) }
         }
-        val results = deferred.awaitAll()
-        val successes = results.filter { it > 0L }.sorted()
+        val successes = mutableListOf<Long>()
+        for (attempt in TARGETS) {
+            results.receive().takeIf { it > 0L }?.let(successes::add)
+            if (successes.size == 2) break
+        }
+        coroutineContext.cancelChildren()
         if (successes.size < 2) return@withContext -1L
+        successes.sort()
         val median = successes[successes.size / 2]
-        val wall = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+        val wall = (nowMs() - started).coerceAtLeast(1L)
         minOf(median, wall).coerceAtLeast(1L)
     }
 
-    /**
-     * Battery-cheap fallback: one target, header only — no 8KB body drain.
-     * Roughly 50-100x less radio energy than [measureMs]. Used only when the
-     * passive relay signal has been silent for a while.
-     */
     suspend fun measureMsLite(
         socksPort: Int,
         timeoutMs: Int = PowQualityPolicy.PROBE_TIMEOUT_MS,
@@ -81,7 +93,20 @@ internal object PowPathProbe {
         if (sample > 0L) sample else -1L
     }
 
-    // DNS-level mapdns warm check — light probe for Page Turbo.
+    suspend fun measureMsEither(socksPort: Int, timeoutMs: Int): Long = withContext(Dispatchers.IO) {
+        val answers = Channel<Long>(WITNESSES.size)
+        WITNESSES.forEach { site ->
+            launch { answers.send(measureSingleTargetMs(socksPort, timeoutMs, site, drainBody = false)) }
+        }
+        var answer = -1L
+        for (site in WITNESSES) {
+            answer = answers.receive()
+            if (answer > 0L) break
+        }
+        coroutineContext.cancelChildren()
+        answer
+    }
+
     suspend fun warmMapDns(socksPort: Int): Boolean = withContext(Dispatchers.IO) {
         runCatching {
             val jobs = TARGETS.take(2).map { target ->
@@ -92,15 +117,27 @@ internal object PowPathProbe {
         }.getOrDefault(false)
     }
 
-    private fun measureSingleTargetMs(
+    private suspend fun measureSingleTargetMs(
         socksPort: Int,
         timeoutMs: Int,
         target: ProbeTarget,
         drainBody: Boolean = true,
+    ): Long = suspendCancellableCoroutine { waiting ->
+        val socket = Socket()
+        waiting.invokeOnCancellation { runCatching { socket.close() } }
+        Dispatchers.IO.asExecutor().execute { waiting.resume(exchange(socket, socksPort, timeoutMs, target, drainBody)) }
+    }
+
+    private fun exchange(
+        socket: Socket,
+        socksPort: Int,
+        timeoutMs: Int,
+        target: ProbeTarget,
+        drainBody: Boolean,
     ): Long {
-        val started = SystemClock.elapsedRealtime()
+        val started = nowMs()
         val ok = runCatching {
-            Socket().use { sock ->
+            socket.use { sock ->
                 sock.tcpNoDelay = true
                 sock.soTimeout = timeoutMs
                 sock.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
@@ -138,15 +175,14 @@ internal object PowPathProbe {
                 }
                 output.write(target.http.toByteArray(Charsets.US_ASCII))
                 output.flush()
-                // Read header + up to 8KB body to measure real download, not just header.
                 val buffer = ByteArray(96 + EXTRA_READ_BYTES)
                 var totalRead = 0
                 var firstChunkMs = -1L
-                val deadline = SystemClock.elapsedRealtime() + timeoutMs
-                while (totalRead < 96 && SystemClock.elapsedRealtime() < deadline) {
+                val deadline = nowMs() + timeoutMs
+                while (totalRead < 96 && nowMs() < deadline) {
                     val n = input.read(buffer, totalRead, 96 - totalRead)
                     if (n <= 0) break
-                    if (firstChunkMs < 0) firstChunkMs = SystemClock.elapsedRealtime() - started
+                    if (firstChunkMs < 0) firstChunkMs = nowMs() - started
                     totalRead += n
                     if (totalRead >= 12) {
                         val text = String(buffer, 0, totalRead, Charsets.US_ASCII)
@@ -157,7 +193,6 @@ internal object PowPathProbe {
                 val text = String(buffer, 0, totalRead, Charsets.US_ASCII)
                 if (!text.contains(" 204") && !text.contains(" 200")) error("http status")
                 if (drainBody) {
-                    // Try to drain a bit more to account for throughput, but don't fail if not available.
                     runCatching {
                         sock.soTimeout = 300
                         val extra = ByteArray(EXTRA_READ_BYTES)
@@ -168,7 +203,7 @@ internal object PowPathProbe {
             }
         }.getOrDefault(false)
         if (!ok) return -1L
-        return (SystemClock.elapsedRealtime() - started).coerceAtLeast(1L)
+        return (nowMs() - started).coerceAtLeast(1L)
     }
 
     private fun readExact(input: InputStream, count: Int): ByteArray {
@@ -181,4 +216,6 @@ internal object PowPathProbe {
         }
         return buffer
     }
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000
 }

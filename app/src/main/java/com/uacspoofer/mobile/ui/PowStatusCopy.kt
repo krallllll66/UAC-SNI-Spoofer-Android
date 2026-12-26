@@ -38,10 +38,26 @@ internal object PowStatusCopy {
         }
     }
 
+    fun noNewKey(persian: Boolean, detail: String): String? = when {
+        "too many registrations" !in detail && "429 Too Many" !in detail -> null
+        persian -> "سرور فعلاً به این اینترنت کلید تازه نمی‌دهد. چند دقیقه دیگر دوباره امتحان کنید، یا موتور " +
+            "${homeLtr("Tor")} یا ${homeLtr("Xray")} را انتخاب کنید."
+        else -> "No new key for this address right now. Try again in a few minutes, or choose Tor or Xray."
+    }
+
+    fun keyFailure(persian: Boolean, detail: String, fallback: String): String = when (ConnectFailureCopy.family(detail)) {
+        ConnectFailureCopy.Family.CLOCK, ConnectFailureCopy.Family.NO_NETWORK, ConnectFailureCopy.Family.NO_NEW_KEY ->
+            ConnectFailureCopy.text(persian, detail)
+        else -> fallback
+    }
+
     fun errorHint(persian: Boolean, detail: String): String? {
         if (detail.isBlank()) return null
+        noNewKey(persian, detail)?.let { return it }
         return if (persian) persianDetail(detail, PowPhase.FAILED, 0, false) else detail
     }
+
+    fun warpInstead(): String = "سایفون وصل نشد؛ اینترنت از راه ${homeLtr("WARP")} وصل است"
 
     private fun persianDetail(
         detail: String,
@@ -52,11 +68,12 @@ internal object PowStatusCopy {
         val trimmed = detail.trim()
         return when {
             trimmed.startsWith("Connecting MASQUE") -> "دارم به ${homeLtr("MASQUE")} وصل میشم"
-            trimmed.startsWith("Connecting WireGuard") -> "دارم به ${homeLtr("WireGuard")} وصل میشم"
+            trimmed.startsWith("Connecting WireGuard") -> "دارم به ${homeLtr(PowCoreConfig.WIREGUARD_C6_LABEL)} وصل میشم"
             trimmed.startsWith("Connecting WoW") -> "دارم به ${homeLtr("WoW")} وصل میشم"
             trimmed.startsWith("Starting Psiphon") -> "دارم تونل امن رو روشن می‌کنم"
             trimmed.startsWith("Trying") -> "نشد، دارم راه بعدی رو امتحان می‌کنم"
             trimmed.startsWith("Routing device") -> "دارم اینترنت گوشیت رو وصل می‌کنم"
+            trimmed.startsWith("UAC PoW ready. WARP only") -> warpInstead()
             trimmed.startsWith("UAC PoW ready") -> "${homeLtr("UAC PoW")} وصله، برو حالشو ببر"
             trimmed.startsWith("Starting UAC PoW") -> "دارم ${homeLtr("UAC PoW")} رو روشن می‌کنم"
             trimmed.startsWith("Creating device") -> "دارم ${homeLtr("VPN")} گوشیت رو می‌سازم"

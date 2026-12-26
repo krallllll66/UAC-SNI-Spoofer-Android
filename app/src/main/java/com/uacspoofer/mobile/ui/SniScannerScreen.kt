@@ -32,6 +32,7 @@ import com.uacspoofer.mobile.engine.sni.SniScanModel
 import com.uacspoofer.mobile.engine.sni.SniScanState
 import com.uacspoofer.mobile.settings.SniCatalog
 import com.uacspoofer.mobile.settings.SniCatalogStore
+import com.uacspoofer.mobile.platform.PlatformFullHeader
 import com.uacspoofer.mobile.ui.theme.UacColors
 import kotlinx.coroutines.launch
 
@@ -134,6 +135,8 @@ internal fun SniScannerContent(
         prioritizeSni(results, pinned)
     }
 
+    val gatewayAnswered = remember(scan.rows) { sniGatewayAnswered(scan.rows.values) }
+
     fun goToTop() {
         focus.clearFocus()
         scope.launch { list.scrollToItem(0) }
@@ -180,11 +183,13 @@ internal fun SniScannerContent(
                 contentAlignment = Alignment.TopCenter,
             ) {
                 Column(Modifier.widthIn(max = 640.dp).fillMaxSize()) {
-                    ScannerTopBar(
-                        engineLabel, scan, scrolled, onMenuClick,
-                        onAdd = { focus.clearFocus(); adding = true },
-                        onTop = ::goToTop,
-                    )
+                    PlatformFullHeader(inset = 8.dp) {
+                        ScannerTopBar(
+                            engineLabel, scan, scrolled, onMenuClick,
+                            onAdd = { focus.clearFocus(); adding = true },
+                            onTop = ::goToTop,
+                        )
+                    }
                     LazyColumn(
                         state = list,
                         modifier = Modifier.fillMaxWidth().weight(1f).selectableGroup(),
@@ -205,6 +210,7 @@ internal fun SniScannerContent(
                                 },
                             )
                             if (onApply != null && query.isEmpty()) ScanSummary(scan)
+                            SniNoAnswerNote(scan.rows.values, scan.running, Modifier.fillMaxWidth().padding(vertical = 6.dp))
                             SniFilters(
                                 matching, scan.rows, filter, onApply != null,
                                 onFilter = { filter = it; focus.clearFocus() },
@@ -221,12 +227,22 @@ internal fun SniScannerContent(
                         }
                         items(visible, key = { "sni/$it" }, contentType = { "domain" }) { name ->
                             val canDelete = name in manual && name != applied && !scan.running
-                            SniDomainRow(
-                                name, scan.rows[name], single == name,
-                                onSelect = if (onApply == null) null else { { select(name) } },
-                                onDetails = { focus.clearFocus(); details = name },
-                                onRemove = if (canDelete) { { removing = name } } else null,
-                            )
+                            // A name that changes its place in the list slides there.
+                            Box(
+                                Modifier.animateItem(
+                                    fadeInSpec = UacMotion.standard(),
+                                    placementSpec = UacMotion.standard(),
+                                    fadeOutSpec = UacMotion.quick(),
+                                ),
+                            ) {
+                                SniDomainRow(
+                                    name, scan.rows[name], single == name,
+                                    onSelect = if (onApply == null) null else { { select(name) } },
+                                    onDetails = { focus.clearFocus(); details = name },
+                                    onRemove = if (canDelete) { { removing = name } } else null,
+                                    gatewayAnswered = gatewayAnswered,
+                                )
+                            }
                         }
                     }
                     if (!keyboard) {
@@ -277,7 +293,7 @@ internal fun SniScannerContent(
                 SniResultSheet(name, result, onDismiss = { details = null }, onSelect = {
                     select(name)
                     details = null
-                }, selected = name == single)
+                }, selected = name == single, gatewayAnswered = gatewayAnswered)
             }
         }
         removing?.let { name ->

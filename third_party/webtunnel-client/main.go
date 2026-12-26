@@ -1,9 +1,9 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net"
 	"net/url"
@@ -12,12 +12,39 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	pt "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/goptlib"
-	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel"
+	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/base"
+	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/obfs4"
+	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/snowflake"
+	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/webtunnel"
+)
+
+const (
+	version = "uac-pt 1.0"
+
+	methodWebTunnel = "webtunnel"
+	methodObfs4     = "obfs4"
+	methodSnowflake = "snowflake"
+
+	fragmentAuto = "auto"
+	fragmentOn   = "on"
+	fragmentOff  = "off"
+
+	fragmentHeadStart = 400 * time.Millisecond
+
+	reportPrefix = "uac-pt"
+)
+
+var (
+	fragmentMode  = flag.String("frag", fragmentAuto, "split the WebTunnel ClientHello: auto, on or off")
+	fragmentBytes = flag.Int("fraglen", 64, "target size of one ClientHello piece")
+	fragmentDelay = flag.Int("fragdelay", 0, "milliseconds between ClientHello pieces")
 )
 
 func main() {
+	flag.Parse()
 	ptInfo, err := pt.ClientSetup(nil)
 	if err != nil {
 		log.Fatal(err)
@@ -26,26 +53,42 @@ func main() {
 		pt.ProxyError("proxy is not supported")
 		os.Exit(1)
 	}
-	pt.ReportVersion("webtunnel", webtunnel.Version)
+	pt.ReportVersion("uac-pt", version)
+	stateDir, err := pt.MakeStateDir()
+	if err != nil {
+		log.Fatal(err)
+	}
 
+	transports := map[string]base.Transport{
+		methodWebTunnel: webtunnel.Transport,
+		methodObfs4:     new(obfs4.Transport),
+		methodSnowflake: new(snowflake.Transport),
+	}
 	listeners := make([]net.Listener, 0)
 	shutdown := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, methodName := range ptInfo.MethodNames {
-		switch methodName {
-		case "webtunnel":
-			ln, err := pt.ListenSocks("tcp", "127.0.0.1:0")
-			if err != nil {
-				pt.CmethodError(methodName, err.Error())
-				break
-			}
-			log.Printf("Started SOCKS listener at %v.", ln.Addr())
-			go socksAcceptLoop(ln, shutdown, &wg)
-			pt.Cmethod(methodName, ln.Version(), ln.Addr())
-			listeners = append(listeners, ln)
-		default:
+		transport, known := transports[methodName]
+		if !known {
 			pt.CmethodError(methodName, "no such method")
+			continue
 		}
+		factory, err := transport.ClientFactory(stateDir)
+		if err != nil {
+			pt.CmethodError(methodName, err.Error())
+			continue
+		}
+		factory.OnEvent(func(event base.TransportEvent) {
+			pt.Log(pt.LogSeverityNotice, fmt.Sprintf("%s event method=%s %s", reportPrefix, methodName, event.String()))
+		})
+		ln, err := pt.ListenSocks("tcp", "127.0.0.1:0")
+		if err != nil {
+			pt.CmethodError(methodName, err.Error())
+			continue
+		}
+		go socksAcceptLoop(methodName, factory, ln, shutdown, &wg)
+		pt.Cmethod(methodName, ln.Version(), ln.Addr())
+		listeners = append(listeners, ln)
 	}
 	pt.CmethodsDone()
 
@@ -54,26 +97,22 @@ func main() {
 
 	if os.Getenv("TOR_PT_EXIT_ON_STDIN_CLOSE") == "1" {
 		go func() {
-			if _, err := io.Copy(ioutil.Discard, os.Stdin); err != nil {
-				log.Printf("calling io.Copy(ioutil.Discard, os.Stdin) returned error: %v", err)
+			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+				log.Printf("calling io.Copy(io.Discard, os.Stdin) returned error: %v", err)
 			}
-			log.Printf("synthesizing SIGTERM because of stdin close")
 			sigChan <- syscall.SIGTERM
 		}()
 	}
 
 	<-sigChan
-	log.Println("stopping webtunnel")
-
 	for _, ln := range listeners {
 		ln.Close()
 	}
 	close(shutdown)
 	wg.Wait()
-	log.Println("webtunnel is done.")
 }
 
-func socksAcceptLoop(ln *pt.SocksListener, shutdown chan struct{}, wg *sync.WaitGroup) {
+func socksAcceptLoop(method string, factory base.ClientFactory, ln *pt.SocksListener, shutdown chan struct{}, wg *sync.WaitGroup) {
 	defer ln.Close()
 	for {
 		conn, err := ln.AcceptSocks()
@@ -81,133 +120,170 @@ func socksAcceptLoop(ln *pt.SocksListener, shutdown chan struct{}, wg *sync.Wait
 			if err, ok := err.(net.Error); ok && err.Temporary() {
 				continue
 			}
-			log.Printf("SOCKS accept error: %s", err)
 			break
 		}
-		log.Printf("SOCKS accepted: %v", conn.Req)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer conn.Close()
-
 			handler := make(chan struct{})
 			go func() {
 				defer close(handler)
-				var config ClientConfig
-
-				if urlStr, ok := conn.Req.Args.Get("url"); ok {
-					parsed, err := url.Parse(urlStr)
-					if err != nil {
-						log.Printf("url parse error: %s", err)
-						conn.Reject()
-						return
-					}
-					defaultPort := ""
-					switch parsed.Scheme {
-					case "https":
-						config.TLSKind = "tls"
-						defaultPort = "443"
-					case "http":
-						config.TLSKind = ""
-						defaultPort = "80"
-					default:
-						log.Printf("url parse error: unknown scheme")
-						conn.Reject()
-						return
-					}
-					config.Path = strings.TrimPrefix(parsed.EscapedPath(), "/")
-					config.TLSServerName = parsed.Hostname()
-					port := parsed.Port()
-					if port == "" {
-						port = defaultPort
-					}
-
-					config.RemoteAddresses, err = getAddressesFromHostname(parsed.Hostname(), port)
-					if err != nil {
-						log.Println(err)
-						conn.Reject()
-						return
-					}
-					config.TLSServerName = parsed.Hostname()
-				}
-
-				if tlsServerName, ok := conn.Req.Args.Get("servername"); ok {
-					config.TLSServerName = tlsServerName
-				}
-
-				if approvedCert, ok := conn.Req.Args.Get("cert"); ok {
-					config.ApprovedCert = approvedCert
-				}
-
-				transport, err := NewWebTunnelClientTransport(&config)
-				if err != nil {
-					log.Printf("transport error: %s", err)
-					conn.Reject()
-					return
-				}
-
-				sconn, err := transport.Dial()
-				if err != nil {
-					log.Printf("dial error: %s", err)
-					conn.Reject()
-					return
-				}
-				conn.Grant(nil)
-				defer sconn.Close()
-				copyLoop(conn, sconn)
+				handle(method, factory, conn)
 			}()
 			select {
 			case <-shutdown:
-				log.Println("Received shutdown signal")
 			case <-handler:
-				log.Println("Handler ended")
 			}
 		}()
 	}
 }
 
-func copyLoop(socks, sfconn io.ReadWriter) {
+func handle(method string, factory base.ClientFactory, conn *pt.SocksConn) {
+	key := bridgeKey(method, conn)
+	started := time.Now()
+	remote, split, err := dial(method, factory, conn)
+	elapsed := time.Since(started).Milliseconds()
+	if err != nil {
+		report(method, key, "fail", elapsed, false, err.Error())
+		conn.Reject()
+		return
+	}
+	defer remote.Close()
+	result := "ok"
+	if method == methodSnowflake {
+		result = "started"
+	}
+	report(method, key, result, elapsed, split, "")
+	conn.Grant(nil)
+	copyLoop(conn, remote)
+	report(method, key, "closed", time.Since(started).Milliseconds(), split, "")
+}
+
+func bridgeKey(method string, conn *pt.SocksConn) string {
+	if method == methodWebTunnel {
+		if raw, ok := conn.Req.Args.Get("url"); ok {
+			if parsed, err := url.Parse(raw); err == nil && parsed.Hostname() != "" {
+				return parsed.Hostname()
+			}
+		}
+	}
+	return conn.Req.Target
+}
+
+func report(method, key, result string, millis int64, split bool, reason string) {
+	line := fmt.Sprintf("%s dial method=%s key=%s result=%s ms=%d split=%t", reportPrefix, method, key, result, millis, split)
+	if reason != "" {
+		line += " reason=" + strings.Join(strings.Fields(reason), " ")
+	}
+	pt.Log(pt.LogSeverityNotice, line)
+}
+
+type dialResult struct {
+	conn  net.Conn
+	split bool
+	err   error
+}
+
+func dial(method string, factory base.ClientFactory, conn *pt.SocksConn) (net.Conn, bool, error) {
+	if method != methodWebTunnel {
+		args, err := factory.ParseArgs(&conn.Req.Args)
+		if err != nil {
+			return nil, false, err
+		}
+		remote, err := factory.Dial("tcp", conn.Req.Target, dialDirect, args)
+		return remote, false, err
+	}
+	bridgeArgs := webTunnelArgs(conn.Req.Args)
+	attempt := func(split bool) dialResult {
+		args, err := factory.ParseArgs(&bridgeArgs)
+		if err != nil {
+			return dialResult{nil, split, err}
+		}
+		dialFn := dialPublic
+		if split {
+			dialFn = func(network, address string) (net.Conn, error) {
+				plain, err := dialPublic(network, address)
+				if err != nil {
+					return nil, err
+				}
+				return newFragmentConn(plain, *fragmentBytes, time.Duration(*fragmentDelay)*time.Millisecond), nil
+			}
+		}
+		remote, err := factory.Dial("tcp", conn.Req.Target, dialFn, args)
+		return dialResult{remote, split, err}
+	}
+	switch *fragmentMode {
+	case fragmentOff:
+		result := attempt(false)
+		return result.conn, false, result.err
+	case fragmentOn:
+		result := attempt(true)
+		return result.conn, true, result.err
+	}
+	return race(attempt)
+}
+
+func webTunnelArgs(original pt.Args) pt.Args {
+	args := pt.Args{}
+	for key, values := range original {
+		args[key] = append([]string(nil), values...)
+	}
+	if _, chosen := args.Get("utls"); !chosen {
+		args.Add("utls", "none")
+	}
+	return args
+}
+
+func race(attempt func(split bool) dialResult) (net.Conn, bool, error) {
+	results := make(chan dialResult, 2)
+	go func() { results <- attempt(false) }()
+	timer := time.NewTimer(fragmentHeadStart)
+	defer timer.Stop()
+	pending := 1
+	splitStarted := false
+	startSplit := func() {
+		if !splitStarted {
+			splitStarted = true
+			pending++
+			go func() { results <- attempt(true) }()
+		}
+	}
+	var firstErr error
+	for pending > 0 {
+		select {
+		case <-timer.C:
+			startSplit()
+		case result := <-results:
+			pending--
+			if result.err == nil {
+				if pending > 0 {
+					go func() {
+						if late := <-results; late.conn != nil {
+							late.conn.Close()
+						}
+					}()
+				}
+				return result.conn, result.split, nil
+			}
+			if firstErr == nil {
+				firstErr = result.err
+			}
+			startSplit()
+		}
+	}
+	return nil, true, firstErr
+}
+
+func copyLoop(socks, remote io.ReadWriter) {
 	done := make(chan struct{}, 2)
 	go func() {
-		if _, err := io.Copy(socks, sfconn); err != nil {
-			log.Printf("copying webtunnel to SOCKS resulted in error: %v", err)
-		}
+		io.Copy(socks, remote)
 		done <- struct{}{}
 	}()
 	go func() {
-		if _, err := io.Copy(sfconn, socks); err != nil {
-			log.Printf("copying SOCKS to webtunnel resulted in error: %v", err)
-		}
+		io.Copy(remote, socks)
 		done <- struct{}{}
 	}()
 	<-done
-	log.Println("copy loop ended")
-}
-
-func getAddressesFromHostname(hostname, port string) ([]string, error) {
-	addr, err := net.LookupHost(hostname)
-	if err != nil {
-		return nil, fmt.Errorf("Lookup error for host %s: %v", hostname, err)
-	}
-	var v4, v6 []string
-	for _, a := range addr {
-		ip := net.ParseIP(a)
-		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsPrivate() {
-			continue
-		}
-		joined := net.JoinHostPort(ip.String(), port)
-		if ip.To4() != nil {
-			v4 = append(v4, joined)
-		} else {
-			v6 = append(v6, joined)
-		}
-	}
-	addresses := v4
-	if len(addresses) == 0 {
-		addresses = v6
-	}
-	if len(addresses) == 0 {
-		return nil, fmt.Errorf("Could not find any valid IP for %s", hostname)
-	}
-	return addresses, nil
 }

@@ -33,6 +33,7 @@ import com.uacspoofer.mobile.engine.tor.TorEngineSettings
 import com.uacspoofer.mobile.engine.tor.TorEngineStore
 import com.uacspoofer.mobile.engine.tor.TorExitCountry
 import com.uacspoofer.mobile.location.GpsSpoofStore
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.profiles.ProfileStore
 import com.uacspoofer.mobile.ui.ConnectPanelMode
 import com.uacspoofer.mobile.ui.ConnectPanelStore
@@ -55,10 +56,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
-/**
- * User settings backup. Caches, last-connect memory, migration flags and engine files stay put.
- * Schema 1 is the identity document; later versions can rename keys in [migrate].
- */
 object SettingsBackup {
     const val FORMAT = "uac-settings-backup"
     const val SCHEMA = 1
@@ -119,7 +116,6 @@ object SettingsBackup {
         createdAt = document.optString("createdAt").ifBlank { "—" },
     )
 
-    /** Version 1 returns the same document. Newer files still apply only keys this build knows. */
     fun migrate(document: JSONObject): JSONObject {
         var version = document.optInt("schemaVersion", SCHEMA)
         if (version < 1) version = 1
@@ -135,7 +131,9 @@ object SettingsBackup {
         val settings = migrated.optJSONObject("settings") ?: return Outcome.BadFile
         if (!settle(context)) return Outcome.DisconnectFailed
         val tally = Tally()
-        val planned = runCatching { plan(context, settings, migrated.optJSONObject("splitTunnel"), tally) }
+        val planned = runCatching {
+            plan(context, settings, migrated.optJSONObject("splitTunnel"), tally).copy(programs = mergePrograms(migrated, tally))
+        }
             .getOrElse { return Outcome.BadFile }
         val snap = capture(context)
         return runCatching {
@@ -223,6 +221,7 @@ object SettingsBackup {
             .put("createdAt", stamp)
             .put("settings", settings)
             .put("splitTunnel", split)
+            .also { document -> if (!PlatformFeatures.PHONE) document.put(PROGRAMS, programsJson(programsNow(app))) }
     }
 
     private fun plan(context: Context, settings: JSONObject, split: JSONObject?, tally: Tally): Planned {
@@ -366,6 +365,7 @@ object SettingsBackup {
             sniTimeout = sni.DEFAULT_TIMEOUT_MS,
             ai = true,
             routing = AppRoutingSettings(),
+            programs = ProgramChoice(),
             profilesReset = true,
             statusPanel = ConnectPanelMode.COLLAPSED,
             stepsPanel = ConnectPanelMode.COLLAPSED,
@@ -406,6 +406,7 @@ object SettingsBackup {
             .putBoolean(AI_ENABLED, planned.ai)
             .apply()
         AppRoutingPreferences.replace(app, planned.routing)
+        planned.programs?.let { writePrograms(app, it) }
         ConnectPanelStore.get(app).setStatus(planned.statusPanel)
         ConnectPanelStore.get(app).setSteps(planned.stepsPanel)
         val mode = EngineModeStore.get(app).setMode(planned.engine)
@@ -440,11 +441,13 @@ object SettingsBackup {
         val ai: Boolean,
         val routing: AppRoutingSettings,
         val profilesReset: Boolean = false,
+        val programs: ProgramChoice? = null,
         val statusPanel: ConnectPanelMode,
         val stepsPanel: ConnectPanelMode,
     )
 
     private data class Snapshot(
+        val programs: ProgramChoice,
         val theme: AppTheme,
         val language: DrawerLanguage,
         val engine: EngineMode,
@@ -472,6 +475,7 @@ object SettingsBackup {
         val profiles = ProfileStore(app)
         val sni = sniPrefs(app)
         return Snapshot(
+            programs = programsNow(app),
             theme = AppThemeStore.get(app).theme.value,
             language = LanguageStore.get(app).snapshot(),
             engine = EngineModeStore.get(app).snapshot(),
@@ -519,6 +523,7 @@ object SettingsBackup {
             .putBoolean(AI_ENABLED, snap.ai)
             .apply()
         AppRoutingPreferences.replace(app, snap.routing)
+        writePrograms(app, snap.programs)
         ConnectPanelStore.get(app).setStatus(snap.statusPanel)
         ConnectPanelStore.get(app).setSteps(snap.stepsPanel)
         EngineModeStore.get(app).setMode(snap.engine)
@@ -731,6 +736,79 @@ object SettingsBackup {
         return AppRoutingSettings(mode, kept)
     }
 
+    internal data class ProgramChoice(val mode: String = PROGRAM_MODES.first(), val paths: Set<String> = emptySet())
+
+    private fun profileFolder(): String? = runCatching { System.getenv("USERPROFILE") }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun plainFolder(folder: String?): String? = folder?.replace('/', '\\')?.trimEnd('\\')?.takeIf { it.isNotEmpty() }
+
+    internal fun withoutProfile(path: String, profile: String?): String {
+        val home = plainFolder(profile) ?: return path
+        val plain = path.replace('/', '\\')
+        val inside = plain.length > home.length && plain.startsWith(home, ignoreCase = true) && plain[home.length] == '\\'
+        return if (inside) PROFILE_TOKEN + plain.substring(home.length) else path
+    }
+
+    internal fun withProfile(path: String, profile: String?): String? {
+        if (!path.startsWith(PROFILE_TOKEN, ignoreCase = true)) return path
+        val home = plainFolder(profile) ?: return null
+        return home + path.substring(PROFILE_TOKEN.length).replace('/', '\\')
+    }
+
+    internal fun programIsThere(path: String): Boolean = runCatching {
+        val file = java.io.File(path)
+        if (file.isFile) return@runCatching true
+        val version = file.parentFile?.takeIf { VERSION_FOLDER.matches(it.name) } ?: return@runCatching false
+        version.parentFile?.listFiles()?.any { VERSION_FOLDER.matches(it.name) && java.io.File(it, file.name).isFile } == true
+    }.getOrDefault(false)
+
+    internal fun livePrograms(choice: ProgramChoice, exists: (String) -> Boolean = ::programIsThere): ProgramChoice {
+        val paths = choice.paths.filterTo(LinkedHashSet()) { exists(it) }
+        val mode = if (paths.isEmpty() && choice.mode == "only") PROGRAM_MODES.first() else choice.mode
+        return ProgramChoice(mode, paths)
+    }
+
+    internal fun programsJson(choice: ProgramChoice, profile: String? = profileFolder()): JSONObject =
+        JSONObject().put("mode", choice.mode).put("programs", JSONArray(choice.paths.map { withoutProfile(it, profile) }.sorted()))
+
+    internal fun parsePrograms(part: JSONObject, profile: String? = profileFolder()): ProgramChoice? {
+        val mode = part.optString("mode").takeIf { it in PROGRAM_MODES } ?: return null
+        val array = part.optJSONArray("programs") ?: return null
+        val paths = LinkedHashSet<String>()
+        repeat(array.length()) { index ->
+            val path = withProfile(array.optString(index).trim(), profile).orEmpty()
+            if (path.isNotEmpty() && paths.size < MAX_PROGRAMS) paths += path
+        }
+        return ProgramChoice(mode, paths)
+    }
+
+    private fun mergePrograms(document: JSONObject, tally: Tally): ProgramChoice? {
+        if (!document.has(PROGRAMS)) return null
+        if (PlatformFeatures.PHONE) return null
+        val parsed = document.optJSONObject(PROGRAMS)?.let { parsePrograms(it) }
+        val choice = parsed?.let { livePrograms(it) }
+        if (parsed != null && choice != null) tally.ignored += parsed.paths.size - choice.paths.size
+        if (choice == null) tally.ignored++ else tally.applied++
+        return choice
+    }
+
+    private fun programsNow(context: Context): ProgramChoice {
+        val prefs = context.getSharedPreferences(PROGRAM_PREFS, Context.MODE_PRIVATE)
+        return ProgramChoice(
+            mode = prefs.getString("mode", null)?.takeIf { it in PROGRAM_MODES } ?: PROGRAM_MODES.first(),
+            paths = prefs.getStringSet("programs", null).orEmpty().toSet(),
+        )
+    }
+
+    private fun writePrograms(context: Context, choice: ProgramChoice) {
+        if (PlatformFeatures.PHONE) return
+        context.getSharedPreferences(PROGRAM_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString("mode", choice.mode)
+            .putStringSet("programs", choice.paths)
+            .apply()
+    }
+
     private fun packageInstalled(context: Context, packageName: String): Boolean = runCatching {
         val manager = context.packageManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -849,6 +927,9 @@ object SettingsBackup {
             socketProtectEnabled = bag.bool("${p}socket_protect_enabled", current.socketProtectEnabled),
             h2Fingerprint = bag.choice("${p}adv_h2_fingerprint", current.h2Fingerprint, d.h2Fingerprint, PowEngineSettings.H2_FP_CHOICES.toSet()),
             masqueIpVersion = bag.choice("${p}adv_masque_ip_version", current.masqueIpVersion, d.masqueIpVersion, PowEngineSettings.MASQUE_IP_CHOICES.toSet()),
+            masqueH2Sni = bag.text("${p}adv_masque_h2_sni", current.masqueH2Sni, PowEngineSettings::normalizeMasqueH2Sni) ?: d.masqueH2Sni,
+            adaptiveShaping = current.adaptiveShaping,
+            customOpener = current.customOpener,
         ).validated().also { validated ->
             bag.noteDerivedBool("${p}chain_psiphon", validated.chainPsiphon)
         }
@@ -866,6 +947,7 @@ object SettingsBackup {
             } ?: d.bridgeLines,
             socksPort = socks,
             controlPort = control,
+            transportMode = bag.choice("${p}transport_mode", current.transportMode, d.transportMode, TorEngineSettings.TRANSPORT_MODES),
             fragmentMode = bag.choice("${p}fragment_mode", current.fragmentMode, d.fragmentMode, TorEngineSettings.FRAGMENT_MODES),
             fragmentPacket = bag.text("${p}fragment_packet", current.fragmentPacket) { raw ->
                 raw.trim().take(64).ifBlank { null }
@@ -887,6 +969,7 @@ object SettingsBackup {
             logcatMirror = bag.bool("${p}logcat_mirror", current.logcatMirror),
             dualGuards = bag.bool("${p}dual_guards", current.dualGuards),
             throughputScoring = bag.bool("${p}throughput_scoring", current.throughputScoring),
+            riseupExit = bag.bool("${p}riseup_exit", current.riseupExit),
             bigBuffers = bag.bool("${p}big_buffers", current.bigBuffers),
             fastRelays = bag.bool("${p}fast_relays", current.fastRelays),
             multiCircuit = bag.bool("${p}multi_circuit", current.multiCircuit),
@@ -920,6 +1003,8 @@ object SettingsBackup {
             riseupCountry = bag.country("${p}riseupCountry", current.riseupCountry, PowRegions::normalize),
             gateCacheHours = bag.num("${p}gateCacheHours", current.gateCacheHours, d.gateCacheHours) { it in listOf(1, 6, 24) },
             wireGuardOverDirect = current.wireGuardOverDirect,
+            adaptiveShaping = current.adaptiveShaping,
+            masqueH2Sni = bag.text("${p}masqueH2Sni", current.masqueH2Sni, PowEngineSettings::normalizeMasqueH2Sni) ?: d.masqueH2Sni,
             openRung = current.openRung,
             openRungCountry = bag.country("${p}openRungCountry", current.openRungCountry, PowRegions::normalize),
             scanMode = scanMode,
@@ -1036,6 +1121,7 @@ object SettingsBackup {
         settings.putTyped("${p}socket_protect_enabled", "bool", value.socketProtectEnabled)
         settings.putTyped("${p}adv_h2_fingerprint", "string", value.h2Fingerprint)
         settings.putTyped("${p}adv_masque_ip_version", "string", value.masqueIpVersion)
+        settings.putTyped("${p}adv_masque_h2_sni", "string", value.masqueH2Sni)
     }
 
     private fun putTor(settings: JSONObject, value: TorEngineSettings) {
@@ -1043,6 +1129,7 @@ object SettingsBackup {
         settings.putTyped("${p}bridge_lines", "string", value.bridgeLines)
         settings.putTyped("${p}socks_port", "int", value.socksPort)
         settings.putTyped("${p}control_port", "int", value.controlPort)
+        settings.putTyped("${p}transport_mode", "string", value.transportMode)
         settings.putTyped("${p}fragment_mode", "string", value.fragmentMode)
         settings.putTyped("${p}fragment_packet", "string", value.fragmentPacket)
         settings.putTyped("${p}fragment_length", "int", value.fragmentLength)
@@ -1060,6 +1147,7 @@ object SettingsBackup {
         settings.putTyped("${p}logcat_mirror", "bool", value.logcatMirror)
         settings.putTyped("${p}dual_guards", "bool", value.dualGuards)
         settings.putTyped("${p}throughput_scoring", "bool", value.throughputScoring)
+        settings.putTyped("${p}riseup_exit", "bool", value.riseupExit)
         settings.putTyped("${p}big_buffers", "bool", value.bigBuffers)
         settings.putTyped("${p}fast_relays", "bool", value.fastRelays)
         settings.putTyped("${p}multi_circuit", "bool", value.multiCircuit)
@@ -1078,6 +1166,7 @@ object SettingsBackup {
         settings.putTyped("${p}exitProvider", "string", value.exitProvider.id)
         settings.putTyped("${p}gateCountry", "string", value.gateCountry)
         settings.putTyped("${p}openRungCountry", "string", value.openRungCountry)
+        settings.putTyped("${p}masqueH2Sni", "string", value.masqueH2Sni)
         settings.putTyped("${p}riseupCountry", "string", value.riseupCountry)
         settings.putTyped("${p}gateCacheHours", "int", value.gateCacheHours)
         settings.putTyped("${p}exitCountryCode", "string", value.exitCountryCode)
@@ -1129,6 +1218,13 @@ object SettingsBackup {
     }
 
     private const val MAX_BYTES = 2 * 1024 * 1024
+    private const val PROGRAMS = "windowsPrograms"
+    private const val PROGRAM_PREFS = "windows_programs"
+    private const val MAX_PROGRAMS = 400
+    private const val PROFILE_TOKEN = "%USERPROFILE%"
+    private val VERSION_FOLDER = Regex("app-\\d.*", RegexOption.IGNORE_CASE)
+
+    private val PROGRAM_MODES = listOf("all", "except", "only")
     private const val ADV = "advanced_runtime_settings/"
     private const val POW = "uac_pow_engine_v1/"
     private const val TOR = "tor_engine_v1/"
@@ -1185,7 +1281,7 @@ object SettingsBackup {
         "${POW}key_fetch", "${POW}psiphon_tunnel_pool", "${POW}quic_tuned",
         "${POW}adv_logcat_mirror", "${POW}adv_h2_obfuscation", "${POW}adv_tun_mtu",
         "${POW}adv_h2_fragment_mode", "${POW}socket_protect_enabled",
-        "${POW}adv_h2_fingerprint", "${POW}adv_masque_ip_version",
+        "${POW}adv_h2_fingerprint", "${POW}adv_masque_ip_version", "${POW}adv_masque_h2_sni",
         "${TOR}bridge_lines", "${TOR}socks_port", "${TOR}control_port", "${TOR}fragment_mode",
         "${TOR}fragment_packet", "${TOR}fragment_length", "${TOR}fragment_delay",
         "${TOR}exit_country", "${TOR}exit_strict", "${TOR}fast_exit", "${TOR}block_udp",
@@ -1193,7 +1289,7 @@ object SettingsBackup {
         "${TOR}bridge_refresh", "${TOR}bridge_refresh_url", "${TOR}logcat_mirror",
         "${TOR}dual_guards", "${TOR}throughput_scoring", "${TOR}big_buffers", "${TOR}fast_relays",
         "${TOR}multi_circuit", "${TOR}slow_circuit_swap", "${TOR}tun_mtu",
-        "${DIRECT}adaptiveClientHello", "${DIRECT}wireGuardOverDirect", "${DIRECT}exitCountryCode", "${DIRECT}exitProvider", "${DIRECT}riseupCountry", "${DIRECT}gateCountry", "${DIRECT}gateCacheHours", "${DIRECT}openRungCountry",
+        "${DIRECT}adaptiveClientHello", "${DIRECT}wireGuardOverDirect", "${DIRECT}exitCountryCode", "${DIRECT}exitProvider", "${DIRECT}riseupCountry", "${DIRECT}gateCountry", "${DIRECT}gateCacheHours", "${DIRECT}openRungCountry", "${DIRECT}masqueH2Sni",
         "${DIRECT}strictDns", "${DIRECT}learnRoutes", "${DIRECT}scanMode", "${DIRECT}scanRangesByLatency", "${DIRECT}autoSelectDns",
         "${DIRECT}fragmentEnabled",
         "${DIRECT}variant", "${DIRECT}helloLengths", "${DIRECT}helloDelays", "${DIRECT}helloMaxSplit",

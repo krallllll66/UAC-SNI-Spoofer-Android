@@ -75,7 +75,6 @@ data class SniMakerTestSession(
     val settings: com.uacspoofer.mobile.settings.AdvancedSettingsData,
     val network: NetworkFingerprint,
     val initialPreferredCandidateId: String?,
-    /** Screened Cloudflare edges every config in the list is measured over. */
     val cleanEdges: List<MciEdge> = emptyList(),
 )
 
@@ -187,10 +186,6 @@ class ProfileLatencyTester(context: Context) {
     )
     private val transferProbe = RouteTransferProbe()
 
-    /**
-     * Pre-connect delay for the first engine (`xray_cf`) on the Configs speed button.
-     * Spins a temporary Xray SOCKS, then probes SOCKS5 HTTP/80 generate_204.
-     */
     suspend fun measure(profile: ProxyProfile): Long =
         measureInternal(
             profile = profile,
@@ -201,15 +196,6 @@ class ProfileLatencyTester(context: Context) {
             parallelProbes = false,
         ).latencyMs
 
-    /**
-     * Runs the connect-rescue clean-IP screening once before the list is measured.
-     *
-     * Without it every config in the list is probed over whatever default edges the planner
-     * falls back to, so a config can look dead when only the edge was unreachable. Screening
-     * first means each config is judged over edges already proven to work on this network,
-     * which makes the list faster and the verdicts trustworthy. The screening is best effort:
-     * if it yields nothing the planner keeps its previous behaviour exactly.
-     */
     suspend fun prepareSniMakerSession(): SniMakerTestSession = withContext(Dispatchers.IO) {
         val settings = settingsStore.snapshot().validated()
         val networkContext = fingerprintResolver.captureAdaptiveContext()

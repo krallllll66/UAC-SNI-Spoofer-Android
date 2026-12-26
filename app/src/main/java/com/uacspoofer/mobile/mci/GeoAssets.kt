@@ -9,17 +9,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.ZipFile
 
-/**
- * Bundled + updatable Xray geoip.dat / geosite.dat (Iran-v2ray-rules style).
- * Shipped inside libv2ray AAR assets; optional download from Chocolate4U releases.
- */
 object GeoAssets {
     const val GEOIP = "geoip.dat"
     const val GEOSITE = "geosite.dat"
     private const val STAMP = "geo-assets.stamp"
     private const val SOURCE = "Chocolate4U/Iran-v2ray-rules"
 
-    /** Latest release assets (follows GitHub "latest" redirect). */
     const val GEOIP_URL =
         "https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geoip.dat"
     const val GEOSITE_URL =
@@ -33,7 +28,6 @@ object GeoAssets {
         val source: String = SOURCE,
     )
 
-    /** Idempotent; safe to call on every connect. */
     @Synchronized
     fun ensure(context: Context): File {
         val dir = context.applicationContext.filesDir
@@ -76,10 +70,6 @@ object GeoAssets {
         )
     }
 
-    /**
-     * Downloads latest geoip.dat + geosite.dat from Chocolate4U/Iran-v2ray-rules.
-     * Replaces files in filesDir; callers should [DomesticDirect.reloadFromFiles] after.
-     */
     @Synchronized
     fun updateFromNetwork(context: Context): Status {
         val dir = context.applicationContext.filesDir

@@ -83,7 +83,7 @@ internal fun DirectDomainsSheet(
         onDismissRequest = onDismiss,
         sheetState = state,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = UacColors.SettingsSurface,
+        containerColor = UacColors.SettingsSurface.compositeOver(UacColors.BackgroundMiddle),
         contentColor = UacColors.TextPrimary,
         dragHandle = {
             Box(
@@ -121,7 +121,7 @@ internal fun DirectDomainsAction(
     onClick: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -220,7 +220,7 @@ internal fun DirectDomainEditor(
             modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
             singleLine = true,
             shape = RoundedCornerShape(13.dp),
-            label = { Text(homeText("Domain address", "آدرس دامنه")) },
+            label = { Text(homeText("Domain address", "آدرس دامنه"), fontFamily = homeLocalizedFont()) },
             placeholder = {
                 Text(
                     "example.com",
@@ -246,7 +246,7 @@ internal fun DirectDomainsImportDialog(
     onConfirm: () -> Unit,
 ) {
     val count = preview.newHosts.size
-    val addLabel = homeText(if (count == 1) "Add 1 domain" else "Add $count domains", "افزودن $count دامنه")
+    val addLabel = homeText(if (count == 1) "Add 1 domain" else "Add $count domains", "افزودن ${faDigits(count)} دامنه")
     DirectDomainsPanelDialog(
         title = homeText("Review domain list", "پیش‌نمایش فهرست دامنه‌ها"),
         icon = Icons.AutoMirrored.Outlined.PlaylistAdd,
@@ -278,7 +278,7 @@ internal fun DirectDomainsImportDialog(
                 if (count > 4) {
                     val remaining = count - 4
                     Text(
-                        homeText("and $remaining more", "و $remaining دامنهٔ دیگر"),
+                        homeText("and $remaining more", "و ${faDigits(remaining)} دامنهٔ دیگر"),
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                         color = UacColors.TextSecondary, fontSize = 12.sp,
                     )

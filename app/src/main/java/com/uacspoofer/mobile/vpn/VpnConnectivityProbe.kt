@@ -1,19 +1,19 @@
 package com.uacspoofer.mobile.vpn
 
 import android.net.Network
+import com.uacspoofer.mobile.auto.withoutWaiting
 import com.uacspoofer.mobile.mci.MciConfig
+import com.uacspoofer.mobile.mci.ProbeTarget
 import com.uacspoofer.mobile.settings.AdvancedSettingsData
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
 
 data class ProbeResult(
@@ -30,9 +30,12 @@ data class ProbeResult(
     fun hasSuccessfulPayload(): Boolean = succeededTargets > 0 && totalBytes > 0
 }
 
-class VpnConnectivityProbe(
+class VpnConnectivityProbe internal constructor(
     private val statsProvider: () -> TunStats,
+    private val fetch: (suspend (ProbeTarget, alive: () -> Unit) -> TargetOutcome)?,
 ) {
+    constructor(statsProvider: () -> TunStats) : this(statsProvider, null)
+
     
     suspend fun verify(): ProbeResult = verifyTargets(
         requireAllTargets = true,
@@ -52,19 +55,46 @@ class VpnConnectivityProbe(
     suspend fun verifyRuntime(
         socksAddress: String = MciConfig.LOCAL_SOCKS_ADDRESS,
         socksPort: Int = MciConfig.LOCAL_SOCKS_PORT,
-        totalTimeoutMs: Long = MciConfig.PROBE_TOTAL_TIMEOUT_MS,
-        socketTimeoutMs: Int = 4_000,
-    ): ProbeResult = verifyTargets(
-        requireAllTargets = false,
-        attemptAllTargets = false,
+    ): ProbeResult = verifyRuntime(socksAddress, socksPort, ProbeLimits.PATIENT, dns = null).http
+
+    internal suspend fun verifyRuntime(
+        socksAddress: String,
+        socksPort: Int,
+        limits: ProbeLimits,
+        dns: (suspend () -> DnsProbeResult)?,
+    ): RouteCheck = race(
+        limits = limits,
+        together = 1,
         socksAddress = socksAddress,
         socksPort = socksPort,
+        readBytes = MciConfig.PROBE_READ_BYTES_PER_TARGET,
         requireTrafficGrowth = false,
-        totalTimeoutMs = totalTimeoutMs,
-        readBytesPerTarget = MciConfig.PROBE_READ_BYTES_PER_TARGET,
-        network = null,
-        socketTimeoutMs = socketTimeoutMs,
+        dns = dns,
     )
+
+    internal suspend fun verifyConnect(
+        settings: AdvancedSettingsData,
+        limits: ProbeLimits,
+        dns: suspend () -> DnsProbeResult,
+    ): RouteCheck = race(
+        limits = limits,
+        together = MciConfig.PROBE_TARGETS.size,
+        socksAddress = settings.socksAddress,
+        socksPort = settings.socksPort,
+        readBytes = CANDIDATE_READ_BYTES_PER_TARGET,
+        requireTrafficGrowth = false,
+        dns = dns,
+    )
+
+    internal suspend fun verifyConnectTun(): ProbeResult = race(
+        limits = ProbeLimits.PATIENT,
+        together = 1,
+        socksAddress = null,
+        socksPort = 0,
+        readBytes = CONFIRMATION_READ_BYTES_PER_TARGET,
+        requireTrafficGrowth = true,
+        dns = null,
+    ).http
 
     suspend fun verifyCandidate(
         settings: AdvancedSettingsData,
@@ -114,16 +144,49 @@ class VpnConnectivityProbe(
         network = network,
     )
 
-    suspend fun verifyTunRuntime(network: Network? = null): ProbeResult = verifyTargets(
-        requireAllTargets = false,
-        attemptAllTargets = false,
+    suspend fun verifyTunRuntime(): ProbeResult = race(
+        limits = ProbeLimits.PATIENT,
+        together = 1,
         socksAddress = null,
         socksPort = 0,
+        readBytes = MciConfig.PROBE_READ_BYTES_PER_TARGET,
         requireTrafficGrowth = true,
-        totalTimeoutMs = TUN_RUNTIME_TOTAL_TIMEOUT_MS,
-        readBytesPerTarget = MciConfig.PROBE_READ_BYTES_PER_TARGET,
-        network = network,
-    )
+        dns = null,
+    ).http
+
+    private suspend fun race(
+        limits: ProbeLimits,
+        together: Int,
+        socksAddress: String?,
+        socksPort: Int,
+        readBytes: Int,
+        requireTrafficGrowth: Boolean,
+        dns: (suspend () -> DnsProbeResult)?,
+    ): RouteCheck {
+        val startedNs = System.nanoTime()
+        val before = statsProvider()
+        val nonce = startedNs.toString(16)
+        val targets = MciConfig.PROBE_TARGETS
+        val result = raceProbes(
+            targets = targets.size,
+            together = together,
+            limits = limits,
+            fetch = { index, alive ->
+                val target = targets[index]
+                fetch?.invoke(target, alive) ?: probeTarget(
+                    target.name, target.url, nonce, socksAddress, socksPort, readBytes, null, limits.answerMs, alive,
+                )
+            },
+            dns = dns,
+        )
+        val outcomes = result.outcomes.ifEmpty {
+            listOf(TargetOutcome("HTTPS", 0, 0L, "no answer within the time limit"))
+        }
+        return RouteCheck(
+            http = summarize(outcomes, requireAllTargets = false, requireTrafficGrowth, before, startedNs),
+            dns = result.dns,
+        )
+    }
 
     private suspend fun verifyTargets(
         requireAllTargets: Boolean,
@@ -140,9 +203,6 @@ class VpnConnectivityProbe(
             val startedNs = System.nanoTime()
             val before = statsProvider()
             val nonce = System.nanoTime().toString(16)
-            val successes = mutableListOf<String>()
-            val failures = mutableListOf<String>()
-            val latencySamples = mutableListOf<Long>()
             val outcomes = if (attemptAllTargets) {
                 coroutineScope {
                     MciConfig.PROBE_TARGETS.map { target ->
@@ -178,6 +238,24 @@ class VpnConnectivityProbe(
                 }
                 sequential
             }
+            summarize(outcomes, requireAllTargets, requireTrafficGrowth, before, startedNs)
+        } ?: ProbeResult(
+            success = false,
+            totalBytes = 0,
+            detail = "probe timed out after $totalTimeoutMs ms",
+            durationMs = totalTimeoutMs,
+        )
+
+    private suspend fun summarize(
+        outcomes: List<TargetOutcome>,
+        requireAllTargets: Boolean,
+        requireTrafficGrowth: Boolean,
+        before: TunStats,
+        startedNs: Long,
+    ): ProbeResult {
+            val successes = mutableListOf<String>()
+            val failures = mutableListOf<String>()
+            val latencySamples = mutableListOf<Long>()
             outcomes.forEach { outcome ->
                 if (outcome.bytes >= MciConfig.PROBE_MIN_BYTES_PER_TARGET) {
                     successes += outcome.name
@@ -200,7 +278,7 @@ class VpnConnectivityProbe(
                 successes.isNotEmpty()
             }
             val success = payloadSuccess && (!requireTrafficGrowth || crossedTun)
-            ProbeResult(
+            return ProbeResult(
                 success = success,
                 totalBytes = total,
                 detail = if (success) {
@@ -227,12 +305,7 @@ class VpnConnectivityProbe(
                 txDelta = txDelta,
                 rxDelta = rxDelta,
             )
-        } ?: ProbeResult(
-            success = false,
-            totalBytes = 0,
-            detail = "probe timed out after $totalTimeoutMs ms",
-            durationMs = totalTimeoutMs,
-        )
+    }
 
     private suspend fun probeTarget(
         name: String,
@@ -243,10 +316,11 @@ class VpnConnectivityProbe(
         readBytes: Int,
         network: Network?,
         socketTimeoutMs: Int,
+        alive: () -> Unit = {},
     ): TargetOutcome {
         val startedNs = System.nanoTime()
         return try {
-            val count = runInterruptible(Dispatchers.IO) {
+            val count = withoutWaiting {
                 downloadProbeBytes(
                     url = "$url?uac_nonce=$nonce",
                     socksAddress = socksAddress,
@@ -254,6 +328,7 @@ class VpnConnectivityProbe(
                     readBytes = readBytes,
                     network = network,
                     socketTimeoutMs = socketTimeoutMs,
+                    alive = alive,
                 )
             }
             TargetOutcome(
@@ -280,7 +355,8 @@ class VpnConnectivityProbe(
         socksPort: Int,
         readBytes: Int,
         network: Network?,
-        socketTimeoutMs: Int = 4_000,
+        socketTimeoutMs: Int,
+        alive: () -> Unit,
     ): Int {
         val target = URL(url)
         val connection = if (socksAddress == null) {
@@ -301,6 +377,8 @@ class VpnConnectivityProbe(
             connection.setRequestProperty("Cache-Control", "no-cache, no-store")
             connection.setRequestProperty("Pragma", "no-cache")
             connection.setRequestProperty("User-Agent", "UAC-SNI-Spoofer-Android/0.1")
+            connection.connect()
+            alive()
             val status = connection.responseCode
             check(status in 200..399) { "HTTP $status from $url" }
             return connection.inputStream.use { input ->
@@ -331,13 +409,7 @@ class VpnConnectivityProbe(
         private const val CONFIRMATION_TOTAL_TIMEOUT_MS = 9_000L
         private const val CONFIRMATION_READ_BYTES_PER_TARGET = 1_024
         private const val TUN_CANDIDATE_TOTAL_TIMEOUT_MS = 7_000L
-        private const val TUN_RUNTIME_TOTAL_TIMEOUT_MS = 6_000L
     }
-
-    private data class TargetOutcome(
-        val name: String,
-        val bytes: Int,
-        val latencyMs: Long,
-        val failure: String?,
-    )
 }
+
+internal data class RouteCheck(val http: ProbeResult, val dns: DnsProbeResult?)

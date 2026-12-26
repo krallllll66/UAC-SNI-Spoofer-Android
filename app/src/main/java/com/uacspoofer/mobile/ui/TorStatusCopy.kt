@@ -28,7 +28,7 @@ internal object TorStatusCopy {
 
     fun errorHint(persian: Boolean, detail: String): String? {
         if (detail.isBlank()) return null
-        return if (persian) persianDetail(detail, TorPhase.FAILED, showRouteProgress = false) else detail
+        return ConnectFailureCopy.text(persian, detail)
     }
 
     private fun englishDetail(detail: String, phase: TorPhase, showRouteProgress: Boolean): String {

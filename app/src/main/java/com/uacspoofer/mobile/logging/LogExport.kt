@@ -17,7 +17,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Turns the in-memory live log into a plain .txt file the user can save. */
 object LogExport {
     data class Snapshot(val text: String, val lineCount: Int, val bytes: Long, val fileName: String)
 
@@ -63,7 +62,6 @@ object LogExport {
         EngineMode.UAC_DIRECT -> "Engine 4 - UAC Direct"
     }
 
-    /** Writes the text to the place the user picked in the system file dialog. */
     fun writeTo(context: Context, uri: Uri, text: String): Boolean = runCatching {
         context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
             out.write(text.toByteArray(Charsets.UTF_8))

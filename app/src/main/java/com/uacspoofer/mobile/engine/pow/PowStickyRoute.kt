@@ -3,19 +3,6 @@ package com.uacspoofer.mobile.engine.pow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Sticky tunnel choice for "two tunnels at once".
- *
- * Psiphon's own TunnelPoolSize hands port forwards to its tunnels round-robin, and
- * the pooled tunnels are always different servers, so one service saw two exit IPs
- * and IP-bound CDN links (Instagram/Facebook video) stopped after a few seconds.
- * Here every connection of one service (Instagram with its CDNs, YouTube with
- * Google, ...) is pinned to one of the two independent Psiphon tunnels, so the
- * service always sees one exit IP, while different services spread over both.
- *
- * A pin only moves when its tunnel stops answering, and then it stays on the
- * survivor so the exit IP of that service changes at most once.
- */
 internal object PowStickyRoute {
     const val TUNNEL_1 = 0
     const val TUNNEL_2 = 1
@@ -24,15 +11,12 @@ internal object PowStickyRoute {
 
     data class Choice(val tunnel: Int, val group: String, val fresh: Boolean, val moved: Boolean)
 
-    /** Domains whose connections must share one exit IP. Matched by suffix. */
     private val SERVICE_GROUPS: Map<String, String> = listOf(
         "meta" to listOf(
             "instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "facebook.net",
             "fb.com", "fb.me", "fbsbx.com", "messenger.com", "m.me", "whatsapp.com",
             "whatsapp.net", "wa.me", "threads.net", "threads.com", "meta.com",
         ),
-        // YouTube video URLs are signed for the IP that asked the Google API
-        // (googleapis.com), so YouTube and Google must share one tunnel.
         "google" to listOf(
             "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
             "googlevideo.com", "youtube.com", "youtu.be", "ytimg.com", "ggpht.com",
@@ -61,7 +45,6 @@ internal object PowStickyRoute {
         "paypal" to listOf("paypal.com", "paypalobjects.com"),
     ).flatMap { (group, domains) -> domains.map { it to group } }.toMap()
 
-    /** The two heaviest services start on different tunnels; the rest are hashed. */
     private val FIXED_TUNNEL = mapOf("meta" to TUNNEL_2, "google" to TUNNEL_1)
 
     private val SECOND_LEVEL = setOf("co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go")
@@ -71,7 +54,6 @@ internal object PowStickyRoute {
     private val logLines = AtomicInteger(0)
     @Volatile private var pinning = false
 
-    /** True once tunnel 2 has been up in this session; until then nothing is pinned. */
     val active: Boolean get() = pinning
 
     fun groupOf(target: String): String {
@@ -100,7 +82,6 @@ internal object PowStickyRoute {
         return labels.subList(n - take, n).joinToString(".")
     }
 
-    /** Stable FNV-1a hash: the same group lands on the same tunnel in every session. */
     fun preferredFor(group: String): Int {
         FIXED_TUNNEL[group]?.let { return it }
         var hash = 0x811c9dc5.toInt()
@@ -133,7 +114,6 @@ internal object PowStickyRoute {
         }
     }
 
-    /** The pinned tunnel did not answer locally; keep the group on the other one from now on. */
     fun moveTo(group: String, tunnel: Int) {
         if (pinning) pins[group] = tunnel
     }

@@ -27,7 +27,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,14 +51,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Small sheet on the log screen: save the log as a .txt file. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LogExportSheet(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val snapshot = remember { LogExport.snapshot(context) }
+    val snapshot by produceState<LogExport.Snapshot?>(initialValue = null) {
+        value = withContext(Dispatchers.Default) { LogExport.snapshot(context) }
+    }
     val accent = UacColors.DisconnectedBlue
 
     val savedMsg = homeText("Log file saved", "فایل لاگ ذخیره شد")
@@ -72,12 +74,13 @@ internal fun LogExportSheet(onDismiss: () -> Unit) {
     val saver = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        val ready = snapshot
+        if (uri == null || ready == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { LogExport.writeTo(context, uri, snapshot.text) }
+            val ok = withContext(Dispatchers.IO) { LogExport.writeTo(context, uri, ready.text) }
             Toast.makeText(context, if (ok) savedMsg else saveFailedMsg, Toast.LENGTH_SHORT).show()
             if (ok) {
-                AppLogRepository.info(LogSource.APP, "Log saved as ${snapshot.fileName}")
+                AppLogRepository.info(LogSource.APP, "Log saved as ${ready.fileName}")
                 close()
             }
         }
@@ -125,11 +128,17 @@ internal fun LogExportSheet(onDismiss: () -> Unit) {
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
+                        val ready = snapshot
                         Text(
-                            homeText(
-                                "${snapshot.lineCount} lines · ${sizeLabel(snapshot.bytes)}",
-                                "${snapshot.lineCount} خط · ${sizeLabelFa(snapshot.bytes)}",
-                            ),
+                            if (ready == null) {
+                                homeText("Preparing…", "در حال آماده‌سازی…")
+                            } else {
+                                // Persian digits inside the Persian sentence.
+                                homeText(
+                                    "${ready.lineCount} lines · ${sizeLabel(ready.bytes)}",
+                                    settingsPersianDigits("${ready.lineCount} خط · ${sizeLabelFa(ready.bytes)}"),
+                                )
+                            },
                             color = UacColors.TextSecondary,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -143,14 +152,14 @@ internal fun LogExportSheet(onDismiss: () -> Unit) {
                         tint = accent,
                         title = homeText("Save file", "ذخیره فایل"),
                         hint = homeText("Pick where to keep it", "هر جا خواستی نگهش دار"),
-                        onClick = { saver.launch(snapshot.fileName) },
+                        onClick = { snapshot?.let { saver.launch(it.fileName) } },
                     )
                 }
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
+                        .height(48.dp)
                         .clip(PowShape)
                         .clickable { close() },
                     contentAlignment = Alignment.Center,
@@ -192,7 +201,7 @@ private fun LogExportOption(
                 color = UacColors.TextPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
@@ -200,7 +209,7 @@ private fun LogExportOption(
                 color = UacColors.TextSecondary,
                 fontSize = PowHintSize,
                 lineHeight = PowHintLine,
-                maxLines = 1,
+                maxLines = 2,
                 textAlign = TextAlign.Start,
                 overflow = TextOverflow.Ellipsis,
             )

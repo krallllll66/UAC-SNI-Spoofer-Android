@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.engine.pow
 
 import android.content.Context
+import java.io.File
 import java.util.Locale
 
 internal data class PowIdentityStatus(
@@ -40,8 +41,11 @@ internal data class PowIdentityStatus(
             modifiedAtMs = 0L,
         )
 
-        fun read(context: Context): PowIdentityStatus {
-            val file = PowCoreConfig.identityPath(context)
+        fun read(context: Context): PowIdentityStatus = read(PowCoreConfig.identityPath(context))
+
+        fun readWireGuard(context: Context): PowIdentityStatus = read(PowCoreConfig.wireGuardIdentityPath(context))
+
+        private fun read(file: File): PowIdentityStatus {
             if (!file.isFile) return EMPTY
             val fields = runCatching { parseTomlScalars(file.readText()) }.getOrDefault(emptyMap())
             val token = fields["access_token"].orEmpty()
@@ -65,6 +69,12 @@ internal data class PowIdentityStatus(
 
         fun forget(context: Context): Boolean =
             PowCoreConfig.identityPath(context).let { file -> file.isFile && file.delete() }
+
+        fun forgetWireGuard(context: Context): Boolean =
+            PowCoreConfig.wireGuardIdentityPath(context).let { file -> file.isFile && file.delete() }
+
+        fun forgetInUse(context: Context, recipe: String): Boolean =
+            if (PowCoreConfig.usesWireGuardKey(recipe)) forgetWireGuard(context) else forget(context)
 
         fun parseTomlScalars(text: String): Map<String, String> {
             val out = linkedMapOf<String, String>()

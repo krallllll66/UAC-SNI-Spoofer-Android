@@ -10,15 +10,13 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * SOCKS5 CONNECT-only split used by Tor (and reusable): Iranian hosts leave on the
- * phone network; everything else is forwarded to [upstreamPort] (Tor / proxy).
- */
 internal object DomesticSocksSplit {
     private const val CMD_CONNECT = 0x01
-    private const val UPSTREAM_TIMEOUT_MS = 8_000
+    private const val HANDSHAKE_TIMEOUT_MS = 8_000
+    private const val UPSTREAM_ANSWER_MS = 45_000
+    private const val HALF_CLOSED_IDLE_MS = 60_000L
     private const val DOMESTIC_TIMEOUT_MS = 4_000
     private val OK = byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
     private val CMD_NOT_SUPPORTED = byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
@@ -26,6 +24,7 @@ internal object DomesticSocksSplit {
     private val running = AtomicBoolean(false)
     private val live = ConcurrentHashMap.newKeySet<Socket>()
     private val logged = AtomicBoolean(false)
+    private val domestic = DomesticConnect()
     @Volatile private var trafficPaused = false
 
     @Volatile private var server: ServerSocket? = null
@@ -54,9 +53,10 @@ internal object DomesticSocksSplit {
                 val client = try {
                     socket.accept()
                 } catch (_: Throwable) {
-                    break
+                    if (socket.isClosed || runCatching { Thread.sleep(100) }.isFailure) break
+                    continue
                 }
-                Thread({ handle(client) }, "domestic-split").apply { isDaemon = true; start() }
+                runCatching { worker("domestic-split") { handle(client) } }.onFailure { runCatching { client.close() } }
             }
         }, "domestic-split-accept").apply { isDaemon = true; start() }
         AppLogRepository.info(LogSource.TOR, "DomesticSocksSplit listen=$listenPort upstream=$upstreamSocksPort")
@@ -64,15 +64,13 @@ internal object DomesticSocksSplit {
     }
 
     fun setTrafficPaused(paused: Boolean) {
+        if (trafficPaused == paused) return
         trafficPaused = paused
         logged.set(false)
-        if (paused) {
-            val n = live.size
-            live.forEach { runCatching { it.close() } }
-            live.clear()
-            if (n > 0) {
-                AppLogRepository.info(LogSource.TOR, "Pause: dropped $n live sockets (direct-only)")
-            }
+        val n = live.size
+        live.forEach { runCatching { it.close() } }
+        if (n > 0) {
+            AppLogRepository.info(LogSource.TOR, "${if (paused) "Pause" else "Resume"}: dropped $n live sockets")
         }
     }
 
@@ -86,12 +84,14 @@ internal object DomesticSocksSplit {
         acceptThread = null
         live.forEach { runCatching { it.close() } }
         live.clear()
+        domestic.forget()
     }
 
     private fun handle(client: Socket) {
         var upstream: Socket? = null
         try {
-            client.soTimeout = UPSTREAM_TIMEOUT_MS
+            track(client)
+            client.soTimeout = HANDSHAKE_TIMEOUT_MS
             client.tcpNoDelay = true
             val input = client.getInputStream()
             val output = client.getOutputStream()
@@ -125,7 +125,6 @@ internal object DomesticSocksSplit {
                 output.flush()
                 pipe(client, upstream!!)
             } else if (trafficPaused) {
-                // Hard stop: never fall through to Tor while paused.
                 AppLogRepository.warning(LogSource.TOR, "Pause: direct failed; refusing Tor upstream")
                 output.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
                 output.flush()
@@ -140,11 +139,10 @@ internal object DomesticSocksSplit {
         } catch (_: Throwable) {
         } finally {
             upstream?.let { untrack(it); runCatching { it.close() } }
+            untrack(client)
             runCatching { client.close() }
         }
     }
-
-
 
     private fun connectPausedDirect(request: ByteArray): Socket? {
         val atyp = request.getOrNull(3)?.toInt()?.and(0xff) ?: return null
@@ -169,7 +167,6 @@ internal object DomesticSocksSplit {
                     if (raw.size == 4) {
                         val a0 = raw[0].toInt() and 0xff
                         val a1 = raw[1].toInt() and 0xff
-                        // hev mapdns 100.64/10 and Tor MAP_DNS 198.18/15 are not real hosts.
                         if ((a0 == 100 && a1 in 64..127) || (a0 == 198 && a1 in 18..19)) {
                             runCatching { direct.close() }
                             return null
@@ -197,34 +194,34 @@ internal object DomesticSocksSplit {
         if (!DomesticDirect.enabled) return null
         val hostPort = domainHostPort(request) ?: return null
         if (!DomesticDirect.isDomesticHost(hostPort.first) || hostPort.second <= 0) return null
-        val direct = Socket()
-        return try {
-            direct.tcpNoDelay = true
-            direct.connect(InetSocketAddress(hostPort.first, hostPort.second), DOMESTIC_TIMEOUT_MS)
-            direct
-        } catch (_: Throwable) {
-            runCatching { direct.close() }
-            null
-        }
+        return domestic.open(hostPort.first, hostPort.second)
     }
 
     private fun connectUpstream(request: ByteArray): Socket {
         val up = Socket()
-        up.tcpNoDelay = true
-        up.connect(InetSocketAddress("127.0.0.1", upstreamPort), UPSTREAM_TIMEOUT_MS)
-        up.soTimeout = UPSTREAM_TIMEOUT_MS
-        val out = up.getOutputStream()
-        out.write(byteArrayOf(0x05, 0x01, 0x00))
-        out.flush()
-        val auth = readExact(up.getInputStream(), 2)
-        if (auth[0] != 0x05.toByte() || auth[1] != 0x00.toByte()) error("upstream socks auth")
-        out.write(request)
-        out.flush()
-        // Consume SOCKS reply
-        val repHead = readExact(up.getInputStream(), 4)
-        readAddress(up.getInputStream(), repHead[3].toInt() and 0xff)
-        if (repHead[1].toInt() != 0) error("upstream socks rejected")
-        return up
+        track(up)
+        try {
+            up.tcpNoDelay = true
+            up.connect(InetSocketAddress("127.0.0.1", upstreamPort), HANDSHAKE_TIMEOUT_MS)
+            up.soTimeout = HANDSHAKE_TIMEOUT_MS
+            val out = up.getOutputStream()
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val auth = readExact(up.getInputStream(), 2)
+            if (auth[0] != 0x05.toByte() || auth[1] != 0x00.toByte()) error("upstream socks auth")
+            up.soTimeout = UPSTREAM_ANSWER_MS
+            out.write(request)
+            out.flush()
+            // Consume SOCKS reply
+            val repHead = readExact(up.getInputStream(), 4)
+            readAddress(up.getInputStream(), repHead[3].toInt() and 0xff)
+            if (repHead[1].toInt() != 0) error("upstream socks rejected")
+            return up
+        } catch (error: Throwable) {
+            untrack(up)
+            runCatching { up.close() }
+            throw error
+        }
     }
 
     private fun domainHostPort(request: ByteArray): Pair<String, Int>? {
@@ -246,31 +243,43 @@ internal object DomesticSocksSplit {
         else -> error("bad atyp")
     }
 
+    private fun worker(name: String, work: () -> Unit): Thread =
+        Thread(null, work, name, 192L * 1024).apply { isDaemon = true; start() }
+
     private fun pipe(a: Socket, b: Socket) {
-        // Peer resets are normal for SOCKS pipes; never let them crash the process.
-        val t1 = Thread({
-            runCatching { copy(a.getInputStream(), b.getOutputStream()) }
-        }, "split-up").apply { isDaemon = true; start() }
+        runCatching { a.soTimeout = 0; b.soTimeout = 0 }
+        val lastDown = AtomicLong(System.nanoTime())
+        val down = Thread.currentThread()
+        val t1 = worker("split-up") {
+            val saidEverything = runCatching { copy(a.getInputStream(), b.getOutputStream()) }.getOrDefault(false)
+            lastDown.set(System.nanoTime())
+            while (saidEverything && down.isAlive && !b.isClosed && System.nanoTime() - lastDown.get() < HALF_CLOSED_IDLE_MS * 1_000_000) {
+                if (runCatching { Thread.sleep(1_000) }.isFailure) break
+            }
+            runCatching { b.close() }
+        }
         try {
-            runCatching { copy(b.getInputStream(), a.getOutputStream()) }
+            runCatching { copy(b.getInputStream(), a.getOutputStream(), lastDown) }
         } finally {
             runCatching { a.shutdownInput() }
             runCatching { b.shutdownOutput() }
+            t1.interrupt()
             runCatching { t1.join(500) }
         }
     }
 
-    private fun copy(input: InputStream, output: OutputStream) {
-        val buf = ByteArray(32 * 1024)
+    private fun copy(input: InputStream, output: OutputStream, seen: AtomicLong? = null): Boolean {
+        val buf = ByteArray(16 * 1024)
         try {
             while (true) {
                 val n = input.read(buf)
-                if (n <= 0) break
+                if (n <= 0) return true
+                seen?.set(System.nanoTime())
                 output.write(buf, 0, n)
                 output.flush()
             }
         } catch (_: java.io.IOException) {
-            // Connection reset / broken pipe: end this direction quietly.
+            return false
         }
     }
 

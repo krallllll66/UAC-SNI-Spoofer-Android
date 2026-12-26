@@ -21,9 +21,9 @@ enum class DirectExitProvider(val id: String) {
 }
 
 enum class DirectScanMode(val id: String, internal val startupTimeoutMs: Long) {
-    TURBO("turbo", 75_000),
-    BALANCED("balanced", 90_000),
-    DEEP("thorough", 105_000);
+    TURBO("turbo", 80_000),
+    BALANCED("balanced", 110_000),
+    DEEP("thorough", 150_000);
 
     companion object {
         fun fromStored(id: String?, legacyRangeScan: Boolean = false): DirectScanMode =
@@ -31,7 +31,6 @@ enum class DirectScanMode(val id: String, internal val startupTimeoutMs: Long) {
     }
 }
 
-/** Engine 4 connects directly to the original destination and preserves end-to-end TLS. */
 data class DirectEngineSettings(
     val adaptiveClientHello: Boolean = true,
     val wireGuardOverDirect: Boolean = true,
@@ -66,6 +65,7 @@ data class DirectEngineSettings(
     val openRung: Boolean = false,
     val openRungCountry: String = "",
     val masqueH2Sni: String = PowEngineSettings.MASQUE_SNI_AUTO,
+    val adaptiveShaping: Boolean = false,
 ) {
     val requestedCountry: String get() = if (openRung) openRungCountry else when (exitProvider) {
         DirectExitProvider.AUTOMATIC -> ""
@@ -73,6 +73,26 @@ data class DirectEngineSettings(
         DirectExitProvider.RISEUP -> riseupCountry
         DirectExitProvider.VPN_GATE -> gateCountry
     }
+
+    fun withProviderOnAutomaticCountry(provider: DirectExitProvider): DirectEngineSettings {
+        val next = copy(exitProvider = provider, wireGuardOverDirect = true)
+        return when (provider) {
+            DirectExitProvider.AUTOMATIC -> next
+            DirectExitProvider.PSIPHON -> next.copy(exitCountryCode = "")
+            DirectExitProvider.RISEUP -> next.copy(riseupCountry = "")
+            DirectExitProvider.VPN_GATE -> next.copy(gateCountry = "")
+        }
+    }
+
+    internal fun withExitOf(saved: DirectEngineSettings) = copy(
+        exitProvider = saved.exitProvider, exitCountryCode = saved.exitCountryCode, riseupCountry = saved.riseupCountry,
+        gateCountry = saved.gateCountry, gateCacheHours = saved.gateCacheHours,
+    )
+
+    internal fun withoutExit() = copy(exitProvider = DirectExitProvider.AUTOMATIC)
+
+    internal fun sharesRouteWith(saved: DirectEngineSettings) =
+        !openRung && !saved.openRung && wireGuardOverDirect && saved.wireGuardOverDirect
 
     fun validated(): DirectEngineSettings = copy(
         masqueH2Sni = PowEngineSettings.normalizeMasqueH2Sni(masqueH2Sni) ?: PowEngineSettings.MASQUE_SNI_AUTO,

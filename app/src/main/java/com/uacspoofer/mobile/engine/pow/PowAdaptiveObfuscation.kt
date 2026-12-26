@@ -4,19 +4,12 @@ import android.content.Context
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 
-/**
- * Level C: Adaptive Obfuscation — enables H2 fragmentation only when DPI is likely.
- * Uses RTT variance + failure streak as cheap DPI signal. Default off for speed.
- * Isolated to PoW prefs key; never touches Xray/Tor.
- */
 internal object PowAdaptiveObfuscation {
-    /** Adaptive state lives in its own key so it never overwrites the user's H2 fragment choice. */
     const val KEY_ADAPTIVE = "h2_fragment_adaptive"
 
     private fun autoMode(context: Context): Boolean =
         PowEngineStore.get(context).snapshot().h2FragmentMode == PowEngineSettings.H2_FRAG_AUTO
 
-    /** Read at the next outer (re)connect; changing it never forces a reconnect by itself. */
     fun adaptiveOn(context: Context): Boolean =
         context.getSharedPreferences("uac_pow_engine_v1", Context.MODE_PRIVATE).getBoolean(KEY_ADAPTIVE, false)
 
@@ -45,7 +38,6 @@ internal object PowAdaptiveObfuscation {
         if (!autoMode(context)) return false
         val prefs = context.getSharedPreferences("uac_pow_engine_v1", Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_ADAPTIVE, false)) return false
-        // If path has been stable for >3 minutes, turn off for speed.
         if (stableMs > 3 * 60_000L && dpiFails == 0) {
             AppLogRepository.info(LogSource.POW, "Adaptive H2 fragmentation OFF (stable)")
             prefs.edit().putBoolean(KEY_ADAPTIVE, false).apply()

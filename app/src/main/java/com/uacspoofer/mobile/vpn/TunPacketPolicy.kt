@@ -4,14 +4,9 @@ internal enum class TunPacketAction {
     FORWARD,
     DROP,
     SINKHOLE,
-    /** Answer with ICMP port-unreachable so the app gives up on QUIC at once and uses TCP. */
     REJECT,
 }
 
-/**
- * Pure packet classifier for the TUN filter. No I/O and no preference reads.
- * Callers pass cached booleans from [TunPacketFilter].
- */
 internal object TunPacketPolicy {
     const val STUN_MAGIC_0 = 0x21.toByte()
     const val STUN_MAGIC_1 = 0x12.toByte()
@@ -64,7 +59,6 @@ internal object TunPacketPolicy {
         }
     }
 
-    /** ICMP(v6) port unreachable for [packet], addressed back to its sender. Returns 0 if it can't. */
     fun buildPortUnreachable(packet: ByteArray, length: Int, reply: ByteArray): Int {
         if (length < 28) return 0
         return when ((packet[0].toInt() and 0xF0) shr 4) {
@@ -213,10 +207,6 @@ internal object TunPacketPolicy {
             packet[payloadOff + 7] == STUN_MAGIC_3
     }
 
-    /**
-     * Decodes a DNS QNAME into [scratch] as a lowercase hostname.
-     * Returns hostname length, or 0 if the name is empty/malformed.
-     */
     fun decodeQname(packet: ByteArray, offset: Int, length: Int, scratch: CharArray): Int {
         var pos = offset
         var written = 0

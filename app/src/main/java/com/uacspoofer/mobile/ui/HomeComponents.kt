@@ -138,10 +138,14 @@ import com.uacspoofer.mobile.engine.EngineMode
 import com.uacspoofer.mobile.engine.EngineModeChangeResult
 import com.uacspoofer.mobile.engine.EngineModeStore
 import com.uacspoofer.mobile.engine.canChangeEngineMode
+import com.uacspoofer.mobile.engine.tor.TorExitCountry
 import com.uacspoofer.mobile.engine.tor.TorStatusStore
+import com.uacspoofer.mobile.engine.pow.PowLiveExit
 import com.uacspoofer.mobile.engine.pow.PowStatusStore
 import com.uacspoofer.mobile.engine.direct.DirectStatusStore
+import com.uacspoofer.mobile.engine.pow.PowCoreConfig
 import com.uacspoofer.mobile.engine.pow.PowStepState
+import com.uacspoofer.mobile.platform.platformText
 import com.uacspoofer.mobile.settings.AdvancedSettingsStore
 import com.uacspoofer.mobile.settings.CONNECTION_MODE_PROXY
 import com.uacspoofer.mobile.settings.NetworkGuardStore
@@ -368,7 +372,6 @@ internal fun ConnectButton(
         animationSpec = tween(durationMillis = 300),
         label = "connect-comet-fade",
     )
-    // Read only the fade boundary in composition, not its value every frame.
     val cometVisible by remember(connectExit) { derivedStateOf { connectExit.value > 0.001f } }
     val classicMotion = styledTokens == null && state == ConnectionState.CONNECTING
     val styledMotion = styledTokens != null && (state == ConnectionState.CONNECTING || cometVisible)
@@ -887,7 +890,13 @@ internal fun ConnectButton(
                 buttonLabel.length > 11 -> 10.5f
                 else -> 13f
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            val connectedSince by ConnectionStateStore.connectedSince.collectAsStateWithLifecycle()
+            ConnectFace(
+                diameter = diameter,
+                timer = connectedSince?.takeIf { state == ConnectionState.CONNECTED }?.let { since ->
+                    { ConnectedTimer(since, labelColor, diameter) }
+                },
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.PowerSettingsNew,
                     contentDescription = null,
@@ -949,7 +958,7 @@ internal fun ConnectButton(
 }
 
 @Composable
-internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
+internal fun ConnectionStatus(state: ConnectionState, accent: Color, paused: Boolean = false) {
     val isPersian = LocalHomePersian.current
     val localizedFont = homeLocalizedFont()
     val context = LocalContext.current
@@ -964,6 +973,7 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
     val torStatus by TorStatusStore.status.collectAsStateWithLifecycle()
     val powStatus by PowStatusStore.status.collectAsStateWithLifecycle()
     val directStatus by DirectStatusStore.status.collectAsStateWithLifecycle()
+    val xrayFailure by com.uacspoofer.mobile.vpn.XrayFailureStore.reason.collectAsStateWithLifecycle()
     val routeProgress by ConnectionStateStore.routeProgress.collectAsStateWithLifecycle()
     val killSwitchBlocking by NetworkGuardStore.blocking.collectAsStateWithLifecycle()
     var showRouteProgress by remember(state) { mutableStateOf(false) }
@@ -979,6 +989,7 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
     val status = when {
         killSwitchBlocking && state == ConnectionState.ERROR ->
             homeText("Internet blocked", "اینترنت مسدود است")
+        paused -> homeText("Paused", "موقتاً متوقف")
         else -> when (state) {
             ConnectionState.DISCONNECTED -> homeText("Disconnected", "وصل نیست")
             ConnectionState.CONNECTING -> {
@@ -994,7 +1005,8 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
             ConnectionState.ERROR -> homeText("Connection failed", "اتصال برقرار نشد")
         }
     }
-    val connectingHint = when {
+    val reconnectWait by ConnectionStateStore.reconnectWait.collectAsStateWithLifecycle()
+    val connectingHint = reconnectWaitText(reconnectWait) ?: when {
         engineMode.isTor -> homeText(
             TorStatusCopy.connectingHint(
                 persian = false,
@@ -1039,7 +1051,17 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
             else -> homeText("Establishing a secure tunnel", "در حال ساخت اتصال امن")
         }
     }
-    val hint = when {
+    val torFallback by TorStatusStore.exitFallback.collectAsStateWithLifecycle()
+    val powPath by PowLiveExit.path.collectAsStateWithLifecycle()
+    val exitHint = when {
+        state != ConnectionState.CONNECTED -> null
+        paused -> homeText("Traffic is not going through the tunnel", "الان ترافیک از تونل نمی‌گذره")
+        engineMode.isDirect -> DirectExitCopy.homeHint(isPersian, directStatus)
+        engineMode.isTor && torFallback.isNotEmpty() -> TorExitCountry.fallbackNotice(torFallback, isPersian)
+        engineMode.isPow && powPath.warpInstead.isNotEmpty() -> homeText(powPath.warpInstead, PowStatusCopy.warpInstead())
+        else -> null
+    }
+    val hint = exitHint ?: when {
         killSwitchBlocking && state == ConnectionState.ERROR -> homeText(
             "Kill switch is on · tap to reconnect",
             "کلید قطع اضطراری روشن است · برای وصل دوباره بزن",
@@ -1061,6 +1083,7 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
             engineMode.isDirect && directStatus.openRung -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
                 homeText("Local SOCKS through OpenDirect", "پراکسی محلی از طریق OpenDirect")
             } else homeText("Device VPN through OpenDirect", "اتصال دستگاه از طریق OpenDirect")
+            engineMode.isDirect && directStatus.plainRoute -> homeText("Connected · UAC Direct (simple mode)", "اتصال برقرار است · UAC Direct (حالت ساده)")
             engineMode.isDirect && directStatus.usingWireGuard -> homeText(
                 "Connected · UAC Direct",
                 "اتصال برقرار است · UAC Direct",
@@ -1080,34 +1103,42 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
             }
         }
         ConnectionState.DISCONNECTING -> homeText("Closing the secure tunnel", "در حال بستن اتصال امن")
-        ConnectionState.ERROR -> when {
-            engineMode.isTor && torStatus.detail.isNotBlank() -> homeText(
-                torStatus.detail,
-                TorStatusCopy.errorHint(true, torStatus.detail) ?: torStatus.detail,
-            )
-            engineMode.isPow && powStatus.detail.isNotBlank() -> homeText(
-                powStatus.detail,
-                PowStatusCopy.errorHint(true, powStatus.detail) ?: powStatus.detail,
-            )
-            engineMode.isDirect && directStatus.detail.isNotBlank() -> homeText(
-                directStatus.detail,
-                "اتصال مستقیم راه نیفتاد: ${directStatus.detail}",
-            )
-            else -> homeText("Tap retry to try again", "دوباره امتحان کن")
+        ConnectionState.ERROR -> {
+            val raw = when {
+                engineMode.isTor -> torStatus.detail
+                engineMode.isPow -> powStatus.detail
+                engineMode.isDirect -> directStatus.detail
+                else -> xrayFailure
+            }
+            homeText(ConnectFailureCopy.text(false, raw), ConnectFailureCopy.text(true, raw))
         }
         }
     }
 
     val neonStatus = styleTokens()
-    val statusColor = if (neonStatus != null && !neonStatus.statusUseAccent) neonStatus.statusColor else accent
+    val statusColor = when {
+        neonStatus == null || neonStatus.statusUseAccent -> accent
+        state == ConnectionState.ERROR -> UacColors.ErrorRed
+        else -> neonStatus.statusColor
+    }
     val showProgressInfo = (state == ConnectionState.CONNECTING || state == ConnectionState.ERROR) &&
         (statusPanel == ConnectPanelMode.CLOSED ||
             ((engineMode.isPow || engineMode.isDirect) && stepsPanel == ConnectPanelMode.CLOSED))
     val reopen = connectPanelText(R.string.connect_panel_reopen)
+    val lines = HomeStatusLines(status, hint, key = Pair(status, if (state == ConnectionState.CONNECTING) "" else hint))
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+        AnimatedContent(
+            targetState = lines,
+            transitionSpec = {
+                ContentTransform(fadeIn(UacMotion.standard()), fadeOut(UacMotion.quick()), sizeTransform = null)
+            },
+            contentAlignment = Alignment.TopCenter,
+            contentKey = { it.key },
+            label = "home-status-lines",
+        ) { shown ->
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = status,
+                text = shown.status,
                 color = statusColor,
                 fontSize = neonStatus?.statusSize?.sp ?: 15.sp,
                 fontWeight = if (neonStatus != null) FontWeight(neonStatus.statusWeight) else FontWeight.Medium,
@@ -1127,7 +1158,7 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
             )
             Spacer(Modifier.height(3.dp))
             Text(
-                text = hint,
+                text = shown.hint,
                 color = neonStatus?.hintColor ?: UacColors.TextSecondary,
                 fontSize = neonStatus?.hintSize?.sp ?: 11.5.sp,
                 fontWeight = if (neonStatus != null) FontWeight(neonStatus.hintWeight) else FontWeight.Normal,
@@ -1143,7 +1174,7 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        // The overlay is measured after the text so the icon cannot resize the status area.
+        }
         Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 320.dp).fillMaxWidth()) {
                 AnimatedVisibility(
@@ -1168,6 +1199,8 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
         }
     }
 }
+
+private data class HomeStatusLines(val status: String, val hint: String, val key: Pair<String, String>)
 
 @Composable
 private fun ReopenPanelsButton(label: String, onClick: () -> Unit) {
@@ -1226,11 +1259,40 @@ internal fun PowConnectSheet(modifier: Modifier = Modifier) {
         }
     }
     if (!engineMode.isPow) return
+    var connectStartedAt by remember { mutableStateOf(0L) }
+    LaunchedEffect(connection) {
+        if (connection == ConnectionState.CONNECTING) {
+            connectStartedAt = System.currentTimeMillis()
+            PowSummaryState.seconds = null
+        } else if (connection == ConnectionState.CONNECTED && connectStartedAt > 0L) {
+            PowSummaryState.seconds = (System.currentTimeMillis() - connectStartedAt) / 1_000L
+            connectStartedAt = 0L
+            try {
+                kotlinx.coroutines.delay(4_500L)
+            } finally {
+                PowSummaryState.seconds = null
+            }
+        } else {
+            connectStartedAt = 0L
+            PowSummaryState.seconds = null
+        }
+    }
+    PowSummaryState.seconds?.let { seconds ->
+        if (panelMode == ConnectPanelMode.OPEN) {
+            CompositionLocalProvider(
+                LocalLayoutDirection provides if (LocalHomePersian.current) LayoutDirection.Rtl else LayoutDirection.Ltr,
+            ) {
+                PowConnectedSummary(seconds, connectPanelPaint(primary = true), modifier)
+            }
+        }
+        return
+    }
     val visible = connection == ConnectionState.CONNECTING || connection == ConnectionState.ERROR
     if (!visible || status.steps.isEmpty() || panelMode == ConnectPanelMode.CLOSED) return
     val persian = LocalHomePersian.current
     val font = homeLocalizedFont()
     val rows = remember(status.steps, persian) { powStepRows(status.steps, persian) }
+    val autoRoutes by PowStatusStore.autoRoutes.collectAsStateWithLifecycle()
     val scroll = rememberScrollState()
     LaunchedEffect(rows.size, rows.lastOrNull()) {
         scroll.animateScrollTo(scroll.maxValue)
@@ -1282,12 +1344,13 @@ internal fun PowConnectSheet(modifier: Modifier = Modifier) {
                 .clip(shape)
                 .background(paint.background)
                 .border(1.dp, paint.border.copy(alpha = 0.75f), shape)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
                     .pointerInput(Unit) {
                         detectVerticalDragGestures(
                             onDragStart = { dragDown = 0f },
@@ -1311,21 +1374,21 @@ internal fun PowConnectSheet(modifier: Modifier = Modifier) {
                     textAlign = TextAlign.Start,
                     style = TextStyle(textDirection = if (persian) TextDirection.Rtl else TextDirection.Ltr),
                 )
-                ConnectPanelCount(done, rows.size, paint.border)
+                if (autoRoutes.isEmpty()) ConnectPanelCount(done, rows.size, paint.border)
                 Spacer(Modifier.weight(1f))
                 ConnectPanelActions(
                     onCollapse = { panelStore.setSteps(ConnectPanelMode.COLLAPSED) },
                     onClose = { panelStore.setSteps(ConnectPanelMode.CLOSED) },
                 )
             }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(UacColors.Divider),
-            )
-            Column(
+            if (autoRoutes.isNotEmpty() && connection == ConnectionState.CONNECTING) {
+                val step = rows.lastOrNull()?.let { row ->
+                    listOf(row.title, row.detail).filter { it.isNotBlank() }.joinToString(" · ")
+                }.orEmpty()
+                PowScanBoard(autoRoutes, if (persian) localizePersian(step) else step, font)
+            } else Column(
                 modifier = Modifier
+                    .padding(horizontal = 4.dp)
                     .heightIn(max = 220.dp)
                     .verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1422,7 +1485,6 @@ private data class PowStepRow(
     val attempts: List<String> = emptyList(),
 )
 
-/** Maps raw engine steps to display rows and folds back-to-back repeats into one row. */
 private fun powStepRows(steps: List<com.uacspoofer.mobile.engine.pow.PowStep>, persian: Boolean): List<PowStepRow> {
     val rows = mutableListOf<PowStepRow>()
     steps.forEach { step ->
@@ -1431,7 +1493,10 @@ private fun powStepRows(steps: List<com.uacspoofer.mobile.engine.pow.PowStep>, p
         if (last != null && last.title == copy.title && last.detail == copy.detail) {
             rows[rows.lastIndex] = last.copy(state = step.state, repeats = last.repeats + 1)
         } else {
-            rows += PowStepRow(copy.title, copy.detail, step.state, attempts = step.sniAttempts.orEmpty())
+            rows += PowStepRow(
+                copy.title, copy.detail, step.state,
+                attempts = step.sniAttempts.orEmpty(),
+            )
         }
     }
     return rows
@@ -1569,7 +1634,27 @@ private fun psiphonRoute(label: String): String = when {
     else -> label
 }
 
+internal fun powStageText(text: String, persian: Boolean): String {
+    val copy = stageLabel(text, persian)
+    return if (copy.detail.isBlank()) copy.title else copy.title + " " + homeLtr(copy.detail)
+}
+
 private fun stageLabel(text: String, persian: Boolean): PowStepCopy {
+    if (text.startsWith(PowStatusStore.H3_STUN_SCAN_PREFIX)) {
+        val scan = text.removePrefix(PowStatusStore.H3_STUN_SCAN_PREFIX)
+        val address = scan.substringAfter(' ', "").trim()
+        val name = if (persian) homeLtr(PowCoreConfig.H3_STUN_LABEL) else PowCoreConfig.H3_STUN_LABEL
+        val title = when (scan.substringBefore(' ')) {
+            "validating" -> if (persian) "آزمایش ترافیک $name" else "Testing $name traffic"
+            "available" -> if (persian) "آی‌پی $name آماده است" else "$name IP verified"
+            "carrying" -> if (persian) "آزمایش $name با سایفون" else "Testing $name with Psiphon"
+            "selected" -> if (persian) "آی‌پی $name انتخاب شد" else "$name IP selected"
+            "stopped" -> if (persian) "اسکن $name متوقف شد" else "$name scan stopped"
+            "failed" -> if (persian) "آی‌پی قابل استفاده برای $name پیدا نشد" else "No usable $name IP found"
+            else -> if (persian) "اسکن آدرس $name" else "Scanning $name address"
+        }
+        return PowStepCopy(title, address)
+    }
     if (text.startsWith("sni_")) {
         val title = when (text.substringBefore(' ')) {
             "sni_manual" -> if (persian) "SNI انتخابی شما" else "Manual SNI"
@@ -1600,23 +1685,25 @@ private fun stageLabel(text: String, persian: Boolean): PowStepCopy {
                 val title = if (parts.getOrNull(1) == "trying") "Scanning address" else "Rejected: ${parts.drop(1).joinToString(" ")}"
                 PowStepCopy(title, parts.firstOrNull().orEmpty())
             }
-            else -> PowStepCopy(text)
+            else -> PowStepCopy(PowStatusCopy.errorHint(false, text) ?: text)
         }
     }
     return when {
         text.startsWith("Starting UAC PoW") -> PowStepCopy("راه‌اندازی UAC PoW")
         text.startsWith("Reconnecting for country") -> PowStepCopy("اتصال دوباره برای کشور انتخاب‌شده", lastWord(text))
         text.startsWith("Connecting MASQUE") -> PowStepCopy("اتصال به MASQUE")
-        text.startsWith("Connecting WireGuard") -> PowStepCopy("اتصال به WireGuard")
+        text.startsWith("Connecting XHope") -> PowStepCopy("اتصال به " + homeLtr(PowCoreConfig.XHOPE_LABEL))
+        text.startsWith("Connecting WireGuard") -> PowStepCopy("اتصال به " + homeLtr(PowCoreConfig.WIREGUARD_C6_LABEL))
         text.startsWith("Connecting WoW") -> PowStepCopy("اتصال به WARP-in-WARP")
         text.startsWith("Starting Psiphon directly") -> PowStepCopy("راه‌اندازی تونل امن", "Psiphon")
         text.startsWith("Starting Psiphon through") ->
             PowStepCopy("راه‌اندازی تونل امن", "Psiphon · " + text.removePrefix("Starting Psiphon through ").trim())
         text.startsWith("Starting Psiphon") -> PowStepCopy("راه‌اندازی تونل امن")
+        text.startsWith("Trying the next verified MASQUE route") -> PowStepCopy("امتحان مسیر تأییدشدهٔ بعدی MASQUE")
         text.startsWith("Trying UDP/1701") -> PowStepCopy("امتحان UDP/1701")
         text.startsWith("Trying saved clean address") -> PowStepCopy("امتحان آی‌پی ذخیره‌شده", lastWord(text))
         text.startsWith("Trying ") -> PowStepCopy("امتحان مسیر بعدی", psiphonRoute(text.removePrefix("Trying ").trim()))
-        text.startsWith("Creating device") -> PowStepCopy("ساخت VPN دستگاه")
+        text.startsWith("Creating device") -> PowStepCopy(platformText("ساخت VPN دستگاه"))
         text.startsWith("Routing device") -> PowStepCopy("هدایت ترافیک به تونل")
         text.startsWith("UAC PoW ready") -> PowStepCopy("اتصال برقرار شد")
         text.startsWith("Key account key won via ") || text.startsWith("Key account key saved via ") -> {
@@ -1674,7 +1761,7 @@ internal fun FeatureCard(accent: Color, compact: Boolean, modifier: Modifier = M
     val shape = RoundedCornerShape(if (compact) 15.dp else 17.dp)
     Row(
         modifier = modifier
-            .height(if (compact) 86.dp else 94.dp)
+            .height(HomeFit.insightCard(styleTokens()))
             .shadow(
                 elevation = 6.dp,
                 shape = shape,
@@ -1683,15 +1770,14 @@ internal fun FeatureCard(accent: Color, compact: Boolean, modifier: Modifier = M
             )
             .background(UacColors.Surface.copy(alpha = 0.77f), shape)
             .border(0.75.dp, UacColors.CardBorder, shape)
-            .padding(horizontal = 5.dp, vertical = if (compact) 8.dp else 10.dp),
+            .padding(horizontal = 5.dp, vertical = HomeFit.InsightPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FeatureItem(
             Icons.Outlined.VerifiedUser,
             homeText("Secure", "امن"),
-            homeText("Encrypted", "رمزگذاری‌شده"),
+            homeText("Encrypted", "رمزگذاری"),
             accent,
-            compact,
             Modifier.weight(1f),
         )
         FeatureDivider()
@@ -1700,7 +1786,6 @@ internal fun FeatureCard(accent: Color, compact: Boolean, modifier: Modifier = M
             homeText("Fast", "سریع"),
             homeText("Optimized", "بهینه"),
             accent,
-            compact,
             Modifier.weight(1f),
         )
         FeatureDivider()
@@ -1709,7 +1794,6 @@ internal fun FeatureCard(accent: Color, compact: Boolean, modifier: Modifier = M
             homeText("Stable", "پایدار"),
             homeText("Reliable", "قابل‌اعتماد"),
             accent,
-            compact,
             Modifier.weight(1f),
         )
     }
@@ -1721,40 +1805,18 @@ private fun FeatureItem(
     title: String,
     subtitle: String,
     accent: Color,
-    compact: Boolean,
     modifier: Modifier,
 ) {
-    val localizedFont = homeLocalizedFont()
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+    HomeCardItem(
+        value = androidx.compose.ui.text.AnnotatedString(title),
+        label = subtitle,
+        detail = "",
+        detailColor = accent,
+        modifier = modifier.padding(horizontal = 3.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = accent,
-            modifier = Modifier.size(if (compact) 21.dp else 23.dp),
-        )
-        Spacer(Modifier.height(if (compact) 3.dp else 4.dp))
-        Text(
-            text = title,
-            color = UacColors.TextPrimary,
-            fontSize = if (compact) 11.5.sp else 12.sp,
-            fontWeight = FontWeight.Medium,
-            fontFamily = localizedFont,
-        )
-        Spacer(Modifier.height(1.dp))
-        Text(
-            text = subtitle,
-            color = UacColors.TextSecondary,
-            fontSize = if (compact) 9.5.sp else 10.sp,
-            fontWeight = FontWeight.Normal,
-            fontFamily = localizedFont,
-        )
+        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(HomeFit.insightIcon(styleTokens())))
     }
 }
-
 private fun neonSweep(start: Color, end: Color, center: Offset): Brush =
     Brush.sweepGradient(
         colorStops = arrayOf(
@@ -1829,7 +1891,7 @@ internal fun BoxScope.ConnectingComet(
     }
     DisposableEffect(worker) { onDispose { worker?.close() } }
     Canvas(Modifier.matchParentSize().graphicsLayer { clip = false }) {
-        revision.intValue // A completed mask also redraws fixed/paused animation samples.
+        revision.intValue
         val presence = fade.value
         if (presence <= 0.001f) return@Canvas
         val diameterPx = diameter.toPx()
@@ -1881,8 +1943,6 @@ private class CometStrokes {
     private var glowSource: android.graphics.SweepGradient? = null
     private val glowMatrix = android.graphics.Matrix()
     private val glowBoundsRect = android.graphics.RectF()
-    // Each layer owns a small ring of full-resolution alpha masks. A far pass
-    // must never overwrite pixels referenced by the near pass (or vice versa).
     private val farFrames = Array(3) { MaskFrame() }
     private val nearFrames = Array(3) { MaskFrame() }
     private var softwareFrame = 0
@@ -2167,8 +2227,6 @@ private class CometStrokes {
         maskPaint.xfermode = null
         maskPaint.alpha = (layerAlpha.coerceIn(0f, 1f) * fade * 255f).toInt().coerceIn(0, 255)
         frame.canvas!!.drawPath(path, maskPaint)
-        // A fresh shader is created AFTER the pixels are complete. Reusing a
-        // BitmapShader across generation changes can retain a stale native image.
         val mask = android.graphics.BitmapShader(
             buffer, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP,
         )
@@ -2219,8 +2277,6 @@ private class CometStrokes {
         path.computeBounds(glowBoundsRect, true)
         glowMatrix.setRotate(placed.spin, placed.cx, placed.cy)
         glowMatrix.mapRect(glowBoundsRect)
-        // Includes stroke caps and the complete Skia blur kernel, without shading
-        // the transparent remainder of the component's rectangular layer.
         val padding = placed.stroke / 2f + blurPx * 2f + 4f
         glowBoundsRect.inset(-padding, -padding)
         glowBoundsRect.intersect(0f, 0f, width.toFloat(), height.toFloat())
@@ -2524,8 +2580,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBlurredNeonRing
     } else {
         buffer.prepare(width, height, center, radius, stroke, blur, 255, start, end)
     }
-    // Gaussian blur is linear in alpha: reuse the full-opacity pixels and
-    // apply the changing opacity at composition, instead of blurring each frame.
     buffer.compositePaint.alpha = alpha.coerceIn(0, 255)
     drawIntoCanvas { canvas ->
         canvas.nativeCanvas.drawBitmap(bitmap, 0f, 0f, buffer.compositePaint)

@@ -44,13 +44,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,12 +74,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import java.util.Locale
@@ -93,9 +101,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.ui.layout.layout
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Icon
 import com.uacspoofer.mobile.core.ConnectionState
 import com.uacspoofer.mobile.core.VpnController
@@ -105,6 +116,9 @@ import com.uacspoofer.mobile.engine.direct.DirectEngineStore
 import com.uacspoofer.mobile.engine.pow.PowRegions
 import com.uacspoofer.mobile.engine.tor.TorEngineStore
 import com.uacspoofer.mobile.engine.tor.TorExitCountry
+import com.uacspoofer.mobile.platform.PlatformFeatures
+import com.uacspoofer.mobile.vpn.VpnPauseStore
+import com.uacspoofer.mobile.platform.platformText
 import com.uacspoofer.mobile.profiles.ProfileStore
 import com.uacspoofer.mobile.profiles.ProfileLatencyCache
 import com.uacspoofer.mobile.profiles.CountryMetadata
@@ -160,7 +174,6 @@ fun MainScreen(
     var selectedDestination by rememberSaveable { mutableStateOf(DrawerDestination.HOME) }
     var themeEditorEnabled by remember { mutableStateOf(false) }
     var openThemeEditor by remember { mutableStateOf(false) }
-    // Where Back from PoW settings returns: Settings when opened from there, else the dashboard.
     var powSettingsBack by rememberSaveable { mutableStateOf(DrawerDestination.SETTINGS) }
     var torSettingsBack by rememberSaveable { mutableStateOf(DrawerDestination.SETTINGS) }
     var directSettingsBack by rememberSaveable { mutableStateOf(DrawerDestination.SETTINGS) }
@@ -181,9 +194,13 @@ fun MainScreen(
     var homeConfigsVisible by remember { mutableStateOf(false) }
     var homeTorCountriesVisible by remember { mutableStateOf(false) }
     var homePowCountriesVisible by remember { mutableStateOf(false) }
+    var homeDirectModeVisible by remember { mutableStateOf(false) }
     var directOptionsUnlocked by rememberSaveable { mutableStateOf(false) }
     var homeConfigsLibrary by remember { mutableStateOf(profileStore.snapshot()) }
     var homeConfigLatencies by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    val activeProfileId = remember(state, settingsRevision, homeConfigsVisible, selectedDestination, homeConfigsLibrary) {
+        if (state == ConnectionState.CONNECTED) profileStore.activeProfile()?.id else null
+    }
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
     var updateDialogVisible by remember { mutableStateOf(false) }
     var awaitingDownloadPermission by remember { mutableStateOf<AppRelease?>(null) }
@@ -213,8 +230,8 @@ fun MainScreen(
     LaunchedEffect(updateManager) {
         performUpdateCheck()
     }
-    val openDrawer: () -> Unit = { drawerScope.launch { drawerState.open() } }
-    val closeDrawer: () -> Unit = { drawerScope.launch { drawerState.close() } }
+    val openDrawer: () -> Unit = { drawerScope.launch { drawerState.moveTo(open = true) } }
+    val closeDrawer: () -> Unit = { drawerScope.launch { drawerState.moveTo(open = false) } }
     val checkForUpdates: () -> Unit = {
         if (updateState != UpdateUiState.Checking && updateState !is UpdateUiState.Downloading) {
             drawerScope.launch { performUpdateCheck() }
@@ -226,14 +243,10 @@ fun MainScreen(
                 updateDialogVisible = true
                 updateState = UpdateUiState.Downloading(release, 0)
                 updateState = try {
-                    val apkUri = updateManager.downloadUpdate(release) { progress ->
+                    val fileName = updateManager.downloadUpdate(release) { progress ->
                         updateState = UpdateUiState.Downloading(release, progress)
                     }
-                    UpdateUiState.Ready(
-                        release,
-                        apkUri,
-                        "The APK was saved to Downloads. Tap Install to continue.",
-                    )
+                    UpdateUiState.Ready(release, fileName)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -446,14 +459,15 @@ fun MainScreen(
             LocalWideShell provides rememberWideShell(),
         ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            when (selectedDestination) {
+            PageHost(target = selectedDestination, modifier = Modifier.fillMaxSize()) { page ->
+            when (page) {
                 DrawerDestination.CONFIGS -> when {
                     engineMode.isTor -> TorCountryScreen(onMenuClick = openDrawer)
                     engineMode.isPow -> PowCountryScreen(onMenuClick = openDrawer)
                     else -> ConfigsScreen(
                         onMenuClick = openDrawer,
                         connectionState = state,
-                        activeProfileId = if (state == ConnectionState.CONNECTED) profileStore.activeProfile()?.id else null,
+                        activeProfileId = activeProfileId,
                         activeEndpoint = if (state == ConnectionState.CONNECTED) profileStore.activeEndpoint() else null,
                         onSwitchProfile = onSwitchProfile,
                     )
@@ -517,7 +531,7 @@ fun MainScreen(
                 else -> HomeScreenContent(
                         state = state,
                         profile = if (homeCountry.isKnown) homeProfile.copy(country = homeCountry) else homeProfile,
-                        motionEnabled = homeMotionEnabled && !batterySettings.staticHomeEffects,
+                        motionEnabled = homeMotionEnabled && !(PlatformFeatures.BATTERY_MANAGEMENT && batterySettings.staticHomeEffects),
                         onPrimaryAction = when (state) {
                             ConnectionState.CONNECTED -> onDisconnect
                             ConnectionState.CONNECTING -> onDisconnect
@@ -542,7 +556,9 @@ fun MainScreen(
                                 }
                             }
                         },
+                        onDirectModeClick = { homeDirectModeVisible = true },
                     )
+            }
             }
             if (selectedDestination == DrawerDestination.HOME) {
                 ConnectProgressOverlay(
@@ -586,6 +602,14 @@ fun MainScreen(
                 visible = connectFlowVisible && engineMode.isPow,
                 onDismissRequest = { connectFlowVisible = false },
             )
+            EngineLadderNotice(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(WindowInsets.safeDrawing.asPaddingValues())
+                    .padding(top = 58.dp)
+                    .zIndex(31f),
+            )
             if (engineMode.isXray) {
                 ConnectRescueOverlay(
                     modifier = Modifier
@@ -599,7 +623,7 @@ fun MainScreen(
             HomeConfigsDialog(
                 visible = homeConfigsVisible && engineMode.isXray,
                 library = homeConfigsLibrary,
-                activeProfileId = if (state == ConnectionState.CONNECTED) profileStore.activeProfile()?.id else null,
+                activeProfileId = activeProfileId,
                 latencies = homeConfigLatencies,
                 onSelect = { profile ->
                     val selectionChanged = homeConfigsLibrary.selectedId != profile.id
@@ -683,16 +707,35 @@ fun MainScreen(
                 directProvider = directSettings.exitProvider,
                 openRung = engineMode.isDirect && directSettings.openRung,
             )
+            HomeDirectModeDialog(
+                visible = homeDirectModeVisible && engineMode.isDirect,
+                provider = directSettings.exitProvider,
+                onSelect = { provider ->
+                    VpnController.selectDirectProviderOnAutomaticCountry(context, provider)
+                    homeDirectModeVisible = false
+                },
+                onDismissRequest = { homeDirectModeVisible = false },
+            )
+            HomeDirectModeDialog(
+                visible = homeDirectModeVisible && engineMode.isTor,
+                provider = if (torSettings.riseupExit) {
+                    com.uacspoofer.mobile.engine.direct.DirectExitProvider.RISEUP
+                } else {
+                    com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC
+                },
+                onSelect = { provider ->
+                    val riseup = provider != com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC
+                    torEngineStore.save(torEngineStore.snapshot().copy(riseupExit = riseup).validated())
+                    homeDirectModeVisible = false
+                },
+                onDismissRequest = { homeDirectModeVisible = false },
+                manualAllowed = false,
+                note = homeText("Applies from the next connection", "از اتصال بعدی اعمال می‌شه"),
+            )
             if (updateDialogVisible) {
                 AppUpdateDialog(
                     state = updateState,
                     onUpdate = beginUpdate,
-                    onInstall = { ready ->
-                        runCatching { updateManager.openInstaller(ready.apkUri) }
-                            .onFailure {
-                                updateState = ready.copy(message = "The installer could not open this APK. Open it from Downloads.")
-                            }
-                    },
                     onDismiss = { updateDialogVisible = false },
                 )
             }
@@ -729,10 +772,10 @@ private fun DoubleBackPrompt(
     AnimatedVisibility(
         visible = visible,
         modifier = modifier,
-        enter = fadeIn(tween(170)) +
-            scaleIn(tween(220, easing = FastOutSlowInEasing), initialScale = 0.985f),
-        exit = fadeOut(tween(140)) +
-            scaleOut(tween(150), targetScale = 0.995f),
+        enter = fadeIn(UacMotion.standard()) +
+            scaleIn(UacMotion.standard(), initialScale = 0.985f),
+        exit = fadeOut(UacMotion.quick()) +
+            scaleOut(UacMotion.quick(), targetScale = 0.995f),
     ) {
         Box(
             modifier = Modifier
@@ -790,9 +833,9 @@ private fun DoubleBackPrompt(
                     Spacer(Modifier.size(4.dp))
                     Text(
                         text = if (connected) {
-                            "Press back again to minimize"
+                            platformText("Press back again to minimize")
                         } else {
-                            "Press back again to exit completely"
+                            platformText("Press back again to exit completely")
                         },
                         color = Color(0xFFB8C8D4),
                         fontSize = 12.5.sp,
@@ -813,8 +856,13 @@ private fun HomeScreenContent(
     onMenuClick: () -> Unit,
     showProfileSelector: Boolean = true,
     onConfigClick: () -> Unit = {},
+    onDirectModeClick: () -> Unit = {},
 ) {
-    val stateColors = colorsFor(state)
+    val tunnelPaused by VpnPauseStore.paused.collectAsStateWithLifecycle()
+    val paused = tunnelPaused && state == ConnectionState.CONNECTED
+    var pausedLogsVisible by remember { mutableStateOf(false) }
+    // Green stands for traffic that is protected.
+    val stateColors = colorsFor(if (paused) ConnectionState.DISCONNECTING else state)
     val safeDrawingPadding = WindowInsets.safeDrawing.asPaddingValues()
     val context = LocalContext.current.applicationContext
     val engineStore = remember(context) { EngineModeStore.get(context) }
@@ -825,6 +873,9 @@ private fun HomeScreenContent(
     var countrySeen by remember { mutableStateOf(guideStore.countrySeen()) }
     var engineLayout by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var countryLayout by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var homeLayout by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var pauseUsual by remember { mutableStateOf<Rect?>(null) }
+    var enginesAt by remember { mutableStateOf<Rect?>(null) }
     var guideReady by remember { mutableStateOf(false) }
     val gotItFocus = remember { FocusRequester() }
     val guideScope = rememberCoroutineScope()
@@ -873,13 +924,15 @@ private fun HomeScreenContent(
                     },
                 ),
             )
-            .homeRemoteDpad(onMenuClick),
+            .homeRemoteDpad(onMenuClick)
+            .onPlaced { homeLayout = it },
     ) {
         val innerHeight = maxHeight -
             safeDrawingPadding.calculateTopPadding() -
             safeDrawingPadding.calculateBottomPadding()
         val compact = innerHeight < 700.dp
         val tight = innerHeight < 620.dp
+        val short = HomeFit.isShort(innerHeight)
         val wide = LocalWideShell.current || WideShell.isWide(maxWidth, maxHeight)
         val contentMax = if (wide) WideShell.HomeContentMax else maxWidth
         val selectorMaxWidth = contentMax * (neonHome?.rowWidth ?: 0.80f)
@@ -888,6 +941,17 @@ private fun HomeScreenContent(
             if (tight) 6.dp else 10.dp,
             if (compact) 18.dp else 28.dp,
         )
+        val waveHeight = if (neonHome == null) {
+            if (tight) 14.dp else if (compact) 22.dp else 32.dp
+        } else if (tight) {
+            neonDp(true, 32f, 14f, neonHome.waveHeight)
+        } else {
+            neonDp(compact, 32f, 22f, neonHome.waveHeight)
+        }
+        val titleLift = if (short) HomeFit.TitleLift else 0.dp
+        val contentSpace = innerHeight - topSpacing - 46.dp - waveHeight
+        val contentHeight = HomeFit.contentHeight(contentSpace, short, neonHome)
+        val scrolls = contentHeight > contentSpace
 
         Box(
             modifier = Modifier
@@ -923,8 +987,21 @@ private fun HomeScreenContent(
                 compact = compact,
                 onMenuClick = onMenuClick,
                 engineToggleEnabled = true,
-                onEngineLaidOut = { engineLayout = it },
+                onEngineLaidOut = {
+                    engineLayout = it
+                    enginesAt = homeLayout?.takeIf { home -> home.isAttached }?.localBoundingBoxOf(it, clipBounds = false)
+                },
                 modifier = Modifier
+                    .then(
+                        if (short) {
+                            Modifier.zIndex(8f).layout { measurable, constraints ->
+                                val placeable = measurable.measure(constraints)
+                                layout(placeable.width, placeable.height - titleLift.roundToPx()) { placeable.place(0, 0) }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .fillMaxWidth()
                     .padding(horizontal = headerPad),
             )
@@ -936,7 +1013,11 @@ private fun HomeScreenContent(
             ) {
                 AnimatedContent(
                     targetState = engineMode,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = if (scrolls) {
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).height(contentHeight + titleLift)
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
                     transitionSpec = { engineSwitchTransition() },
                     contentAlignment = Alignment.TopCenter,
                     label = "engine-home-switch",
@@ -961,22 +1042,41 @@ private fun HomeScreenContent(
                                     .fillMaxWidth(),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
+                                val exitMissed = mode.isDirect && state == ConnectionState.CONNECTED && directExitMissed()
+                                val modeHint: Boolean? = when {
+                                    !showProfileSelector || (tight && !exitMissed) -> null
+                                    mode.isTor -> torModeHint()
+                                    mode.isDirect -> directModeHint()
+                                    else -> null
+                                }
+                                val hintExtra = if (modeHint != null) ModeHintHeight - ModeHintOverlap else 0.dp
                                 BoxWithConstraints(
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxWidth(),
                                 ) {
-                                    val halo = when {
-                                        tight || maxHeight < 280.dp -> 22.dp
+                                    fun haloFor(height: Dp) = when {
+                                        tight || height < 280.dp -> 22.dp
                                         compact -> 36.dp
                                         else -> 54.dp
                                     } + (neonHome?.glowExtra ?: 0f).dp
-                                    val diameter = minOf(
-                                        maxWidth * 0.54f,
-                                        (maxHeight - halo).coerceAtLeast(0.dp),
-                                        if (compact) 200.dp else 220.dp,
-                                    ) * (neonHome?.buttonScale ?: 1f)
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    val cap = if (compact) 200.dp else 220.dp
+                                    val fullHalo = haloFor(maxHeight + hintExtra)
+                                    val unshifted = minOf(maxWidth * 0.54f, (maxHeight + hintExtra - fullHalo).coerceAtLeast(0.dp), cap)
+                                    val keepPlace = hintExtra > 0.dp && maxHeight - hintExtra >= unshifted
+                                    val halo = if (keepPlace || hintExtra == 0.dp) fullHalo else haloFor(maxHeight)
+                                    val diameter = (if (keepPlace || hintExtra == 0.dp) unshifted
+                                        else minOf(maxWidth * 0.54f, (maxHeight - halo).coerceAtLeast(0.dp), cap)) *
+                                        (neonHome?.buttonScale ?: 1f)
+                                    val grow = if (keepPlace) hintExtra else 0.dp
+                                    Box(
+                                        Modifier.fillMaxSize().layout { measurable, constraints ->
+                                            val height = constraints.maxHeight + grow.roundToPx()
+                                            val placeable = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+                                            layout(placeable.width, constraints.maxHeight) { placeable.place(0, 0) }
+                                        },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
                                         if (diameter > 0.dp) {
                                             ConnectButton(
                                                 state = state,
@@ -986,10 +1086,28 @@ private fun HomeScreenContent(
                                                 onClick = onPrimaryAction,
                                             )
                                         }
+                                        val (pauseX, pauseY) = homePausePlace(
+                                            this@BoxWithConstraints.maxWidth,
+                                            (this@BoxWithConstraints.maxHeight - grow).coerceAtLeast(0.dp),
+                                            diameter,
+                                        )
+                                        Spacer(
+                                            Modifier
+                                                .offset(pauseX, pauseY)
+                                                .size(HomePauseWidth, HomePauseHeight)
+                                                .onGloballyPositioned { place ->
+                                                    val home = homeLayout?.takeIf { it.isAttached }
+                                                    if (home == null || mode != engineMode) return@onGloballyPositioned
+                                                    val whole = home.localBoundingBoxOf(place, clipBounds = false)
+                                                    // Scrolled out of a very low window, it is not there.
+                                                    val seen = !scrolls || home.localBoundingBoxOf(place).height > whole.height - 1f
+                                                    pauseUsual = whole.takeIf { seen }
+                                                },
+                                        )
                                     }
                                 }
                                 Spacer(Modifier.height(if (tight) 4.dp else if (compact) 7.dp else 11.dp))
-                                ConnectionStatus(state = state, accent = stateColors.accent)
+                                ConnectionStatus(state = state, accent = stateColors.accent, paused = paused)
                                 if (showProfileSelector) {
                                     Spacer(Modifier.height(if (tight) 2.dp else if (compact) 5.dp else 7.dp))
                                     SelectedProfileRow(
@@ -998,22 +1116,48 @@ private fun HomeScreenContent(
                                         maxWidth = selectorMaxWidth,
                                         modifier = Modifier.onGloballyPositioned { countryLayout = it },
                                     )
+                                    if (modeHint != null) {
+                                        DirectModeHint(
+                                            onClick = onDirectModeClick,
+                                            maxWidth = selectorMaxWidth,
+                                            on = modeHint,
+                                            onRetry = if (exitMissed) ({ VpnController.applyDirectExit(context) }) else null,
+                                        )
+                                    }
                                 }
                             }
-                            Spacer(Modifier.height(if (compact) 6.dp else 9.dp))
+                            Spacer(Modifier.height(if (short) HomeFit.ShortStatsGap else if (compact) 6.dp else 9.dp))
                             TrafficStatsRow(
                                 accent = stateColors.accent,
                                 compact = compact,
+                                short = short,
                                 modifier = Modifier.fillMaxWidth(neonHome?.trafficWidth ?: 0.86f),
                             )
-                            Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
-                            ConnectionAwareFeatureCard(
-                                state = state,
-                                profile = profile,
-                                accent = stateColors.accent,
-                                compact = compact,
+                            Spacer(Modifier.height(if (short) HomeFit.ShortCardGap else if (compact) 8.dp else 12.dp))
+                            AnimatedContent(
+                                targetState = paused,
                                 modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
-                            )
+                                transitionSpec = {
+                                    fadeIn(UacMotion.standard()).togetherWith(fadeOut(UacMotion.quick())).using(null)
+                                },
+                                label = "home-paused-card",
+                            ) { pausedNow ->
+                                if (pausedNow) {
+                                    HomePausedCard(
+                                        compact = compact,
+                                        onLogClick = { pausedLogsVisible = true },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                } else {
+                                    ConnectionAwareFeatureCard(
+                                        state = state,
+                                        profile = profile,
+                                        accent = stateColors.accent,
+                                        compact = compact,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
                             Spacer(Modifier.height(if (tight) 2.dp else if (compact) 3.dp else 6.dp))
                         }
                     }
@@ -1027,17 +1171,30 @@ private fun HomeScreenContent(
                 motionEnabled = motionEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(
-                        if (neonHome == null) {
-                            if (tight) 14.dp else if (compact) 22.dp else 32.dp
-                        } else if (tight) {
-                            neonDp(true, 32f, 14f, neonHome.waveHeight)
-                        } else {
-                            neonDp(compact, 32f, 22f, neonHome.waveHeight)
-                        },
-                    )
+                    .height(waveHeight)
                     .then(if (neonHome != null) Modifier.graphicsLayer { alpha = neonHome.waveAlpha } else Modifier)
                     .clip(RectangleShape),
+            )
+        }
+        with(LocalDensity.current) {
+            val left = safeDrawingPadding.calculateLeftPadding(LayoutDirection.Ltr)
+            val right = maxWidth - safeDrawingPadding.calculateRightPadding(LayoutDirection.Ltr)
+            val top = safeDrawingPadding.calculateTopPadding() + HomePauseEdge
+            val leftmost = left + HomePauseEdge
+            HomePauseLayer(
+                visible = homePauseShown(state),
+                paused = paused,
+                usual = pauseUsual?.let { homePauseCorner(it, enginesAt, ((left + right) / 2).toPx(), 4.dp.toPx()) },
+                room = Rect(
+                    left = leftmost.toPx(),
+                    top = top.toPx(),
+                    right = maxOf(leftmost, right - HomePauseEdge - HomePauseWidth).toPx(),
+                    bottom = maxOf(
+                        top,
+                        maxHeight - safeDrawingPadding.calculateBottomPadding() - HomePauseEdge - HomePauseHeight,
+                    ).toPx(),
+                ),
+                onClick = { VpnController.togglePause(context) },
             )
         }
         PowConnectSheet(
@@ -1050,6 +1207,17 @@ private fun HomeScreenContent(
                 )
                 .zIndex(4f),
         )
+        TorConnectSheet(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(
+                    start = 18.dp,
+                    end = 18.dp,
+                    bottom = safeDrawingPadding.calculateBottomPadding() + 10.dp,
+                )
+                .zIndex(4f),
+        )
+        HomePausedLogsDialog(visible = pausedLogsVisible, onDismissRequest = { pausedLogsVisible = false })
         if (showGuide) {
             val step = checkNotNull(guideStep)
             HomeGuideOverlay(
@@ -1146,6 +1314,9 @@ private fun SelectedProfileRow(
         animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing),
         label = "selected-config-chevron",
     )
+    CompositionLocalProvider(
+        LocalLayoutDirection provides if (isPersian) LayoutDirection.Rtl else LayoutDirection.Ltr,
+    ) {
     Row(
         modifier = modifier
             .widthIn(max = maxWidth)
@@ -1221,7 +1392,123 @@ private fun SelectedProfileRow(
             tint = neonRow?.selectedValueColor ?: UacColors.DisconnectedBlue,
             modifier = Modifier
                 .size((neonRow?.selectedChevron ?: 17f).dp)
-                .graphicsLayer { translationX = chevronOffset },
+                .graphicsLayer {
+                    translationX = if (isPersian) -chevronOffset else chevronOffset
+                    scaleX = if (isPersian) -1f else 1f
+                },
+        )
+    }
+    }
+}
+
+private val ModeHintHeight = 30.dp
+private val ModeHintOverlap = 12.dp
+
+@Composable
+private fun torModeHint(): Boolean {
+    val context = LocalContext.current
+    val store = remember(context) { TorEngineStore.get(context) }
+    val settings by store.settings.collectAsStateWithLifecycle()
+    return settings.riseupExit
+}
+
+@Composable
+private fun directModeHint(): Boolean? {
+    val context = LocalContext.current
+    val store = remember(context) { DirectEngineStore.get(context) }
+    val settings by store.settings.collectAsStateWithLifecycle()
+    if (settings.openRung || !settings.wireGuardOverDirect) return null
+    return settings.exitProvider != com.uacspoofer.mobile.engine.direct.DirectExitProvider.AUTOMATIC
+}
+
+@Composable
+private fun directExitMissed(): Boolean {
+    val status by com.uacspoofer.mobile.engine.direct.DirectStatusStore.status.collectAsStateWithLifecycle()
+    return status.missedExit != null && status.pendingExit == null
+}
+
+@Composable
+private fun DirectModeHint(onClick: () -> Unit, maxWidth: Dp, on: Boolean, onRetry: (() -> Unit)? = null) {
+    val neonRow = styleTokens()
+    val accent = neonRow?.selectedValueColor ?: UacColors.DisconnectedBlue
+    val question = homeText("Gemini won't open? ", "جمینای باز نمی‌شه؟ ")
+    val action = when {
+        onRetry != null -> homeText("Change mode", "تغییر حالت")
+        on -> homeText("More sites mode is on", "حالت سایت‌های بیشتر روشنه")
+        else -> homeText("Tap here", "اینجا بزن")
+    }
+    val text = androidx.compose.ui.text.buildAnnotatedString {
+        if (!on) append(question)
+        pushStyle(androidx.compose.ui.text.SpanStyle(color = accent, fontWeight = FontWeight.Medium))
+        append(action)
+        pop()
+    }
+    CompositionLocalProvider(
+        LocalLayoutDirection provides if (LocalHomePersian.current) LayoutDirection.Rtl else LayoutDirection.Ltr,
+    ) {
+    Row(
+        modifier = Modifier
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val overlap = ModeHintOverlap.roundToPx()
+                layout(placeable.width, placeable.height - overlap) { placeable.place(0, -overlap) }
+            }
+            .widthIn(max = maxWidth)
+            .height(ModeHintHeight),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (onRetry != null) {
+            ModeHintAction(
+                icon = Icons.Outlined.Refresh,
+                text = androidx.compose.ui.text.AnnotatedString(homeText("Try again", "تلاش دوباره")),
+                tint = accent,
+                color = accent,
+                onClick = onRetry,
+                modifier = Modifier.background(accent.copy(alpha = 0.14f), ModeHintShape),
+            )
+            Spacer(Modifier.size(8.dp))
+        }
+        ModeHintAction(
+            icon = Icons.Outlined.AutoAwesome,
+            text = text,
+            tint = accent,
+            color = neonRow?.selectedLabelColor ?: UacColors.TextSecondary,
+            onClick = onClick,
+        )
+    }
+    }
+}
+
+private val ModeHintShape = androidx.compose.foundation.shape.RoundedCornerShape(15.dp)
+
+@Composable
+private fun ModeHintAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: androidx.compose.ui.text.AnnotatedString,
+    tint: Color,
+    color: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxHeight()
+            .clip(ModeHintShape)
+            .then(modifier)
+            .semantics(mergeDescendants = true) { role = Role.Button }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.size(6.dp))
+        Text(
+            text,
+            color = color,
+            fontSize = 11.sp,
+            fontFamily = homeLocalizedFont(),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

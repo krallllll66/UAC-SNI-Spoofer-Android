@@ -26,6 +26,9 @@ use crate::{
 #[cfg(feature = "pow")]
 #[path = "sni_probe.rs"]
 mod sni_probe;
+#[cfg(feature = "pow")]
+#[path = "pow_auto.rs"]
+pub(crate) mod pow_auto;
 
 const TUNNEL_MTU: usize = 1280;
 pub const INNER_MTU: usize = 1200;
@@ -53,6 +56,8 @@ pub struct StartOptions {
     #[cfg(feature = "direct-support")]
     pub direct_preferred_peer: Option<SocketAddr>,
     #[cfg(feature = "direct-support")]
+    pub direct_preferred_verified: bool,
+    #[cfg(feature = "direct-support")]
     pub direct_h2_sni: Option<String>,
     pub scan_mode: ScanMode,
     pub ip_scan: IpScan,
@@ -62,6 +67,7 @@ pub struct StartOptions {
     pub endpoint_cache_path: Option<String>,
     pub endpoint_discovery: EndpointDiscovery,
     pub masque_transport: MasqueTransport,
+    pub pow_masque_auto: bool,
     pub pow_h2_sni: Option<String>,
     pub pow_h2_network: Option<String>,
     pub pow_h2_candidates: Vec<String>,
@@ -75,6 +81,8 @@ pub struct StartOptions {
     pub log_level: Option<String>,
     pub perf_profile: Option<String>,
     pub h2_fragmentation: Option<bool>,
+    pub adaptive_shaping: bool,
+    pub shaping_memory_path: Option<String>,
     pub dns_servers: Option<String>,
     pub route_block: Option<String>,
     pub route_direct: Option<String>,
@@ -86,55 +94,37 @@ pub struct StartOptions {
     pub access_email: Option<String>,
     pub gateway: bool,
     pub upstream_proxy: Option<String>,
-    /// Where to publish the HTTP CONNECT proxy alongside SOCKS, if anywhere.
-    ///
-    /// Only meaningful on the no-`tun_fd` path: that is the branch that builds the
-    /// userspace netstack and can serve local clients at all. Used to be read
-    /// exclusively from `AETHER_HTTP_PROXY`, which Android has no way to set on its
-    /// own process — so on Android the HTTP proxy could never be turned on even
-    /// though the code to serve it was already here. Carried in the config now, and
-    /// the environment variable is still honoured as a fallback for the CLI.
     pub http_proxy: Option<SocketAddr>,
-    /// How a missing WARP key is requested. `auto` races ECH, split
-    /// ClientHello, and the current network (handshake-first). `ech` /
-    /// `fragment` / `external` force a single route.
     pub api_camo: String,
-    /// When set, prepare replaces the MASQUE certificate even if one is already saved.
     pub renew_masque: bool,
-    /// Optional HTTP/3 tuning (BBRv2, pacing, short DATAGRAM queues).
-    /// Passed to the QUIC tunnel as `AETHER_QUIC_TUNED`.
     pub quic_tuned: bool,
-    /// HTTP/2: 16 MB / 8 MB flow-control windows (off = 4 MB / 1 MB).
     pub h2_large_windows: bool,
-    /// HTTP/2: TCP_NODELAY and 1 MB SO_SNDBUF/SO_RCVBUF on the outer socket.
     pub h2_socket_tuning: bool,
-    /// HTTP/2: race the top saved clean addresses and keep the quickest.
     pub h2_speed_pick: bool,
-    /// Android owns the outer-protocol ladder. One failed hunt must return so
-    /// Kotlin can try the next transport instead of sleeping inside a rescan loop
-    /// until the app kills the process.
     pub scan_once: bool,
-    /// MASQUE HTTP/2 TLS ClientHello profile ("default" = the old hello).
     pub h2_tls_fingerprint: String,
-    /// `ip_scan` came from the user's IP setting (not the recipe): saved and
-    /// cached MASQUE peers of the other family are skipped too.
     pub ip_scan_strict: bool,
+    pub opener_recipe: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasqueTransport {
     H3,
     H2,
+    H3Stun,
     H3Experimental,
     H3OverH2,
+    XHope,
 }
 
 impl MasqueTransport {
     pub fn parse(value: &str) -> Self {
         match value.trim().to_lowercase().as_str() {
             "h2" | "http2" | "http/2" => Self::H2,
+            "h3-stun" => Self::H3Stun,
             "h3-experimental" => Self::H3Experimental,
             "h3-over-h2" => Self::H3OverH2,
+            "xhope" | "xuop" => Self::XHope,
             _ => Self::H3,
         }
     }
@@ -148,7 +138,6 @@ impl MasqueTransport {
 pub enum EndpointDiscovery {
     Cache,
     Fresh,
-    /// Dial only addresses that already completed an HTTP/2 tunnel. No scan.
     CleanOnly,
 }
 
@@ -207,6 +196,8 @@ impl StartOptions {
             #[cfg(feature = "direct-support")]
             direct_preferred_peer: None,
             #[cfg(feature = "direct-support")]
+            direct_preferred_verified: false,
+            #[cfg(feature = "direct-support")]
             direct_h2_sni: None,
             scan_mode: ScanMode::Balanced,
             ip_scan: IpScan::V4,
@@ -216,6 +207,7 @@ impl StartOptions {
             endpoint_cache_path: None,
             endpoint_discovery: EndpointDiscovery::Cache,
             masque_transport: MasqueTransport::H3,
+            pow_masque_auto: false,
             pow_h2_sni: None,
             pow_h2_network: None,
             pow_h2_candidates: Vec::new(),
@@ -229,6 +221,8 @@ impl StartOptions {
             log_level: None,
             perf_profile: None,
             h2_fragmentation: None,
+            adaptive_shaping: false,
+            shaping_memory_path: None,
             dns_servers: None,
             route_block: None,
             route_direct: None,
@@ -250,6 +244,7 @@ impl StartOptions {
             h2_speed_pick: true,
             h2_tls_fingerprint: "default".into(),
             ip_scan_strict: false,
+            opener_recipe: None,
         }
     }
 
@@ -321,9 +316,7 @@ pub async fn run_cli() -> Result<()> {
     options.gateway = std::env::var("AETHER_GATEWAY").is_ok();
     options.api_camo = std::env::var("AETHER_API_CAMO").unwrap_or_default();
     options.quic_tuned = std::env::var("AETHER_QUIC_TUNED").is_ok_and(|v| v.trim() == "1");
-    // Windows CLI: same endpoint cache the Android FFI gets via `endpoint_cache_path`.
     options.endpoint_cache_path = std::env::var("AETHER_MASQUE_CACHE").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    // Windows CLI: the HTTP/2 speed switches the Android FFI gets as JSON (default on).
     let h2_flag = |key: &str| !matches!(std::env::var(key).ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off"));
     options.h2_large_windows = h2_flag("AETHER_MASQUE_H2_LARGE_WINDOWS");
     options.h2_socket_tuning = h2_flag("AETHER_MASQUE_H2_SOCKET_TUNING");
@@ -388,13 +381,26 @@ pub async fn start(options: StartOptions) -> Result<()> {
     }
     apply_runtime_options(&options);
     initialize();
+    crate::opener::use_for_session(options.opener_recipe.as_deref()).map_err(AetherError::Other)?;
 
     match options.protocol {
         Protocol::Masque if options.masque_transport == MasqueTransport::H3OverH2 => {
             run_h3_over_h2(&options).await
         }
+        Protocol::Masque if options.masque_transport == MasqueTransport::XHope => {
+            #[cfg(feature = "pow")]
+            return pow_auto::xhope::connect(&options).await;
+            #[cfg(not(feature = "pow"))]
+            return Err(AetherError::Other("XHope requires the PoW core".into()));
+        }
         Protocol::Masque => {
             masque_h2::set_preferred(options.masque_transport == MasqueTransport::H2);
+            #[cfg(feature = "pow")]
+            if options.pow_masque_auto && options.forced_peer.is_none() && options.tun_fd.is_none()
+                && use_aether_consumer_h2_pool(&options)
+            {
+                return pow_auto::connect(&options).await;
+            }
             let config_path = masque_config_path(&options);
             let identity = load_or_provision_masque(&config_path, false).await?;
             log::info!(
@@ -469,6 +475,7 @@ pub fn apply_runtime_options(options: &StartOptions) {
     } else {
         std::env::remove_var("AETHER_MASQUE_H2_FRAGMENT");
     }
+    crate::shaping::configure(options.adaptive_shaping, options.shaping_memory_path.as_deref());
     if options.quic_tuned {
         std::env::set_var("AETHER_QUIC_TUNED", "1");
     } else {
@@ -527,16 +534,6 @@ pub async fn prepare(options: &StartOptions) -> Result<TunnelAddresses> {
             load_or_provision_warp(&secondary_path).await?
         }
         Protocol::Psiphon => {
-            // Psiphon does not hand us a tunnel identity: the Go core owns the
-            // tunnel and only exposes a local SOCKS port, which the Kotlin side
-            // bridges into the TUN via tun2socks. These are fixed CGNAT-range
-            // placeholders that satisfy VpnService.Builder's need for an address.
-            //
-            // gateway_proxy / organization are new in upstream v0.8.0 and belong
-            // to Cloudflare Zero Trust. Psiphon has no equivalent, so they stay
-            // empty: applyGatewayProxy() is gated on the config's "gateway" flag
-            // and parseSocketAddress("") returns null, so an empty value is the
-            // correct "not applicable" signal rather than a missing field.
             return Ok(TunnelAddresses {
                 ipv4: "198.18.0.1".into(),
                 ipv6: "fc00::1".into(),
@@ -797,8 +794,6 @@ pub fn masque_config_path(options: &StartOptions) -> String {
     }
     match team_scope() {
         Some(team) => derive_sibling_path(&options.config_path, &format!("team-{team}")),
-        // One account per install. A fresh MASQUE connect reuses the key the
-        // user already fetched instead of registering a second device.
         None => options.config_path.clone(),
     }
 }
@@ -817,11 +812,6 @@ fn derive_sibling_path(base: &str, suffix: &str) -> String {
     }
 }
 
-/// Whether a refused identity may be replaced by registering a fresh one.
-///
-/// On by default. `AETHER_REPROVISION=0` keeps the dead identity instead, which
-/// is what you want when debugging: the failure stays reproducible rather than
-/// being silently repaired on the next start.
 fn keep_saved_identity() -> bool {
     !matches!(
         std::env::var("AETHER_REPROVISION").as_deref(),
@@ -833,13 +823,6 @@ pub async fn load_or_provision_warp(config_path: &str) -> Result<account::Identi
     if let Some(identity) = config::load(config_path)? {
         log::info!("[+] loaded existing warp identity from {config_path}");
         crate::ffi::record_log("Key: already saved, not requesting a new one");
-        // NOTE on coverage: `adopt_team_profile` only calls the account API when a
-        // Zero Trust team is configured, so on a personal WARP account a deleted
-        // device is not detected here — there is no other request on the connect
-        // path to learn it from. MASQUE has one (the key enrolment), WireGuard does
-        // not. Adding an unconditional /reg call would put a network round trip on
-        // every single connect, so this stays as-is deliberately; the MASQUE path
-        // and any team account do get the check.
         let identity = adopt_team_profile(identity).await;
         if !identity.refused {
             config::save(config_path, &identity)?;
@@ -850,10 +833,10 @@ pub async fn load_or_provision_warp(config_path: &str) -> Result<account::Identi
         }
         // Falling through re-registers. A refused identity cannot be repaired:
         // it would hand back a tunnel that handshakes and carries nothing.
-        log::warn!("[*] registering a fresh wireguard account to replace the refused identity");
+        log::warn!("[*] registering a fresh WARP account to replace the refused identity");
     }
 
-    log::info!("[+] no warp identity found; provisioning dedicated wireguard account");
+    log::info!("[+] no WARP identity found; provisioning an account");
     crate::ffi::record_log("Key: none saved, requesting one through the open address");
     let identity = provision_account().await?;
     let identity = adopt_team_profile(identity).await;
@@ -890,6 +873,23 @@ pub async fn load_or_provision_masque(
         }
         crate::ffi::record_log("Cert: no key yet; getting a key and a certificate");
     }
+    load_or_provision_masque_with(config_path, provision_account, |identity| async move {
+        account::ensure_masque_enrolled(&identity).await
+    })
+    .await
+}
+
+async fn load_or_provision_masque_with<P, PF, E, EF>(
+    config_path: &str,
+    provision: P,
+    enroll: E,
+) -> Result<account::Identity>
+where
+    P: Fn() -> PF,
+    PF: std::future::Future<Output = Result<account::Identity>>,
+    E: Fn(account::Identity) -> EF,
+    EF: std::future::Future<Output = Result<account::MasqueEnrollment>>,
+{
     if let Some(identity) = config::load(config_path)? {
         log::info!("[+] loaded existing masque identity from {config_path}");
         let refused = if identity.has_masque_credentials() {
@@ -902,12 +902,7 @@ pub async fn load_or_provision_masque(
         } else {
             log::info!("[+] masque identity needs a certificate; enrolling masque key");
             crate::ffi::record_log("Key: enrolling the MASQUE certificate on the saved account");
-            // This is the enrolment call, and on a personal (non-team) account it
-            // is the one place a refusal actually surfaces: `adopt_team_profile`
-            // only refreshes the profile when a Zero Trust team is configured, so
-            // without this branch a device deleted upstream would keep trying to
-            // enrol a key against an account that no longer exists.
-            match account::ensure_masque_enrolled(&identity).await {
+            match enroll(identity.clone()).await {
                 Ok(enrollment) => {
                     let identity = apply_masque_enrollment(identity, enrollment);
                     config::save(config_path, &identity)?;
@@ -934,8 +929,9 @@ pub async fn load_or_provision_masque(
     }
 
     log::info!("[+] no masque identity found; provisioning dedicated masque account");
-    let identity = provision_account().await?;
-    let enrollment = account::ensure_masque_enrolled(&identity).await?;
+    let identity = provision().await?;
+    config::save(config_path, &identity)?;
+    let enrollment = enroll(identity.clone()).await?;
     let identity = apply_masque_enrollment(identity, enrollment);
     let identity = adopt_team_profile(identity).await;
     config::save(config_path, &identity)?;
@@ -943,14 +939,6 @@ pub async fn load_or_provision_masque(
     Ok(identity)
 }
 
-/// Fold an enrollment result into the identity.
-///
-/// Keeps the gateway the enrollment response named. Registration is
-/// `tunnel_type: wireguard` and returns a WireGuard endpoint — in the field log
-/// `104.16.192.82`, a website-CDN address with no connect-ip listener — and that
-/// stale value was the only "account" peer the MASQUE dialler ever had. The
-/// enrollment response is the first point where the API names a real MASQUE
-/// gateway, so prefer it and fall back to the old value when absent.
 fn apply_masque_enrollment(
     identity: account::Identity,
     enrollment: account::MasqueEnrollment,
@@ -1037,10 +1025,6 @@ async fn select_peer(
                     match prober::verify_cached_gateways(&h2_probe, masque_h2_gateway_peers()).await {
                         Some(best) => best,
                         None => {
-                            // See `hunt_masque_peer`: a wide HTTP/2 sweep cannot
-                            // find connect-ip on the public edge, so we clear
-                            // the fallback and report the HTTP/3 failure instead
-                            // of burning another two minutes.
                             masque_h2::clear_fallback();
                             crate::ffi::record_log(
                                 "HTTP/2 found no gateway either; retrying HTTP/3",
@@ -1085,6 +1069,9 @@ async fn select_peer(
                 ports: wireguard::WG_PORTS.to_vec(),
                 ip: options.ip_scan,
                 excluded: HashSet::new(),
+                keepalive: wg_keepalive_secs(),
+                cut_off: None,
+                seen: None,
             };
 
             let best = wg_prober::hunt_best_wg_endpoint(
@@ -1237,14 +1224,6 @@ fn forget_clean_h2(config_path: &str, peer: SocketAddr) {
     }
 }
 
-/// Where GOOL remembers its outer WARP endpoint.
-///
-/// Deliberately a different file from `lastconn_path`, even though both hold a
-/// WireGuard endpoint discovered with the same identity. Plain WireGuard stores
-/// the obfuscation profile that worked alongside the peer and varies it across
-/// retries, while GOOL's outer tunnel is always raised with the fixed `balanced`
-/// profile. Sharing one file would mean each protocol reading back a peer that
-/// was validated under settings the other never used.
 fn gool_lastconn_path(config_path: &str) -> String {
     derive_sibling_path(config_path, "gool-lastconn")
 }
@@ -1258,15 +1237,9 @@ fn core_log_path(config_path: &str) -> String {
     }
 }
 
-// ---- MASQUE IP version setting -----------------------------------------
-
-/// User's MASQUE IP setting for this connect: 0 = recipe decides (no peer
-/// filter), 1 = IPv4 only, 2 = IPv6 only, 3 = both.
 static MASQUE_IP_STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// False when IPv6 was picked but this network has no IPv6 route.
 static MASQUE_V6_ROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Saved / cached / known MASQUE peers allowed by the user's IP setting.
 fn masque_ip_ok(peer: &SocketAddr) -> bool {
     use std::sync::atomic::Ordering;
     match MASQUE_IP_STRICT.load(Ordering::Acquire) {
@@ -1284,7 +1257,7 @@ fn ip_scan_name(ip: prober::IpScan) -> &'static str {
     }
 }
 
-fn assigned_masque_peer(identity: &account::Identity) -> Option<SocketAddr> {
+pub fn assigned_masque_peer(identity: &account::Identity) -> Option<SocketAddr> {
     let host = identity.assigned_endpoint.trim();
     if host.is_empty() {
         return None;
@@ -1356,19 +1329,8 @@ pub fn direct_auto_names(options: &StartOptions) -> Result<Vec<String>> {
 }
 
 #[cfg(feature = "direct-support")]
-pub async fn check_direct_web(stack: &netstack::StackHandle, name: &str) -> Result<()> {
-    let mut total = Duration::ZERO;
-    for passed in 1..=4 {
-        if passed > 1 {
-            tokio::time::sleep(Duration::from_millis(900)).await;
-        }
-        let started = Instant::now();
-        tokio::time::timeout(Duration::from_secs(6), crate::tunnelping::http_probe(stack))
-            .await.map_err(|_| AetherError::Other("Direct web check timed out".into()))??;
-        total += started.elapsed();
-        crate::ffi::record_log(format!("Direct SNI {name} {passed}/4 {} ms", total.as_millis() / passed));
-    }
-    Ok(())
+pub async fn check_direct_web(stack: &netstack::StackHandle, quiet: Duration) -> (Result<()>, String) {
+    crate::tunnelping::direct_route_check(stack, quiet).await
 }
 
 fn pow_h2_network(options: &StartOptions) -> Option<&str> {
@@ -1454,77 +1416,14 @@ fn masque_h2_ports(base: &[u16]) -> Vec<u16> {
     ports
 }
 
-/// How many distinct gateways may reject the device certificate before we stop
-/// dialling more of them.
-///
-/// Lowered from 3 to 2, because the peer list it counts against is now short and
-/// honest. Only two addresses in the fleet answer connect-ip; if both refuse the
-/// certificate, no third opinion exists to wait for, and the old threshold of 3
-/// could never be reached — which is half of why the field log looped forever
-/// instead of re-enrolling.
-///
-/// Still not 1: a single refusal can be a gateway-local hiccup, and re-registering
-/// a device on the strength of one answer would churn identities on a bad night.
 const IDENTITY_REJECTED_LIMIT: u32 = 2;
 
-/// The obfuscation profile GOOL's outer WARP tunnel is raised with.
-///
-/// Fixed, unlike plain WireGuard which retries across a list of profiles. Named
-/// because three places have to agree on it: `establish_wg` when it raises the
-/// tunnel, the cached-peer verify that decides whether to skip the scan, and the
-/// value written into the cache file. If the verify used a different profile it
-/// would be answering a question about a connection nobody is going to make.
 const GOOL_OUTER_PROFILE: &str = "balanced";
 
-/// How many MASQUE gateways the HTTP/3 pass may try.
-///
-/// Twelve rungs, unchanged, so the connect budget is exactly what it was — but
-/// what sits in those rungs is now measured. `masque_gateway_peers()` fills the
-/// first ten with the two addresses that answer connect-ip, each on `443` and
-/// then on the four alternate UDP ports they were measured serving. The last two
-/// are the next seeds on `443`, in case Cloudflare moves the pool.
-///
-/// The old list spent eight of twelve rungs, roughly 40 seconds, on addresses
-/// that answer a QUIC Initial and nothing more. Those are still reachable
-/// through the CIDR sweep and the deep scan; they are just no longer in front of
-/// the gateways that work.
 const MASQUE_H3_PROBE_LIMIT: usize = 12;
 
-/// How many gateways the HTTP/2 fallback may try.
-///
-/// Kept small on purpose. No Cloudflare edge was observed serving connect-ip
-/// over HTTP/2, so this pass exists only in case a network blocks UDP outright
-/// and Cloudflare later enables extended CONNECT on TCP. Every attempt costs a
-/// full 8-second verify timeout, and the ~2-minute stall in the field log was
-/// this pass grinding through 30 peers that could never work.
 const MASQUE_H2_PROBE_LIMIT: usize = 4;
 
-/// MASQUE gateway candidates, in dial order, for the HTTP/3 start path.
-///
-/// This used to walk `consts::CDN_ANYCAST_POOL` — 104.16-104.28 and
-/// 172.64-172.67 — which is Cloudflare's *website* CDN. Those edges complete TCP
-/// and TLS happily and then either answer the connect-ip CONNECT with `400` or
-/// accept the stream and never reply.
-///
-/// The order below is built from a re-measurement on 2026-09-02 with a freshly
-/// enrolled device certificate, scoring every address by whether it answered the
-/// connect-ip CONNECT rather than by whether its TLS handshake completed:
-///
-///   1. `prober::MASQUE_VERIFIED_GATEWAYS` on `consts::QUIC_PORT` — the two
-///      addresses that answered `:status 200`.
-///   2. The same two gateways on `prober::MASQUE_ALT_PORTS`. This is the rung the
-///      field log needed and did not have. Its whole point is a carrier that
-///      degrades UDP/443 toward `162.159.19x.x` specifically: in that log every
-///      gateway timed out on `443` while WoW connected on `188.114.97.1:1701/UDP`
-///      in the same minute, so UDP itself was fine. Both verified gateways answer
-///      connect-ip on 500, 1701, 4500 and 8095 at 86-129 ms — the same latency
-///      class as 443, because it is the same gateway on the same HTTP/3 data
-///      plane. Nothing about the tunnel after connect changes, which is why the
-///      escape lives here and not in the HTTP/2 pass.
-///   3. The remaining `prober::MASQUE_SEEDS` on the documented port, so a moved
-///      pool is still found.
-///   4. Hosts `.1`/`.2` of every MASQUE /24 — `masque_cidrs_v4()` already moves
-///      the Zero Trust range to the front when `AETHER_TEAM` is set.
 fn masque_gateway_peers() -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut seen: HashSet<SocketAddr> = HashSet::new();
@@ -1541,8 +1440,6 @@ fn masque_gateway_peers() -> Vec<SocketAddr> {
         .filter_map(|entry| entry.parse().ok())
         .collect();
 
-    // UDP/443 QUIC initials are dropped on Hamrah Aval. 1701 and 8095 lead
-    // so the twelve-rung start budget is spent there, not on a blackholed 443.
     for port in [1701_u16, 8095] {
         for ip in &verified {
             push(&mut out, *ip, port);
@@ -1579,13 +1476,6 @@ fn masque_gateway_peers() -> Vec<SocketAddr> {
     out
 }
 
-/// The same candidates, restricted to what the HTTP/2 pass can actually dial.
-///
-/// `MASQUE_ALT_PORTS` are UDP ports on which a *QUIC* gateway answers connect-ip.
-/// Handing them to an HTTP/2 dialler would open TCP connections to ports nothing
-/// listens on for TCP, spending an 8-second verify timeout each to learn nothing.
-/// The HTTP/2 pass therefore sees exactly the `:443` entries it saw before this
-/// ladder existed.
 fn masque_h2_gateway_peers() -> Vec<SocketAddr> {
     masque_gateway_peers()
         .into_iter()
@@ -1593,8 +1483,6 @@ fn masque_h2_gateway_peers() -> Vec<SocketAddr> {
         .collect()
 }
 
-/// The four addresses measured to answer connect-ip. A refused certificate is
-/// retried against these, not against the website ranges that answer HTTP 400.
 pub fn certificate_retry_peers() -> Vec<(SocketAddr, &'static str)> {
     [
         "162.159.199.1:443",
@@ -1648,16 +1536,6 @@ async fn quick_verify_masque_peer(
     Ok(())
 }
 
-/// What a single gateway attempt told us.
-///
-/// A probe can accept a gateway or fail at either the transport or HTTP layer.
-/// A CONNECT-IP 400 is an HTTP rejection before tunnel validation.
-///
-/// A 400 alone gives no verdict on the device certificate. Identity rejection
-/// requires a qualifying response such as a CONNECT-IP 401 or 403.
-/// Clean probes are preliminary: the production tunnel can still fail before
-/// its data-plane validation. Such failures are handled by the tunnel loop.
-/// The probe outcome here only controls candidate discovery.
 enum PeerOutcome {
     Accepted,
     /// The edge answered and rejected our identity (4xx on the CONNECT).
@@ -1666,18 +1544,6 @@ enum PeerOutcome {
     Unreachable,
 }
 
-/// Ask the API for a fresh MASQUE certificate after gateways refused the current
-/// one, and persist it.
-///
-/// This is the missing half of the field failure. The gateway that answered
-/// `TLS alert 49 (access_denied)` had read the certificate and refused it, but
-/// nothing in the connect path could act on that: `ensure_masque_enrolled`
-/// returns the saved certificate untouched while it is not near expiry, so every
-/// reconnect replayed the same refused certificate against the same gateways —
-/// three identical attempts in the 2026-09-02 log with no enrolment in between.
-///
-/// Returns `None` when a fresh certificate could not be obtained, so the caller
-/// still reports the honest failure instead of retrying blindly.
 async fn refresh_refused_masque_identity(
     identity: &account::Identity,
     options: &StartOptions,
@@ -1693,10 +1559,6 @@ async fn refresh_refused_masque_identity(
         }
     };
 
-    // `renew_masque_certificate` falls back to the certificate on disk when the
-    // API is merely unreachable. That is right for a normal connect and useless
-    // here: the certificate we already hold is the one being refused, so dialling
-    // again with it would just repeat the loop.
     if !enrollment.renewed {
         crate::ffi::record_log("The MASQUE certificate could not be renewed right now");
         return None;
@@ -1727,12 +1589,6 @@ fn identity_rejected_error(count: u32) -> AetherError {
 
 const CERTIFICATE_ROUNDS: u32 = 8;
 
-/// Keep issuing a new MASQUE certificate and dialling the known gateways until
-/// one address accepts, or a new certificate cannot be issued.
-///
-/// A finished scan must not become a different transport. The certificate is
-/// what the gateway refused, so the next attempt is another certificate on
-/// this same method.
 async fn accept_with_fresh_certificates(
     identity: &mut account::Identity,
     options: &StartOptions,
@@ -1820,12 +1676,8 @@ fn saved_h2_config(identity: &account::Identity, peer: SocketAddr) -> masque_h2:
     }
 }
 
-/// How many saved clean addresses race in the speed pick (kept small for battery).
 const SPEED_PICK_TOP: usize = 3;
 
-/// Verifies the top saved addresses at once and returns them quickest-first.
-/// The figure is TLS + HTTP/2 + CONNECT-IP + one data-plane round trip, i.e.
-/// path latency, not bulk throughput. Rewrites the clean list in that order.
 async fn speed_pick_saved_h2(
     identity: &account::Identity,
     peers: &[SocketAddr],
@@ -1982,9 +1834,6 @@ async fn probe_known_masque_peer(
     )
 }
 
-/// Dial known gateways concurrently. Sequential 5s timeouts were eating the
-/// whole Android outer budget before SOCKS could come up; the first peer that
-/// answers connect-ip wins, which is also the fastest path in that wave.
 async fn dial_masque_pass_from(
     identity: &account::Identity,
     candidates: &[(SocketAddr, &'static str)],
@@ -2071,33 +1920,6 @@ async fn try_masque_peer(
     }
 }
 
-/// True when the edge answered with an *authorization* verdict on our identity.
-///
-/// Two shapes count, and both were seen in the field:
-///
-///   * `connect-ip status 401` / `403` — the gateway answered the CONNECT and
-///     refused it. `400` deliberately does **not** count: probing every gateway
-///     from a clean host with a freshly enrolled certificate showed no
-///     Cloudflare edge serves connect-ip over HTTP/2 at all — the real gateways
-///     answer `RST_STREAM` and every other address answers `400` no matter what
-///     is sent, including a request carrying no client certificate. So a `400`
-///     says nothing about our identity, and counting it is what produced
-///     "re-register the WARP device" while the certificate was in fact fine.
-///   * A `CONNECTION_CLOSE` carrying **TLS alert 49 (`access_denied`)** raised
-///     *after* the connect-ip request. RFC 9001 §4.8 maps a TLS alert onto QUIC
-///     transport code `0x100 + alert`, so on the QUIC path an authorization
-///     refusal arrives as a connection close rather than as an HTTP status —
-///     there is no `:status` line to parse. The 2026-09-02 field log shows
-///     exactly this on `162.159.197.2`, and it was classified `Unreachable`, so
-///     the re-enrolment path was never armed and all three connect attempts
-///     reused the same refused certificate.
-///
-/// The stage requirement is what keeps this narrow. `verify_stage()` only says
-/// "after the connect-ip request" once QUIC is established and the request has
-/// been sent, which means the gateway had already accepted our certificate at
-/// the TLS layer and read the CONNECT. An alert 49 during the handshake — or an
-/// alert 40 (`handshake_failure`), which is what the non-gateway addresses send
-/// — stays a transport failure and still moves on to the next peer.
 fn is_identity_rejection(error: &AetherError) -> bool {
     let text = error.to_string();
 
@@ -2136,9 +1958,6 @@ async fn want_quick_reconnect(cached: &lastconn::LastConnection) -> bool {
 }
 
 fn masque_reconnect_delay() -> std::time::Duration {
-    // A delay of zero is ignored, not honoured: it turns the reconnect loop into
-    // a busy spin that pins a core and drains the battery with nothing to show
-    // for it.
     let secs = std::env::var("AETHER_MASQUE_RECONNECT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -2147,21 +1966,6 @@ fn masque_reconnect_delay() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// How long to wait for a dialled gateway to accept CONNECT-IP before giving up
-/// on it and reconnecting.
-///
-/// Measured, not guessed. This peer has already answered a pre-flight verify
-/// inside `quick_verify_masque_peer`, whose own budget is 5 seconds; in the field
-/// logs the verify that precedes a healthy tunnel completes in about 2 seconds,
-/// and the tunnel that follows it reports `:status 200` in about the same time.
-/// So a gateway that has said yes once and then stays silent for more than ~10
-/// seconds is not slow, it is stuck.
-///
-/// The old 30-second budget turned that stall into 30 seconds of dead air
-/// followed by a reconnect that succeeded on the first try — 40 seconds to
-/// connect instead of 8. Ten seconds keeps a genuinely slow-but-working edge
-/// while making the retry, which is the thing that actually works, arrive
-/// three times sooner.
 fn masque_startup_timeout() -> std::time::Duration {
     let secs = std::env::var("AETHER_MASQUE_STARTUP_SECS")
         .ok()
@@ -2242,16 +2046,6 @@ async fn hunt_masque_peer(
                 ));
                 return Ok(SocketAddr::new(best.ip, best.port));
             }
-            // No wide HTTP/2 sweep here, deliberately.
-            //
-            // connect-ip is not served over HTTP/2 by the public Cloudflare
-            // edge, so sweeping thousands of addresses on it cannot succeed:
-            // the Irancell log shows 4433 HTTP/2 probes producing 2853
-            // `:status 400` and 622 `ACCESS_DENIED` and zero acceptances, two
-            // minutes at a time. The bounded anycast check above is worth
-            // keeping because a Zero-Trust org edge can answer it; past that we
-            // give up on HTTP/2 and let the caller come back on HTTP/3, where
-            // the alternate UDP ports now get their turn.
             masque_h2::clear_fallback();
             crate::ffi::record_log("HTTP/2 found no gateway either; retrying HTTP/3");
             return Err(error);
@@ -2432,16 +2226,24 @@ async fn run_pow_h2(
             continue;
         };
         crate::ffi::record_log(format!("Selected {} (SNI {})", route.peer, route.sni));
+        #[cfg(feature = "pow")]
+        if options.pow_masque_auto && forced.is_none() {
+            pow_auto::report_h2(&route, "selected");
+        }
         if auto {
             crate::ffi::emit_status("sni_check", Some(format!("{} · 0/4", route.sni)));
         }
         crate::ffi::emit_status("masque_peer_selected", None);
         let started_at = std::time::Instant::now();
         let result = run_masque_tunnel(
-            &identity, route.peer, None, options.listen, options,
-            forced.is_none().then_some(lastconn_path), Some(&route.sni),
+            &identity, masque_quic_config(&identity, route.peer, None, options), options.listen, options,
+            forced.is_none().then_some(lastconn_path), Some(&route.sni), None,
         ).await;
         let was_ready = crate::ffi::clear_ready();
+        #[cfg(feature = "pow")]
+        if options.pow_masque_auto && !was_ready && forced.is_none() {
+            pow_auto::report_h2(&route, "failed");
+        }
         crate::ffi::emit_status("masque_peer_released", None);
         let error = result.err().unwrap_or_else(|| AetherError::Masque("tunnel closed".into()));
         crate::ffi::record_log(format!("MASQUE H2 {} (SNI {}) ended: {error}", route.peer, route.sni));
@@ -2486,7 +2288,6 @@ async fn run_masque(
 ) -> Result<()> {
     let forced = options.forced_peer.map(|p| p.to_string());
 
-    // IP version: the user's setting (strict) or the recipe's choice.
     {
         use std::sync::atomic::Ordering;
         let strict = if options.ip_scan_strict {
@@ -2518,6 +2319,12 @@ async fn run_masque(
     if options.masque_transport == MasqueTransport::H3Experimental {
         return run_experimental_h3(&identity, ech, listen, &lastconn_path, options).await;
     }
+    if options.masque_transport == MasqueTransport::H3Stun {
+        #[cfg(feature = "pow")]
+        return pow_auto::connect_h3_stun(&identity, options, ech.as_deref(), &lastconn_path).await;
+        #[cfg(not(feature = "pow"))]
+        return Err(AetherError::Other("MASQUE H3 Scout requires the PoW core".into()));
+    }
     if use_aether_consumer_h2_pool(options) {
         if let Some(raw) = &options.pow_h2_sni {
             let names = pow_h2_snis(raw)?;
@@ -2544,17 +2351,6 @@ async fn run_masque(
                 known.push((assigned, "organization"));
             }
         }
-        // Last working gateway first, ahead of the account endpoint.
-        //
-        // Device evidence from the first successful MASQUE connection: the
-        // account-assigned 162.159.198.2 answered `:status 200` when probed from
-        // a clean host but timed out from the carrier, and 162.159.198.1 carried
-        // the session. Dialling the account peer first therefore costs a full
-        // verify timeout on every subsequent connect while the address already
-        // known to work on *this* network waits behind it.
-        //
-        // A gateway that worked here a moment ago is better evidence than one the
-        // API named, so it leads.
         if !upstream_h2_pool && options.endpoint_discovery == EndpointDiscovery::Cache {
             if let Some(cached) = lastconn::load(&lastconn_path) {
                 if let Ok(peer) = cached.peer.parse::<SocketAddr>() {
@@ -2583,9 +2379,6 @@ async fn run_masque(
             known.len()
         ));
 
-        // HTTP/2 uses the saved clean list before any UDP pass. The UDP/1701
-        // list is what ate the second connect: the address that had just
-        // worked waited behind timeouts, and scan_once then gave up.
         let prefer_h2 = masque_h2::enabled();
         if prefer_h2 {
             masque_h2::set_preferred(true);
@@ -2708,15 +2501,6 @@ async fn run_masque(
             masque_h2::set_preferred(true);
         }
 
-        // Pass 1 — HTTP/3, the transport that actually works.
-        //
-        // Measured: the gateway answers `:status 200` to an extended CONNECT with
-        // `:protocol = cf-connect-ip` over HTTP/3, and `RST_STREAM` over HTTP/2.
-        // Previously this pass only dialled `known`, which was one address — the
-        // WireGuard endpoint from registration (`104.16.192.82`, a website-CDN
-        // host with no connect-ip listener) — so HTTP/3 was written off after a
-        // single doomed attempt and the run spent its time in a fallback that
-        // cannot succeed.
         let mut h3_candidates = known.clone();
         let mut h3_seen = seen.clone();
         let gateway_peers = if masque_h2::enabled() {
@@ -2767,7 +2551,6 @@ async fn run_masque(
             PassOutcome::Exhausted => {}
         }
 
-        // Pass 2 — HTTP/2 with TLS fragmentation, for networks that block UDP/443.
         if quick_peer.is_none() && !masque_h2::enabled() {
             crate::ffi::record_log(
                 "HTTP/3 did not accept a known gateway; switching to HTTP/2 with TLS fragmentation",
@@ -2807,12 +2590,6 @@ async fn run_masque(
                 PassOutcome::Exhausted => {}
             }
 
-            // Hand the scan loop back to HTTP/3.
-            //
-            // Leaving the fallback latched here meant every later scan and every
-            // reconnect for the life of the process ran on HTTP/2 — which the
-            // public edge does not serve connect-ip on — so a carrier that only
-            // blocks UDP/443 could never be reached on UDP/500 or UDP/4500.
             if quick_peer.is_none() {
                 masque_h2::clear_fallback();
             }
@@ -2896,14 +2673,6 @@ async fn run_masque(
                             if options.scan_once {
                                 return Err(e);
                             }
-                            // Deliberately no `enable_restricted_h2()` here.
-                            //
-                            // `hunt_masque_peer` already tries the bounded HTTP/2
-                            // anycast check inside a single attempt and clears the
-                            // flag again on the way out. Latching it here made the
-                            // next rescan HTTP/2-only for good, which is how the
-                            // Irancell log ended up with nine minutes of scanning
-                            // and no gateway. Every rescan now starts on HTTP/3.
                             tokio::time::sleep(masque_reconnect_delay()).await;
                             continue;
                         }
@@ -2922,13 +2691,19 @@ async fn run_masque(
         if report_peer_setup {
             crate::ffi::emit_status("masque_peer_selected", None);
         }
+        #[cfg(all(windows, feature = "pow"))]
+        let report_peer_setup = options.masque_transport == MasqueTransport::H2;
+        #[cfg(all(windows, feature = "pow"))]
+        if report_peer_setup {
+            crate::ffi::emit_status("masque_peer_selected", None);
+        }
         let tunnel_result = run_masque_tunnel(
             &identity,
-            peer,
-            ech.clone(),
+            masque_quic_config(&identity, peer, ech.clone(), options),
             listen,
             options,
             forced.is_none().then_some(lastconn_path.as_str()),
+            None,
             None,
         )
         .await;
@@ -2937,6 +2712,10 @@ async fn run_masque(
             excluded_h2.clear();
         }
         #[cfg(all(target_os = "android", feature = "pow"))]
+        if report_peer_setup {
+            crate::ffi::emit_status("masque_peer_released", None);
+        }
+        #[cfg(all(windows, feature = "pow"))]
         if report_peer_setup {
             crate::ffi::emit_status("masque_peer_released", None);
         }
@@ -2963,9 +2742,6 @@ async fn run_masque(
         crate::ffi::record_log(&reconnect_detail);
         let startup_failed = reconnect_detail.contains("startup timed out")
             || reconnect_detail.contains("before validation");
-        // A missed PONG is a dead session, not a clean close. scan_once would
-        // otherwise end the proxy here, and the connect path has no TUN yet
-        // so it cannot rebuild the outer leg itself.
         let keepalive_dead = reconnect_detail.contains("keepalive PONG");
         if startup_failed || keepalive_dead {
             forget_clean_h2(&options.config_path, peer);
@@ -3008,7 +2784,6 @@ async fn run_experimental_h3(
             .filter_map(|ip| ip.parse::<Ipv6Addr>().ok())
             .map(|ip| SocketAddr::new(ip.into(), consts::QUIC_PORT));
         let mut seen = HashSet::new();
-        // The operator's trace reached CONNECT-IP on UDP/1701 at this peer.
         let observed_peer: SocketAddr = "162.159.198.2:1701".parse().unwrap();
         cached
             .into_iter()
@@ -3025,11 +2800,11 @@ async fn run_experimental_h3(
         h3_diagnostic(format!("{peer} native QUIC/UDP attempt"));
         let result = run_masque_tunnel(
             identity,
-            peer,
-            ech.clone(),
+            masque_quic_config(identity, peer, ech.clone(), options),
             listen,
             options,
             options.forced_peer.is_none().then_some(lastconn_path),
+            None,
             None,
         )
         .await;
@@ -3063,10 +2838,22 @@ impl<S> Drop for ScanTunnel<S> {
     }
 }
 
+const SCAN_TUNNEL_STARTUP: Duration = Duration::from_secs(12);
+
 async fn start_scan_tunnel<S>(
     stack: S,
     control: tokio::sync::mpsc::Sender<quic::Control>,
     ready_rx: tokio::sync::oneshot::Receiver<()>,
+    run: impl std::future::Future<Output = Result<()>> + Send + 'static,
+) -> Result<ScanTunnel<S>> {
+    start_scan_tunnel_within(stack, control, ready_rx, SCAN_TUNNEL_STARTUP, run).await
+}
+
+async fn start_scan_tunnel_within<S>(
+    stack: S,
+    control: tokio::sync::mpsc::Sender<quic::Control>,
+    ready_rx: tokio::sync::oneshot::Receiver<()>,
+    startup: Duration,
     run: impl std::future::Future<Output = Result<()>> + Send + 'static,
 ) -> Result<ScanTunnel<S>> {
     let mut running = ScanTunnel {
@@ -3076,9 +2863,10 @@ async fn start_scan_tunnel<S>(
     };
     tokio::select! {
         result = &mut running.task => join_outcome("candidate tunnel", result)?,
-        result = tokio::time::timeout(Duration::from_secs(12), ready_rx) => {
-            result.map_err(|_| AetherError::Masque("candidate startup timed out".into()))?
-                .map_err(|_| AetherError::Masque("candidate stopped before accepting CONNECT-IP".into()))?;
+        result = tokio::time::timeout(startup, ready_rx) => {
+            if result.map_err(|_| AetherError::Masque("candidate startup timed out".into()))?.is_err() {
+                join_outcome("candidate tunnel", (&mut running.task).await)?;
+            }
         }
     }
     Ok(running)
@@ -3125,13 +2913,38 @@ pub async fn open_scan_carrier_cached(
     start_scan_tunnel(carrier, channels.ctrl_tx, ready_rx, run).await
 }
 
+#[cfg(feature = "direct-support")]
+pub async fn open_h3_carrier(
+    identity: &account::Identity,
+    peer: SocketAddr,
+    options: &StartOptions,
+    scout: bool,
+) -> Result<ScanTunnel<crate::h3_carrier::Carrier>> {
+    let mut cfg = masque_quic_config(identity, peer, None, options);
+    cfg.stun_opener = scout;
+    cfg.quiet = true;
+    let (channels, internals) = quic::channels();
+    let (addr_tx, addr_rx) = tokio::sync::mpsc::channel(8);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let carrier = crate::h3_carrier::Carrier::new(&identity.ipv4, &identity.ipv6, channels.outbound_tx);
+    let receiver = carrier.clone();
+    let run = async move {
+        tokio::select! {
+            biased;
+            result = quic::run_unpublished(cfg, internals, addr_tx, ready_tx) => result,
+            result = receiver.receive(channels.inbound_rx, addr_rx) => result,
+        }
+    };
+    start_scan_tunnel(carrier, channels.ctrl_tx, ready_rx, run).await
+}
+
 async fn score_scan_inner(
     identity: &account::Identity,
     options: &StartOptions,
     peer: SocketAddr,
     carrier: &crate::h3_carrier::Carrier,
 ) -> Result<(
-    crate::tunnelping::H3PayloadScore,
+    crate::tunnelping::WebPayloadScore,
     ScanTunnel<netstack::StackHandle>,
 )> {
     let mut cfg = masque_quic_config(identity, peer, None, options);
@@ -3311,7 +3124,6 @@ async fn run_h3_over_h2(options: &StartOptions) -> Result<()> {
         }
 
         crate::ffi::record_log("H3 New Method: Testing tunnel traffic");
-        // Start each carrier with a different H3 candidate.
         let carrier_refs = &carriers;
         let peer_refs = &h3_peers;
         let mut attempts = futures::stream::iter((0..h3_peers.len()).flat_map(|offset| {
@@ -3411,23 +3223,45 @@ fn masque_quic_config(
         local_ipv4: parse_local_v4(&identity.ipv4),
         quiet: false,
         experimental_h3: options.masque_transport.verifies_h3_payload(),
+        stun_opener: options.masque_transport == MasqueTransport::H3Stun,
+    }
+}
+
+fn sync_masque_addresses(
+    identity: &account::Identity,
+    stack: netstack::StackHandle,
+    mut addresses: tokio::sync::mpsc::Receiver<quic::AssignedAddr>,
+) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+    let mut v4 = identity.ipv4.split('/').next().and_then(|ip| ip.parse().ok()).map(|ip| (ip, 32));
+    let mut v6 = identity.ipv6.split('/').next().and_then(|ip| ip.parse().ok()).map(|ip| (ip, 128));
+    async move {
+        while let Some(address) = addresses.recv().await {
+            match address.ip {
+                IpAddr::V4(ip) => v4 = Some((ip, address.prefix)),
+                IpAddr::V6(ip) => v6 = Some((ip, address.prefix)),
+            }
+            stack.set_addrs(v4, v6).await?;
+        }
+        Ok(())
     }
 }
 
 async fn run_masque_tunnel(
     identity: &account::Identity,
-    peer: SocketAddr,
-    ech: Option<Vec<u8>>,
+    cfg: quic::TunnelConfig,
     listen: SocketAddr,
     options: &StartOptions,
     lastconn_path: Option<&str>,
     pow_h2_sni: Option<&str>,
+    next_route: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<()> {
-    let experimental_h3 = options.masque_transport.verifies_h3_payload();
-    let auto_sni = pow_h2_sni.filter(|_| cfg!(feature = "pow") && options.tun_fd.is_none()
+    let peer = cfg.peer;
+    let experimental_h3 = cfg.experimental_h3;
+    let stun_opener = cfg.stun_opener;
+    let ranked = next_route.is_some();
+    let auto_sni = pow_h2_sni.filter(|_| !ranked && cfg!(feature = "pow") && options.tun_fd.is_none()
         && options.pow_h2_sni.as_deref().is_some_and(|s| s.trim().trim_end_matches('.').eq_ignore_ascii_case("auto")));
     let (chans, internals) = quic::channels();
-    let cfg = masque_quic_config(identity, peer, ech, options);
 
     let quic::Channels {
         outbound_tx,
@@ -3457,19 +3291,13 @@ async fn run_masque_tunnel(
             inbound_rx,
             outbound_tx,
         )?;
-        if experimental_h3 || auto_sni.is_some() {
+        if ranked || experimental_h3 || stun_opener || auto_sni.is_some() {
             probe_stack = Some(stack.clone());
         }
-        let bridge_stack = stack.clone();
+        let addresses = sync_masque_addresses(identity, stack.clone(), addr_rx);
         tokio::spawn(async move {
-            while let Some(a) = addr_rx.recv().await {
-                let res = match a.ip {
-                    IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
-                    IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))).await,
-                };
-                if let Err(e) = res {
-                    log::warn!("[-] failed to sync edge address into netstack: {e}");
-                }
+            if let Err(e) = addresses.await {
+                log::warn!("[-] failed to sync edge address into netstack: {e}");
             }
         });
         http_task = spawn_http_proxy(&stack, options);
@@ -3481,7 +3309,7 @@ async fn run_masque_tunnel(
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let use_h2 = !experimental_h3 && masque_h2::enabled();
+    let use_h2 = !experimental_h3 && !stun_opener && masque_h2::enabled();
     let mut tunnel_task = if use_h2 {
         let h2cfg = masque_h2::H2TunnelConfig {
             peer: masque_h2::h2_peer(peer),
@@ -3501,11 +3329,12 @@ async fn run_masque_tunnel(
             internals,
             Some(addr_tx),
             Some(ready_tx),
-            auto_sni.is_none(),
+            !ranked && auto_sni.is_none(),
             None,
         ))
     } else {
-        log::info!("[+] MASQUE transport: HTTP/3 (QUIC) to {}", peer);
+        let transport = if cfg.stun_opener { "MASQUE H3 Scout" } else { "QUIC" };
+        log::info!("[+] MASQUE transport: HTTP/3 ({transport}) to {peer}");
         tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
     };
 
@@ -3544,20 +3373,42 @@ async fn run_masque_tunnel(
             }
             crate::ffi::mark_ready();
         }
+        let validate_web = probe_stack.is_some();
         if let Some(stack) = probe_stack {
+            let verify = async {
+                if use_h2 {
+                    crate::tunnelping::validate_web_payload(&stack, |message| {
+                        crate::ffi::record_log(format!("Automatic MASQUE {peer}: {message}"));
+                    }).await
+                } else {
+                    crate::tunnelping::validate_h3_payload(&stack, peer).await
+                }
+            };
             tokio::select! {
-                result = crate::tunnelping::validate_h3_payload(&stack, peer) => { result?; }
+                result = verify => { result?; }
                 result = &mut tunnel_task => {
                     return Err(AetherError::Other(format!(
                         "C IP payload: tunnel ended during validation: {result:?}"
                     )));
                 }
             }
-            h3_diagnostic(format!("{peer} C validated on native H3"));
-            crate::ffi::mark_ready();
+            if !use_h2 {
+                h3_diagnostic(format!("{peer} C validated on native H3"));
+            }
         }
         if let Some(path) = lastconn_path {
             lastconn::save(path, &peer.to_string(), options.masque_profile());
+        }
+        if validate_web {
+            #[cfg(feature = "pow")]
+            if ranked && use_h2 {
+                if let Some(sni) = pow_h2_sni {
+                    pow_auto::report_h2(&PowH2Route { peer, sni: sni.to_owned() }, "selected");
+                }
+            } else if stun_opener {
+                pow_auto::report_h3_ready(peer);
+            }
+            crate::ffi::mark_ready();
         }
         if use_h2 {
             if let Some(sni) = pow_h2_sni {
@@ -3568,14 +3419,25 @@ async fn run_masque_tunnel(
             }
             crate::ffi::record_log(format!("Saved clean HTTP/2 address {peer}"));
         }
-        match (&mut tunnel_task).await {
+        let switch = async {
+            if let Some(request) = next_route {
+                if request.await.is_ok() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let finished = tokio::select! {
+            result = &mut tunnel_task => result,
+            _ = switch => return Err(AetherError::NextMasqueRoute),
+        };
+        match finished {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(AetherError::Other(format!("tunnel exited: {e}"))),
             Err(e) => Err(AetherError::Other(format!("tunnel task join error: {e}"))),
         }
     }
     .await;
-    // Finish cancelling failed attempts before the next gateway binds the same ports.
     if !tunnel_task.is_finished() {
         tunnel_task.abort();
         let _ = tunnel_task.await;
@@ -3609,7 +3471,7 @@ fn wg_profile_candidates(
     let primary = primary.to_string();
     log::info!("[+] aethernoize primary profile: {primary}");
 
-    let mut names = vec![primary.clone()];
+    let mut names = vec![aethernoize::SESSION_PROFILE.to_string(), primary.clone()];
     if retry_fallbacks {
         for fallback in ["balanced", "aggressive", "light", "off"] {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(fallback)) {
@@ -3627,6 +3489,24 @@ fn wg_profile_candidates(
         .collect())
 }
 
+fn wg_candidates(options: &StartOptions) -> Result<Vec<(String, aethernoize::AetherNoizeConfig)>> {
+    let mut candidates = wg_profile_candidates(
+        options.wireguard_profile(),
+        options.obfuscation_parameters.as_deref(),
+        options.retry_obfuscation_profiles,
+    )?;
+    if options.opener_recipe.is_some() {
+        candidates.retain(|(_, profile)| profile.session_form);
+    }
+    Ok(candidates)
+}
+
+fn remembered_wg_form(options: &StartOptions, saved: &str) -> String {
+    if options.opener_recipe.is_some() { aethernoize::SESSION_PROFILE } else { saved }.to_string()
+}
+
+const SCANNED_SESSION_LIMIT: std::time::Duration = std::time::Duration::from_millis(2_500);
+
 async fn hunt_wg_peer_with_profile(
     identity: &account::Identity,
     mode_str: &str,
@@ -3634,7 +3514,7 @@ async fn hunt_wg_peer_with_profile(
     profile: aethernoize::AetherNoizeConfig,
     data_check: bool,
     excluded: &HashSet<SocketAddr>,
-) -> Result<SocketAddr> {
+) -> Result<(SocketAddr, Option<wireguard::EstablishedSession>)> {
     let mode = wg_prober::WgScanMode::parse(mode_str);
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
@@ -3652,10 +3532,54 @@ async fn hunt_wg_peer_with_profile(
         ports: wireguard::WG_PORTS.to_vec(),
         ip,
         excluded: excluded.clone(),
+        keepalive: wg_keepalive_secs(),
+        cut_off: Some(Default::default()),
+        seen: None,
     };
 
     let best = wg_prober::hunt_best_wg_endpoint(&probe, mode).await?;
-    Ok(SocketAddr::new(best.ip, best.port))
+    let peer = SocketAddr::new(best.ip, best.port);
+    let session = match best.session {
+        Some(session) if data_check => {
+            if wireguard::session_answers(&session, probe.local_ipv4, SCANNED_SESSION_LIMIT).await {
+                log::info!("[+] the session of the scan with {peer} still answers; keeping it");
+                Some(session)
+            } else {
+                log::info!("[*] the session of the scan with {peer} no longer answers; a new one is needed");
+                None
+            }
+        }
+        _ => None,
+    };
+    Ok((peer, session))
+}
+
+type WgPeerFound = (SocketAddr, aethernoize::AetherNoizeConfig, String, Option<wireguard::EstablishedSession>);
+
+const PLAIN_FORM_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+async fn with_head_start<T>(
+    first: impl std::future::Future<Output = Result<T>>,
+    second: impl std::future::Future<Output = Result<T>>,
+    head_start: std::time::Duration,
+) -> Result<T> {
+    tokio::pin!(first, second);
+    if let Ok(result) = tokio::time::timeout(head_start, &mut first).await {
+        return match result {
+            Ok(found) => Ok(found),
+            Err(_) => second.await,
+        };
+    }
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(found) => Ok(found),
+            Err(_) => second.await,
+        },
+        result = &mut second => match result {
+            Ok(found) => Ok(found),
+            Err(_) => first.await,
+        },
+    }
 }
 
 async fn hunt_wg_peer(
@@ -3665,7 +3589,26 @@ async fn hunt_wg_peer(
     ip: prober::IpScan,
     data_check: bool,
     excluded: &HashSet<SocketAddr>,
-) -> Result<(SocketAddr, aethernoize::AetherNoizeConfig, String)> {
+    plain_worked_last: bool,
+) -> Result<WgPeerFound> {
+    let (session_form, plain): (Vec<_>, Vec<_>) =
+        candidates.iter().cloned().partition(|(_, profile)| profile.session_form);
+    let hunt = |candidates| hunt_wg_peer_in_turn(identity, candidates, mode_str, ip, data_check, excluded);
+    if session_form.is_empty() {
+        return hunt(&plain).await;
+    }
+    let head_start = if plain_worked_last { std::time::Duration::ZERO } else { PLAIN_FORM_AFTER };
+    with_head_start(hunt(&session_form), hunt(&plain), head_start).await
+}
+
+async fn hunt_wg_peer_in_turn(
+    identity: &account::Identity,
+    candidates: &[(String, aethernoize::AetherNoizeConfig)],
+    mode_str: &str,
+    ip: prober::IpScan,
+    data_check: bool,
+    excluded: &HashSet<SocketAddr>,
+) -> Result<WgPeerFound> {
     let multi = candidates.len() > 1;
     for (name, profile) in candidates {
         log::info!(
@@ -3681,11 +3624,11 @@ async fn hunt_wg_peer(
         )
         .await
         {
-            Ok(peer) => {
+            Ok((peer, session)) => {
                 log::info!(
                     "[+] selected WireGuard endpoint {peer} using aethernoize profile '{name}'"
                 );
-                return Ok((peer, profile.clone(), name.clone()));
+                return Ok((peer, profile.clone(), name.clone(), session));
             }
             Err(e) => {
                 if multi {
@@ -3727,17 +3670,42 @@ fn wg_tunnel_validate_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+async fn verify_lasting_session(
+    peer: SocketAddr,
+    identity: &account::Identity,
+    local_ipv4: std::net::Ipv4Addr,
+    profile: &aethernoize::AetherNoizeConfig,
+    data_check: bool,
+    answer_within: std::time::Duration,
+) -> Result<(std::time::Duration, wireguard::EstablishedSession)> {
+    let (rtt, session) = wireguard::verify_endpoint_fresh_flows(
+        peer,
+        identity.private_key_bytes()?,
+        identity.peer_public_key_bytes()?,
+        identity.client_id,
+        local_ipv4,
+        profile,
+        data_check,
+        answer_within,
+        wg_tunnel_validate_timeout(),
+        Some(wg_keepalive_secs()),
+    )
+    .await?;
+    if data_check && !wireguard::session_endures(&session, local_ipv4).await {
+        return Err(AetherError::Other(
+            "data-plane: the line dropped everything after the first packets".into(),
+        ));
+    }
+    Ok((rtt, session))
+}
+
 async fn run_wireguard(
     identity: account::Identity,
     listen: SocketAddr,
     lastconn_path: String,
     options: &StartOptions,
 ) -> Result<()> {
-    let candidates = wg_profile_candidates(
-        options.wireguard_profile(),
-        options.obfuscation_parameters.as_deref(),
-        options.retry_obfuscation_profiles,
-    )?;
+    let candidates = wg_candidates(options)?;
 
     let forced = options.forced_peer.map(|p| p.to_string());
 
@@ -3749,6 +3717,7 @@ async fn run_wireguard(
         .map_err(|_| AetherError::Other("invalid ipv4".into()))?;
 
     let mut quick: Option<(SocketAddr, aethernoize::AetherNoizeConfig, String)> = None;
+    let mut proven: Option<wireguard::EstablishedSession> = None;
 
     if forced.is_none() {
         if let Some(assigned) = std::env::var("AETHER_TEAM_ENDPOINT")
@@ -3792,31 +3761,32 @@ async fn run_wireguard(
         }
     }
 
+    let mut plain_worked_last = false;
     if forced.is_none() && quick.is_none() && options.obfuscation_parameters.is_none() {
         if let Some(cached) = lastconn::load(&lastconn_path) {
+            let form = remembered_wg_form(options, &cached.profile);
+            plain_worked_last = !aethernoize::from_profile(&form).session_form;
             if let Ok(peer) = cached.peer.parse::<SocketAddr>() {
                 if want_quick_reconnect(&cached).await {
-                    let profile = aethernoize::from_profile(&cached.profile);
+                    let profile = aethernoize::from_profile(&form);
                     log::info!("[*] verifying cached WireGuard endpoint {peer} before reuse");
-                    match wireguard::verify_endpoint(
+                    match verify_lasting_session(
                         peer,
-                        private_key,
-                        peer_public,
-                        identity.client_id,
+                        &identity,
                         ipv4,
                         &profile,
                         options.wireguard_data_check,
                         std::time::Duration::from_secs(6),
-                        None,
                     )
                     .await
                     {
-                        Ok(rtt) => {
+                        Ok((rtt, session)) => {
                             log::info!(
                                 "[+] cached endpoint {peer} still works (rtt {:?}); skipping scan",
                                 rtt
                             );
-                            quick = Some((peer, profile, cached.profile.clone()));
+                            quick = Some((peer, profile, form));
+                            proven = Some(session);
                         }
                         Err(e) => {
                             log::warn!(
@@ -3866,20 +3836,20 @@ async fn run_wireguard(
                     log::info!(
                         "[*] retrying last known-good WireGuard endpoint {p} before rescanning"
                     );
-                    match wireguard::verify_endpoint(
+                    match verify_lasting_session(
                         *p,
-                        private_key,
-                        peer_public,
-                        identity.client_id,
+                        &identity,
                         ipv4,
                         profile,
                         options.wireguard_data_check,
                         std::time::Duration::from_secs(6),
-                        None,
                     )
                     .await
                     {
-                        Ok(_) => Some(last_good.clone().unwrap()),
+                        Ok((_, session)) => {
+                            proven = Some(session);
+                            Some(last_good.clone().unwrap())
+                        }
                         Err(e) => {
                             log::warn!("[-] last known-good endpoint {p} no longer responds ({e}); rescanning");
                             None
@@ -3944,10 +3914,14 @@ async fn run_wireguard(
                             ip,
                             options.wireguard_data_check,
                             &excluded,
+                            plain_worked_last,
                         )
                         .await
                         {
-                            Ok(v) => v,
+                            Ok((peer, profile, name, session)) => {
+                                proven = session;
+                                (peer, profile, name)
+                            }
                             Err(e) => {
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
                                 if options.scan_once {
@@ -3970,9 +3944,10 @@ async fn run_wireguard(
         }
         last_good = Some((peer, profile.clone(), profile_name.clone()));
 
-        match run_wireguard_tunnel(
+        let reason = match run_wireguard_tunnel(
             identity.clone(),
             peer,
+            proven.take(),
             profile,
             listen,
             options,
@@ -3981,66 +3956,58 @@ async fn run_wireguard(
         .await {
             Ok(()) => {
                 log::warn!("[-] WireGuard tunnel closed; reconnecting");
-                consecutive_fails_on_peer += 1;
+                "closed".to_string()
             }
             Err(e) => {
                 log::warn!("[-] WireGuard tunnel ended: {e}; reconnecting");
-                consecutive_fails_on_peer += 1;
+                e.to_string()
             }
-        }
+        };
+        consecutive_fails_on_peer += 1;
         if options.scan_once {
-            return Err(AetherError::Other("WireGuard tunnel ended".into()));
+            return Err(wireguard_ended(&reason, &profile_name));
         }
 
         tokio::time::sleep(wg_reconnect_delay()).await;
     }
 }
 
+fn wireguard_ended(reason: &str, profile: &str) -> AetherError {
+    let reason = reason.replace("other: ", "");
+    AetherError::Other(format!("WireGuard tunnel ended ({profile}): {reason}"))
+}
+
 async fn run_wireguard_tunnel(
     identity: account::Identity,
     peer: SocketAddr,
+    proven: Option<wireguard::EstablishedSession>,
     aethernoize: aethernoize::AetherNoizeConfig,
     listen: SocketAddr,
     options: &StartOptions,
     lastconn: Option<(&str, &str)>,
 ) -> Result<()> {
-    let private_key = identity.private_key_bytes()?;
-    let peer_public = identity.peer_public_key_bytes()?;
     let ipv4: std::net::Ipv4Addr = identity
         .ipv4
         .parse()
         .map_err(|_| AetherError::Other("invalid ipv4".into()))?;
 
-    log::info!("[*] validating WireGuard tunnel with {peer} (handshake + data-plane) before exposing socks5...");
-    // verify_endpoint_keep_session, not verify_endpoint: the session that proved
-    // the data plane is the one that goes on to carry traffic.
-    //
-    // This is the WireGuard fake-Connected bug at the transport layer. The old
-    // code validated with verify_endpoint (which drops its socket), then built the
-    // live tunnel with WgTunnel::new(), which binds a *fresh* UDP socket on a
-    // fresh source port and performs a fresh handshake that nothing checks. On
-    // Hamrah-e-Aval the first flow gets through and the second does not — the
-    // carrier treats the new 5-tuple differently — so validation passed, the core
-    // reported connected, and the live socket carried nothing. MASQUE and Psiphon
-    // were unaffected because neither rebuilds its transport after validating,
-    // which is exactly why only WireGuard showed the fake connect.
-    //
-    // run_gool already did it this way (see the WoW path); WireGuard was the
-    // outlier. Reusing the proven session also skips a second handshake, so
-    // connect is marginally faster.
-    let (validation_rtt, session) = wireguard::verify_endpoint_keep_session(
-        peer,
-        private_key,
-        peer_public,
-        identity.client_id,
-        ipv4,
-        &aethernoize,
-        options.wireguard_data_check,
-        wg_tunnel_validate_timeout(),
-        Some(wg_keepalive_secs()),
-    )
-    .await
-    .map_err(|e| AetherError::Other(format!("tunnel failed validation: {e}")))?;
+    let session = if let Some(session) = proven {
+        session
+    } else {
+        log::info!("[*] validating WireGuard tunnel with {peer} (handshake + data-plane) before exposing socks5...");
+        let (validation_rtt, session) = verify_lasting_session(
+            peer,
+            &identity,
+            ipv4,
+            &aethernoize,
+            options.wireguard_data_check,
+            wg_tunnel_validate_timeout(),
+        )
+        .await
+        .map_err(|e| AetherError::Other(format!("tunnel failed validation: {e}")))?;
+        log::info!("[+] WireGuard endpoint validated in {validation_rtt:?}");
+        session
+    };
 
     let ipv6: std::net::Ipv6Addr = identity
         .ipv6
@@ -4050,10 +4017,6 @@ async fn run_wireguard_tunnel(
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
     let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
 
-    // The original concern behind splitting these — "reusing the verifier's socket
-    // reported ready before the Android TUN had a working data path" — was a
-    // mark_ready() ordering problem, not a socket problem, and mark_ready now
-    // fires after the bridge is spawned (below).
     let tunnel = wireguard::WgTunnel::from_established(
         session,
         std::sync::Arc::new(aethernoize),
@@ -4061,7 +4024,7 @@ async fn run_wireguard_tunnel(
         ipv4,
     );
     let _ = ipv6;
-    log::info!("[+] WireGuard endpoint validated in {validation_rtt:?}; live transport ready");
+    log::info!("[+] WireGuard live transport ready");
 
     let mut http_task = None;
     let local_task = if let Some(fd) = options.tun_fd {
@@ -4082,19 +4045,6 @@ async fn run_wireguard_tunnel(
         })
     };
 
-    // mark_ready() emits "connected" to the app, so it must not fire until a data
-    // path actually exists. It used to fire straight after validation, above —
-    // before the TUN bridge was spawned — so the validated throwaway session was
-    // reported as the live tunnel. On Hamrah-e-Aval that is a lie: validation
-    // succeeds on its own socket, then WgTunnel::new() opens a *different* UDP
-    // socket from a different source port for the real transport, and the carrier
-    // does not let that second flow through. The app got "connected" for a tunnel
-    // whose live socket never carried anything.
-    //
-    // Announcing after the bridge exists does not prove payload crosses — nothing
-    // at this layer can, which is why the app runs its own verification gate — but
-    // it does stop the core claiming ready for a session that has no data path at
-    // all.
     crate::ffi::mark_ready();
     if let Some((path, profile)) = lastconn {
         lastconn::save(path, &peer.to_string(), profile);
@@ -4184,13 +4134,16 @@ pub async fn establish_wg(
     )
     .await
     .map_err(|e| AetherError::Other(format!("[{label}] tunnel failed validation: {e}")))?;
-    log::info!("[+] [{label}] wireguard tunnel validated (end-to-end data confirmed)");
+    if wireguard::DIRECT_CORE {
+        log::info!("[+] [{label}] WireGuard handshake complete; starting HTTPS validation");
+    } else {
+        log::info!("[+] [{label}] wireguard tunnel validated (end-to-end data confirmed)");
+    }
 
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
     let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
 
-    // The probe belongs to this carrier attempt, including during parallel selection.
-    let verified_mtu = if wireguard::DIRECT_CORE { session.verified_ipv4_mtu } else { None };
+    let verified_mtu = if wireguard::DIRECT_CORE { session.verified_ipv4_mtu.or(Some(800)) } else { None };
     let tunnel = wireguard::WgTunnel::from_established(
         session,
         std::sync::Arc::new(profile),
@@ -4245,7 +4198,9 @@ async fn spawn_udp_forwarder(
         loop {
             match up_sock.recv_from(&mut buf).await {
                 Ok((n, from)) => {
-                    *up_peer.lock().await = Some(from);
+                    if *up_peer.lock().await.get_or_insert(from) != from {
+                        continue;
+                    }
                     if udp_tx.send_to(remote, buf[..n].to_vec()).await.is_err() {
                         break;
                     }
@@ -4258,7 +4213,10 @@ async fn spawn_udp_forwarder(
     let down_sock = sock.clone();
     let down_peer = inner_peer.clone();
     let down_task = tokio::spawn(async move {
-        while let Some((_src, data)) = udp_rx.recv().await {
+        while let Some((src, data)) = udp_rx.recv().await {
+            if src != remote {
+                continue;
+            }
             let dst = *down_peer.lock().await;
             if let Some(dst) = dst {
                 let _ = down_sock.send_to(&data, dst).await;
@@ -4282,15 +4240,6 @@ async fn run_gool(
     let mut consecutive_fails: u32 = 0;
     const MAX_CONSECUTIVE_FAILS: u32 = 2;
 
-    // The outer endpoint that worked last time this identity connected, from a
-    // previous run of the process.
-    //
-    // `last_peer` below only remembers within one run, so on Android — where the
-    // core starts from scratch on every connect — it is always `None` and every
-    // connect paid for a full scan. In the field that scan was 27 seconds, and it
-    // was 27 seconds on all five connects in one night's log because the cost is
-    // our own scan budget, not the network. MASQUE and plain WireGuard already
-    // cache their peer this way; GOOL was the only protocol that did not.
     let mut cached_peer = if options.forced_peer.is_none() {
         load_cached_gool_peer(&lastconn_path, &primary, options).await
     } else {
@@ -4361,12 +4310,6 @@ async fn run_gool(
     }
 }
 
-/// Read back the last known-good outer endpoint and check it still works.
-///
-/// Verified rather than trusted. A cached address that has since been blocked
-/// would otherwise be handed straight to `run_warp_in_warp`, which fails, comes
-/// back through the loop, and only then scans — turning the shortcut into a
-/// delay. The verify shares the budget `run_wireguard` uses for the same job.
 async fn load_cached_gool_peer(
     lastconn_path: &str,
     primary: &account::Identity,
@@ -4386,10 +4329,6 @@ async fn load_cached_gool_peer(
     log::info!("[*] verifying cached outer WARP endpoint {peer} before reuse");
     crate::ffi::record_log(format!("Checking last working gateway {peer}"));
 
-    // Must match how `run_warp_in_warp` actually raises the outer tunnel —
-    // `establish_wg(.., obfuscate = true, ..)` with the fixed `balanced` profile.
-    // Verifying under different obfuscation settings would prove nothing about
-    // the connection we are about to make.
     let profile = aethernoize_config(GOOL_OUTER_PROFILE);
 
     match wireguard::verify_endpoint(
@@ -4788,40 +4727,14 @@ fn cache_masque_gateway(options: &StartOptions, gateway: prober::ProbeResult) {
     }
 }
 
-/// How many cached gateways are enough that topping the cache up is not worth
-/// its cost.
-///
-/// The cache only has to hold a few alternates for the next connect to have
-/// something to try before it falls back to a full scan. Past that, another
-/// scan buys nothing.
 const MASQUE_CACHE_WARM_ENOUGH: usize = 4;
 
-/// Whether the gateway cache is thin enough to be worth a background top-up.
-///
-/// Split out from [`spawn_masque_cache_refresh`] so the decision is testable
-/// without a tokio runtime.
 fn masque_cache_needs_refresh(options: &StartOptions) -> bool {
     cached_masque_gateways(options).len() < MASQUE_CACHE_WARM_ENOUGH
 }
 
-/// Top the gateway cache up once in the background, then stop.
-///
-/// Once — not on a loop. This used to be `loop { hunt_best_gateway(Stealth);
-/// sleep(15s) }`, which on a phone means a ~900-candidate QUIC scan with real
-/// handshakes (up to a 180s budget) restarting every 15 seconds for the entire
-/// life of the tunnel. The radio therefore never got an idle window, which is
-/// the most expensive shape of background work on a phone: measured in the
-/// field at 37% of battery for this app while a plain proxy client on the same
-/// device stayed under 10%.
-///
-/// Stopping costs nothing on the data path. This cache is read only when
-/// *choosing* which gateway to dial, never while a tunnel is running, so it
-/// does not need re-deriving while connected — and the gateway actually in use
-/// is already written to it by `cache_masque_gateway` on every connect. Its one
-/// job is to give the next connect a warm list, and a single pass does that.
 fn spawn_masque_cache_refresh(probe: prober::MasqueProbe, cache_path: Option<String>) {
     let Some(path) = cache_path else { return };
-    // Mirror the probe's address family so counting and filtering agree.
     let options = StartOptions {
         endpoint_cache_path: Some(path),
         ip_scan: probe.ip,
@@ -4844,6 +4757,63 @@ fn spawn_masque_cache_refresh(probe: prober::MasqueProbe, cache_path: Option<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_session_form_leads_the_wireguard_forms_and_the_plain_ones_stay() {
+        let names: Vec<_> = wg_profile_candidates("balanced", None, true).unwrap()
+            .into_iter().map(|(name, profile)| (name, profile.session_form)).collect();
+        assert_eq!(names[0], ("stun-c0".to_string(), true));
+        assert_eq!(names[1], ("balanced".to_string(), false));
+        assert!(names[1..].iter().all(|(_, session_form)| !session_form));
+        assert!(aethernoize::from_profile(&names[0].0).session_form);
+        assert!(!aethernoize::from_profile("balanced").session_form);
+        let manual = wg_profile_candidates("balanced", Some(r#"{"jc":2}"#), true).unwrap();
+        assert!(manual.len() == 1 && !manual[0].1.session_form);
+    }
+
+    #[test]
+    fn an_opener_of_the_user_is_the_only_wireguard_form() {
+        let mut options = StartOptions::new(Protocol::WireGuard, "aether.toml");
+        assert!(wg_candidates(&options).unwrap().len() > 1);
+        options.opener_recipe = Some("hex: 00".into());
+        let names: Vec<_> = wg_candidates(&options).unwrap().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, [aethernoize::SESSION_PROFILE]);
+        assert_eq!(remembered_wg_form(&options, "balanced"), aethernoize::SESSION_PROFILE);
+        options.opener_recipe = None;
+        assert_eq!(remembered_wg_form(&options, "balanced"), "balanced");
+    }
+
+    #[test]
+    fn the_end_of_wireguard_names_its_reason() {
+        let error = AetherError::Other("wireguard tunnel exited: other: tunnel stale: no valid data".into());
+        assert_eq!(
+            wireguard_ended(&error.to_string(), "stun-c0").to_string(),
+            "other: WireGuard tunnel ended (stun-c0): wireguard tunnel exited: tunnel stale: no valid data"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_second_form_starts_after_the_head_start_and_the_first_success_wins() {
+        use std::time::Duration;
+        async fn after(ms: u64, result: Result<&'static str>) -> Result<&'static str> {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            result
+        }
+        let failed = || Err(AetherError::NoCleanEndpoint);
+        let head = Duration::from_secs(3);
+        for (first, second, winner, took) in [
+            (after(2_000, Ok("new")), after(0, Ok("old")), Some("new"), 2_000),
+            (after(18_000, failed()), after(1_000, Ok("old")), Some("old"), 4_000),
+            (after(500, failed()), after(1_000, Ok("old")), Some("old"), 1_500),
+            (after(5_000, Ok("new")), after(1_000, failed()), Some("new"), 5_000),
+            (after(5_000, failed()), after(4_000, Ok("old")), Some("old"), 7_000),
+            (after(5_000, failed()), after(1_000, failed()), None, 5_000),
+        ] {
+            let start = tokio::time::Instant::now();
+            let found = with_head_start(first, second, head).await.ok();
+            assert_eq!((found, start.elapsed().as_millis() / 10 * 10), (winner, took));
+        }
+    }
+
     #[test]
     fn pow_auto_defers_cloudflare_and_ir_even_when_saved() {
         for saved in [None, Some("cloudflareinsights.com"), Some("a.b.ir")] {
@@ -4968,12 +4938,6 @@ mod tests {
         assert_eq!(address_host(""), "");
     }
 
-    /// GOOL's endpoint cache is a separate file from plain WireGuard's.
-    ///
-    /// Both store an endpoint found with the same WARP identity, but WireGuard
-    /// records the obfuscation profile that worked and varies it across retries,
-    /// while GOOL's outer tunnel is always `balanced`. One shared file would let
-    /// each protocol reuse a peer the other validated under settings it never uses.
     #[test]
     fn gool_keeps_its_own_endpoint_cache() {
         let config = "/data/user/0/app/files/aether.toml";
@@ -4985,11 +4949,6 @@ mod tests {
         assert_ne!(gool_lastconn_path(config), lastconn_path(config));
     }
 
-    /// The cache file must not be mistaken for an enrolled Zero Trust team.
-    ///
-    /// `enrolled_teams` lists every `<stem>-team-*.toml` sibling and filters out
-    /// bookkeeping files by suffix. A new sibling that slipped past that filter
-    /// would show up in the team picker as a team named after the cache.
     #[test]
     fn the_gool_cache_is_not_read_back_as_a_team() {
         let team_config = "/data/user/0/app/files/aether-team-acme.toml";
@@ -5004,14 +4963,6 @@ mod tests {
         assert!(team.ends_with("-lastconn"), "got {team}");
     }
 
-    /// GOOL's outer tunnel stays obfuscated.
-    ///
-    /// The cached-peer verify and `establish_wg` both resolve this constant, so a
-    /// value naming no real profile would not desynchronise them — `from_profile`
-    /// falls through to `balanced` for anything unrecognised. What it *would* do
-    /// is silently disable obfuscation if it were ever set to `off` or `none`,
-    /// which on an Iranian carrier is the difference between a tunnel and a
-    /// blocked handshake. That is the case worth pinning.
     #[test]
     fn the_gool_outer_tunnel_stays_obfuscated() {
         assert!(aethernoize::from_profile(GOOL_OUTER_PROFILE).is_enabled());
@@ -5019,14 +4970,6 @@ mod tests {
         assert_ne!(GOOL_OUTER_PROFILE, "none");
     }
 
-    /// The background cache top-up runs once, not forever.
-    ///
-    /// The refresh used to loop with a 15s sleep for the life of the tunnel,
-    /// each pass a full Stealth scan (~900 QUIC handshake candidates, 180s
-    /// budget), so the radio never got an idle window — the field report was 37%
-    /// of battery. Guarding on a warm cache is what makes the top-up bounded:
-    /// once the cache holds a few alternates there is nothing left to fetch, and
-    /// the connect that just succeeded has already written its own gateway in.
     #[test]
     fn a_warm_gateway_cache_needs_no_background_scan() {
         let path = std::env::temp_dir().join(format!("aether-warm-{}.json", std::process::id()));
@@ -5098,10 +5041,6 @@ mod tests {
     fn http2_anycast_peers_only_target_real_masque_gateways() {
         let peers = masque_gateway_peers();
 
-        // 162.159.199.1 leads: it answered connect-ip on 4 of 4 attempts at
-        // 80 ms, the best of any address measured. 162.159.198.2 stays on the
-        // ladder — it is what the account API assigns once a MASQUE key is
-        // enrolled — but it measured 3/4, so it no longer leads.
         assert_eq!(peers.first(), Some(&"162.159.199.1:1701".parse().unwrap()));
         assert_eq!(peers.get(1), Some(&"162.159.198.1:1701".parse().unwrap()));
         assert!(peers.contains(&"162.159.198.2:443".parse().unwrap()));
@@ -5111,9 +5050,6 @@ mod tests {
         assert!(peers.contains(&"188.114.96.2:443".parse().unwrap()));
         assert!(peers.contains(&"172.65.251.1:443".parse().unwrap()));
 
-        // The website CDN ranges must never be dialled for connect-ip: those
-        // edges answer 400 or hang, which is what wasted two minutes per attempt
-        // in the field logs.
         for peer in &peers {
             let text = peer.to_string();
             assert!(
@@ -5129,8 +5065,6 @@ mod tests {
         }
     }
 
-    /// The rung the field log needed: both verified gateways on each alternate
-    /// UDP port, before the unmeasured seeds.
     #[test]
     fn alt_port_ladder_follows_the_verified_gateways() {
         let peers = masque_gateway_peers();
@@ -5140,7 +5074,6 @@ mod tests {
             peers.iter().position(|p| *p == want)
         };
 
-        // Alternate UDP ports before 443. Hamrah Aval drops QUIC on 443.
         let last_443 = index("162.159.198.1:443").expect("verified gateway on 443");
         let first_alt = index("162.159.199.1:1701").expect("verified gateway on 1701");
         let first_seed = index("162.159.197.1:443").expect("seed on 443");
@@ -5151,7 +5084,6 @@ mod tests {
         // the next alternate port.
         assert!(index("162.159.198.1:1701").unwrap() < index("162.159.199.1:8095").unwrap());
 
-        // Every alternate port must appear, on the two gateways dialled first.
         for &port in prober::MASQUE_ALT_PORTS {
             for gateway in ["162.159.199.1", "162.159.198.1"] {
                 assert!(
@@ -5240,9 +5172,72 @@ mod tests {
         assert_eq!(unchanged.assigned_endpoint, "104.16.192.82");
     }
 
-    /// A 400 must not be read as an identity verdict: every non-MASQUE Cloudflare
-    /// edge answers 400 to connect-ip over HTTP/2 even with no client certificate,
-    /// so counting it produced a bogus "re-register the WARP device".
+    #[tokio::test]
+    async fn a_failed_enrolment_does_not_cost_a_second_registration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "aether-main-test-{}-register-once",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        let path = dir.join("aether.toml");
+        let path = path.to_str().unwrap();
+
+        let registrations = AtomicUsize::new(0);
+        let enrolments = AtomicUsize::new(0);
+        let provision = || async {
+            registrations.fetch_add(1, Ordering::SeqCst);
+            Ok(account::Identity {
+                device_id: "device".into(),
+                access_token: "token".into(),
+                cert_pem: Vec::new(),
+                key_pem: Vec::new(),
+                cert_issued_at: 0,
+                ipv4: "172.16.0.2".into(),
+                ipv6: String::new(),
+                wg_private_key: [1u8; 32],
+                wg_peer_public_key: [2u8; 32],
+                client_id: [0u8; 3],
+                organization: String::new(),
+                gateway_proxy: String::new(),
+                assigned_endpoint: String::new(),
+                refused: false,
+            })
+        };
+        let enroll = |identity: account::Identity| {
+            let attempt = enrolments.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(identity.device_id, "device");
+                if attempt == 0 {
+                    return Err(AetherError::Other("enrolment timed out".into()));
+                }
+                Ok(account::MasqueEnrollment {
+                    cert_pem: b"cert".to_vec(),
+                    key_pem: b"key".to_vec(),
+                    issued_at: account::now_unix(),
+                    renewed: true,
+                    assigned_endpoint: String::new(),
+                })
+            }
+        };
+
+        let first = load_or_provision_masque_with(path, &provision, &enroll).await;
+        assert!(first.is_err(), "the first start fails at the enrolment");
+        let saved = config::load(path).expect("load").expect("the registration is kept");
+        assert_eq!(saved.device_id, "device");
+        assert!(!saved.has_masque_credentials());
+
+        let second = load_or_provision_masque_with(path, &provision, &enroll)
+            .await
+            .expect("the second start enrols on the saved registration");
+        assert!(second.has_masque_credentials());
+        assert_eq!(registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(enrolments.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn only_401_and_403_count_as_identity_rejections() {
         assert!(is_identity_rejection(&AetherError::Other(
@@ -5263,7 +5258,6 @@ mod tests {
         )));
     }
 
-    /// HTTP/2 uses PattNG's plain CONNECT. Extended CONNECT is what the edge answers 400 to.
     #[test]
     fn h2_connect_request_is_a_plain_connect() {
         let cfg = masque_h2::H2TunnelConfig {
@@ -5295,13 +5289,6 @@ mod tests {
 
     #[test]
     fn identity_rejection_is_distinguished_from_transport_failure() {
-        // 400 is NOT an identity verdict, and this is the whole point of the
-        // function: every non-gateway Cloudflare address answers 400 regardless
-        // of what is sent, including requests with no client certificate at all.
-        // Counting it as an identity rejection is what produced spurious
-        // "re-register the WARP device" advice while the certificate was fine.
-        // This assertion had it backwards and never ran — the test profile did
-        // not compile, so nothing caught the contradiction with is_identity_rejection.
         assert!(!is_identity_rejection(&AetherError::Masque(
             "h2 connect-ip status 400".to_string()
         )));
@@ -5322,18 +5309,10 @@ mod tests {
         assert!(!is_identity_rejection(&AetherError::Tls(
             "h2 tls handshake: Connection reset by peer".to_string()
         )));
-        // The HTTP/3 path words it without the "h2" prefix; a real verdict there
-        // must still count, otherwise a 403 over QUIC looks like a transport
-        // failure and the run keeps dialling peers that all refuse the same
-        // certificate.
         assert!(is_identity_rejection(&AetherError::Other(
             "connect-ip status 403".to_string()
         )));
 
-        // The field signature: a CONNECTION_CLOSE carrying TLS alert 49 raised
-        // after the connect-ip request was sent. The gateway read the certificate
-        // and refused it, so this must reach the re-enrolment path — treating it
-        // as "next gateway" is what looped three identical attempts in the log.
         assert!(is_identity_rejection(&AetherError::Masque(format!(
             "verify {}: TLS alert 49 (access_denied)",
             quic::CONNECT_STAGE_AFTER_REQUEST
@@ -5342,9 +5321,6 @@ mod tests {
             "await response: [TLSV1_ALERT_ACCESS_DENIED]".to_string()
         )));
 
-        // Alert 49 *before* the request is a TLS-layer refusal of the handshake
-        // itself, not a verdict on connect-ip: the peer may simply not be a
-        // gateway. It stays a transport failure so the dialler moves on.
         assert!(!is_identity_rejection(&AetherError::Masque(
             "verify never established: TLS alert 49 (access_denied)".to_string()
         )));
@@ -5358,10 +5334,6 @@ mod tests {
     }
 
     #[test]
-    // Same property as the test above, over the L4 CONNECT SNI and the default
-    // authority/path rather than the cloudflareaccess.com pair. Renamed because
-    // two tests shared one name, which is a hard compile error in the test
-    // profile — the whole crate's tests could not build.
     fn h2_connect_request_over_l4_sni_is_a_plain_connect() {
         let cfg = masque_h2::H2TunnelConfig {
             peer: "162.159.196.1:443".parse().unwrap(),

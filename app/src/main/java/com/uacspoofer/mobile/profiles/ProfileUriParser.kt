@@ -1,6 +1,5 @@
 package com.uacspoofer.mobile.profiles
 
-import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -9,7 +8,6 @@ import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 import org.json.JSONObject
 
-/** Link parameters beyond the classic transport fields (ECH, per-link TLS tuning, REALITY). */
 internal data class LinkExtras(
     val ech: String = "",
     val cipherSuites: String = "",
@@ -26,17 +24,12 @@ object ProfileUriParser {
         "allowinsecure", "insecure", "country", "countrycode", "cc", "location",
         "ech", "echcl", "echconfiglist", "cs", "ciphersuites", "cipher", "fm", "finalmask",
         "pbk", "publickey", "sid", "shortid", "spx", "spiderx",
-        // Accepted and dropped: fragmentation is chosen per operator by the adaptive tester.
         "fragment", "fragment2",
     )
 
     private val REALITY_KEY = Regex("^[A-Za-z0-9_-]{43}=?$")
     private val REALITY_SHORT_ID = Regex("^[0-9a-fA-F]{0,16}$")
 
-    /**
-     * Unknown keys (e.g. `Telegram=@channel` junk) are logged and ignored instead of rejecting
-     * an otherwise valid link.
-     */
     private fun reportUnknownKeys(keys: Set<String>) {
         val unknown = keys - recognizedKeys
         if (unknown.isEmpty()) return
@@ -46,7 +39,6 @@ object ProfileUriParser {
     }
 
     internal fun extractExtras(query: Map<String, String>, security: String): LinkExtras {
-        // URLDecoder turns a literal '+' into a space; neither ECH values nor cipher lists contain spaces.
         val ech = (query["ech"] ?: query["echcl"] ?: query["echconfiglist"]).orEmpty().trim().replace(' ', '+')
         val cipherSuites = (query["cs"] ?: query["ciphersuites"] ?: query["cipher"]).orEmpty().trim()
             .replace(' ', ':').replace(',', ':')
@@ -68,7 +60,6 @@ object ProfileUriParser {
         )
     }
 
-    /** `fm` is a finalmask JSON object; invalid or empty values are dropped, not fatal. */
     internal fun normalizeFinalmask(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return ""
@@ -80,10 +71,6 @@ object ProfileUriParser {
         return if (compact == "{}") "" else compact
     }
 
-    /**
-     * Strips whitespace outside strings and checks bracket balance. Kept free of org.json so it
-     * behaves identically in JVM unit tests; Xray does the full schema validation.
-     */
     private fun compactJsonObject(raw: String): String? {
         if (!raw.startsWith("{") || !raw.endsWith("}")) return null
         val out = StringBuilder(raw.length)
@@ -119,17 +106,12 @@ object ProfileUriParser {
     internal fun lenientPacketEncoding(raw: String): String =
         runCatching { ProfileNetworks.normalizePacketEncoding(raw) }.getOrDefault("")
 
-    /** Xray dropped the HTTP/2 transport; silently rewriting it to another transport cannot work. */
     internal fun rejectRemovedTransport(raw: String?) {
         val value = raw.orEmpty().trim().lowercase()
         require(value != "h2" && value != "http") {
             "HTTP/2 transport (type=$value) was removed from Xray-core; use an xhttp or ws link"
         }
     }
-    /**
-     * uTLS profiles Xray-core accepts. Anything else falls back to Chrome; `unsafe` (Go TLS) is kept
-     * only when the link pins its own cipher list or finalmask, which is what it exists for.
-     */
     private val KNOWN_FINGERPRINTS = setOf(
         "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized",
     )
@@ -140,10 +122,28 @@ object ProfileUriParser {
         return value.takeIf { it in KNOWN_FINGERPRINTS } ?: "chrome"
     }
 
-    /**
-     * Plain configs are accepted alongside TLS ones. `reality` and `xtls` stay rejected because
-     * they need key material and a handshake this engine does not build.
-     */
+    internal fun linkSecurity(protocol: ProxyProtocol, query: Map<String, String>, port: Int): String {
+        val named = query["security"].orEmpty()
+        val speaksOfTls = port in TLS_PORTS || TLS_KEYS.any { !query[it].isNullOrBlank() } ||
+            parseBoolean(query["allowinsecure"]) || parseBoolean(query["insecure"])
+        val plain = named.isBlank() && protocol == ProxyProtocol.VLESS && !speaksOfTls
+        return if (plain) "none" else normalizeSecurity(named)
+    }
+
+    internal fun vmessSecurity(json: JSONObject): String {
+        val port = json.optString("port", "443").toIntOrNull() ?: json.optInt("port", 443)
+        val speaksOfTls = port in TLS_PORTS && listOf("sni", "fp", "alpn").any { json.optString(it).isNotBlank() }
+        return normalizeSecurity(json.optString("tls").ifBlank { if (speaksOfTls) "tls" else "none" })
+    }
+
+    private val TLS_PORTS = setOf(443, 2053, 2083, 2087, 2096, 8443)
+
+    private val TLS_KEYS = listOf(
+        "sni", "servername", "peer", "fp", "fingerprint", "alpn", "flow",
+        "ech", "echcl", "echconfiglist", "cs", "ciphersuites", "cipher",
+        "pbk", "publickey", "sid", "shortid", "spx", "spiderx",
+    )
+
     internal fun normalizeSecurity(raw: String?): String {
         val security = raw.orEmpty().trim().lowercase().ifBlank { "tls" }
         return when (security) {
@@ -154,11 +154,6 @@ object ProfileUriParser {
         }
     }
 
-    /**
-     * `http` header obfuscation over raw TCP is a real transport, not a decoration: the server
-     * expects the disguised request, so dropping it would break the config. On xhttp the same
-     * key means something else and is handled by the mode resolver.
-     */
     internal fun normalizeHeaderType(raw: String?, network: String): String {
         val headerType = raw.orEmpty().trim().lowercase()
         if (ProfileNetworks.isXhttp(network)) return headerType
@@ -167,7 +162,6 @@ object ProfileUriParser {
                 require(network == "tcp") { "http header obfuscation needs type=tcp, not $network" }
                 "http"
             }
-            // `none` is plain TCP; other header types are meaningless here and ignored.
             else -> ""
         }
     }
@@ -178,7 +172,9 @@ object ProfileUriParser {
         if (text.startsWith("vmess://", ignoreCase = true)) {
             return parseVmess(text, id, nameOverride)
         }
-        val uri = runCatching { URI(text) }.getOrElse { throw IllegalArgumentException("Malformed configuration URI") }
+        val link = runCatching { ProfileLink.parse(text) }
+            .getOrElse { throw IllegalArgumentException("Malformed configuration URI") }
+        val uri = link.uri
         val protocol = when (uri.scheme?.lowercase()) {
             "trojan" -> ProxyProtocol.TROJAN
             "vless" -> ProxyProtocol.VLESS
@@ -201,11 +197,10 @@ object ProfileUriParser {
 
         rejectRemovedTransport(query["type"] ?: query["network"])
         val network = ProfileNetworks.requireSupported(query["type"] ?: query["network"] ?: "ws")
-        val security = normalizeSecurity(query["security"])
+        val security = linkSecurity(protocol, query, sourceServerPort)
         val headerType = normalizeHeaderType(query["headertype"], network)
         val extras = extractExtras(query, security)
 
-        // VLESS `none` is the norm; other values (post-quantum encryption) are stored verbatim.
         val encryption = query["encryption"].orEmpty().trim().ifBlank { "none" }
             .let { if (it.equals("none", ignoreCase = true)) "none" else it }
         val flow = query["flow"].orEmpty()
@@ -241,10 +236,10 @@ object ProfileUriParser {
         )
         if (network == "grpc") require(serviceName.isNotBlank()) { "gRPC serviceName is missing" }
 
-        val fragmentName = decode(uri.rawFragment.orEmpty()).trim()
+        val fragmentName = link.name
         val name = nameOverride?.trim().orEmpty().ifBlank {
             fragmentName.ifBlank { "${protocol.name} • $sourceServerHost" }
-        }.take(80)
+        }.let { ProfileLink.shorten(it, 80) }
 
         return ProxyProfile(
             id = id,
@@ -375,7 +370,6 @@ object ProfileUriParser {
             val key = decode(split[0]).trim().lowercase()
             if (key.isBlank()) return@forEach
             val value = decode(split.getOrElse(1) { "" })
-            // Duplicates: the first non-blank value wins.
             if (result[key].isNullOrBlank()) result[key] = value
         }
         return result
@@ -394,7 +388,7 @@ object ProfileUriParser {
         require(sourcePort in 1..65_535) { "VMess server port is invalid" }
         rejectRemovedTransport(json.optString("net"))
         val network = ProfileNetworks.requireSupported(json.optString("net", "ws"), "VMess transport")
-        val security = normalizeSecurity(json.optString("tls"))
+        val security = vmessSecurity(json)
         val sni = json.optString("sni").ifBlank { json.optString("host") }.ifBlank { sourceHost }
         val host = json.optString("host").ifBlank { sni }
         val path = normalizePath(json.optString("path"), network)
@@ -416,7 +410,7 @@ object ProfileUriParser {
         val country = CountryMetadata.resolve(json.optString("countryCode"), json.optString("country"))
         val name = nameOverride?.trim().orEmpty().ifBlank {
             json.optString("ps").trim().ifBlank { "VMESS • $sourceHost" }
-        }.take(80)
+        }.let { ProfileLink.shorten(it, 80) }
         return ProxyProfile(
             id = id,
             name = name,
@@ -451,8 +445,9 @@ object ProfileUriParser {
     }
 
     private fun coerceUriToSni(text: String): String {
-        val uri = runCatching { URI(text) }
+        val link = runCatching { ProfileLink.parse(text) }
             .getOrElse { throw IllegalArgumentException("Malformed configuration URI") }
+        val uri = link.uri
         val scheme = uri.scheme?.lowercase()
         require(scheme == "vless" || scheme == "trojan") { "Unsupported configuration protocol" }
         val credential = uri.rawUserInfo.orEmpty()
@@ -502,7 +497,7 @@ object ProfileUriParser {
 
         val encodedQuery = sanitized.entries.joinToString("&") { (key, value) -> "$key=${encode(value)}" }
         val hostPart = if (sourceHost.contains(':')) "[$sourceHost]" else sourceHost
-        val fragment = uri.rawFragment?.let { "#$it" }.orEmpty()
+        val fragment = link.rawName.let { if (it.isEmpty()) "" else "#$it" }
         return "$scheme://$credential@$hostPart:$sourcePort?$encodedQuery$fragment"
     }
 

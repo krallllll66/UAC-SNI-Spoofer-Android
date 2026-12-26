@@ -27,7 +27,6 @@ try {
     foreach ($abi in $targets.Keys) {
         $clang = Join-Path $toolchain "$($targets[$abi])-clang.cmd"
         $dest = Join-Path $root "app/src/main/jniLibs/$abi/libbyedpi.so"
-        # Keep 16 KiB LOAD alignment without extending RELRO across unmapped 4 KiB pages on older kernels.
         & $clang -D_DEFAULT_SOURCE -std=c99 -Oz -I. -fPIE -pie "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=4096" @files -o $dest
         if ($LASTEXITCODE -ne 0) { throw "ByeDPI build failed for $abi" }
     }

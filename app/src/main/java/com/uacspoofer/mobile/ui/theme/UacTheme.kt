@@ -62,7 +62,7 @@ private val ClassicPalette = UacPalette(
     neonMagenta = Color(0xFF25F58A),
     neonCyan = Color(0xFF27D7FF),
     neonViolet = Color(0xFF299EFF),
-    settingsSurface = Color(0xE6121C28),
+    settingsSurface = Color(0xFF111B27),
 )
 
 private val NeonPalette = UacPalette(
@@ -86,7 +86,7 @@ private val NeonPalette = UacPalette(
     neonMagenta = Color(0xFFFF2BD6),
     neonCyan = Color(0xFF22E7FF),
     neonViolet = Color(0xFF9B5CFF),
-    settingsSurface = Color(0xE6140824),
+    settingsSurface = Color(0xFF130824),
 )
 
 private val SolarisPalette = NeonPalette.copy(
@@ -98,6 +98,7 @@ private val SolarisPalette = NeonPalette.copy(
     connecting = Color(0xFF90C8F8),
     connected = Color(0xFFF06808),
     disconnecting = Color(0xFFE86810),
+    error = Color(0xFFFF2D55),
     textSecondary = Color(0xFFA894C4),
     cardBorder = Color(0x66F06808),
     buttonCenter = Color(0xFF12081C),
@@ -105,7 +106,7 @@ private val SolarisPalette = NeonPalette.copy(
     neonMagenta = Color(0xFFF06808),
     neonCyan = Color(0xFF90C8F8),
     neonViolet = Color(0xFF90C8F8),
-    settingsSurface = Color(0xE610142E),
+    settingsSurface = Color(0xFF0F142E),
 )
 
 internal fun Color.orDefault(default: Color): Color = if (isSpecified) this else default

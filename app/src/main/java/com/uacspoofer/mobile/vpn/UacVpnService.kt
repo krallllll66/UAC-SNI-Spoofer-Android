@@ -31,6 +31,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.uacspoofer.mobile.R
 import com.uacspoofer.mobile.core.ConnectionState
+import com.uacspoofer.mobile.core.ConnectedSession
 import com.uacspoofer.mobile.core.ConnectionStateStore
 import com.uacspoofer.mobile.engine.EngineMode
 import com.uacspoofer.mobile.engine.EngineModeStore
@@ -68,6 +69,8 @@ import com.uacspoofer.mobile.auto.AutoConfigBootstrapper
 import com.uacspoofer.mobile.auto.AutoRankedEntry
 import com.uacspoofer.mobile.auto.AutoStage
 import com.uacspoofer.mobile.auto.AutoStageState
+import com.uacspoofer.mobile.platform.LocalPortBusyException
+import com.uacspoofer.mobile.platform.LocalPorts
 import com.uacspoofer.mobile.profiles.CountryMetadata
 import com.uacspoofer.mobile.profiles.DirectCompatProfileParser
 import com.uacspoofer.mobile.profiles.ProfileStore
@@ -88,6 +91,7 @@ import com.uacspoofer.mobile.ui.LanguageStore
 import com.uacspoofer.mobile.ui.MainActivity
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
@@ -95,16 +99,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 
 class UacVpnService : VpnService() {
@@ -114,12 +125,10 @@ class UacVpnService : VpnService() {
     private val runtimeHealthSuccesses = AtomicLong(0L)
     private val batterySettings by lazy { BatterySettingsStore.get(this) }
     private val autoBootstrapper by lazy { AutoConfigBootstrapper(applicationContext) }
-    /** The Patterniha link Auto is connected with, so a health failure can be charged to it. */
     @Volatile private var activeAutoUri: String? = null
     @Volatile private var connectJob: Job? = null
     @Volatile private var healthJob: Job? = null
     @Volatile private var statsJob: Job? = null
-    /** Live traffic line of the ongoing notification; see [startNotificationTraffic]. */
     @Volatile private var lastNotifiedCountry: String? = null
     @Volatile private var notificationTrafficJob: Job? = null
     @Volatile private var notificationTrafficToken = -1L
@@ -144,9 +153,13 @@ class UacVpnService : VpnService() {
     @Volatile private var activeEngine = EngineMode.XRAY_CF
     @Volatile private var aiRoutePlan: com.uacspoofer.mobile.ai.AiRoutePlan? = null
     @Volatile private var aiRouteJob: Job? = null
-    @Volatile private var killSwitchFd: ParcelFileDescriptor? = null
+    private val killSwitchFd = AtomicReference<ParcelFileDescriptor?>()
     @Volatile private var autoReconnectAttempts = 0
     @Volatile private var autoReconnectJob: Job? = null
+    @Volatile private var directExitJob: Job? = null
+    @Volatile private var torExitJob: Job? = null
+    @Volatile private var directRepair: Job? = null
+    private val routingChanges = SupervisorJob(serviceScope.coroutineContext[Job])
     private val disconnectGate = VpnDisconnectGate()
     @Volatile private var destroyed = false
     @Volatile private var releasedByDisconnect = false
@@ -205,6 +218,15 @@ class UacVpnService : VpnService() {
             runCatching { updateNotification(connected) }
         }
         directCoordinator = DirectConnectionCoordinator(this)
+        directCoordinator.onMissedExitRetry = {
+            serviceScope.launch(Dispatchers.Main) {
+                if (activeEngine.isDirect && !disconnectGate.isStopping() && resourcesActive &&
+                    ConnectionStateStore.state.value == ConnectionState.CONNECTED && directCoordinator.canChangeExit()
+                ) {
+                    changeDirectExit()
+                }
+            }
+        }
         networkGuardStore = NetworkGuardStore.get(this)
         androidx.core.content.ContextCompat.registerReceiver(
             this,
@@ -255,7 +277,12 @@ class UacVpnService : VpnService() {
             ACTION_CANCEL_ROUTE_MTU_PROBE -> cancelRouteMtuProbe(intent.getStringExtra(EXTRA_ROUTE_PROBE_ID), startId)
             ACTION_APPLY_NETWORK_GUARD -> applyNetworkGuard()
             ACTION_APPLY_DIRECT_WHITELIST -> requestApplyDirectWhitelist()
-            ACTION_CONNECT, null -> requestConnect()
+            ACTION_NETWORK_REPLACED -> requestNetworkRecovery()
+            ACTION_CONNECT, VpnService.SERVICE_INTERFACE, null -> {
+                val unattended = intent?.getBooleanExtra(AutoConnectCoordinator.EXTRA_UNATTENDED, false) == true
+                val start = ConnectRetry.startFor(intent?.action, unattended, ::hasVpnConsent)
+                requestConnect(persistent = start.persistent, byUser = start.byUser)
+            }
         }
         val guard = networkGuardStore.snapshot()
         return if (
@@ -291,8 +318,10 @@ class UacVpnService : VpnService() {
         destroyed = true
         AppLogRepository.info(LogSource.SERVICE, "Connection service stopping")
         ConnectRescueStore.hide()
+        EngineLadderStore.clear()
         generation.incrementAndGet()
         connectJob?.cancel()
+        directExitJob?.cancel()
         healthJob?.cancel()
         statsJob?.cancel()
         latencyJob?.cancel()
@@ -317,7 +346,7 @@ class UacVpnService : VpnService() {
                 }
             }
         }
-        if (ConnectionStateStore.state.value != ConnectionState.ERROR) {
+        if (!ConnectionStateStore.settlePendingError() && ConnectionStateStore.state.value != ConnectionState.ERROR) {
             ConnectionStateStore.markDisconnected()
         }
         interruptedRouteProbeId?.let {
@@ -426,14 +455,16 @@ class UacVpnService : VpnService() {
         }
         val existingVpnNetworks = vpnNetworks(connectivityManager).toSet()
         val candidate = request.candidate
-        val settings = candidate.settings.copy(connectionMode = CONNECTION_MODE_TUNNEL).validated()
-        nativeTunEngine.start(
-            edge = candidate.edge,
-            settings = settings,
-            profile = request.profile,
-            runtimeOptions = candidate.runtimeOptions.copy(quietLogging = true),
-            backend = TunBackendStore(this).selected(),
-        ) { establishRouteProbeTun(settings, underlyingNetwork) }
+        val settings = prepareSessionPort(candidate.settings.copy(connectionMode = CONNECTION_MODE_TUNNEL).validated())
+        runInterruptible {
+            nativeTunEngine.start(
+                edge = candidate.edge,
+                settings = settings,
+                profile = request.profile,
+                runtimeOptions = candidate.runtimeOptions.copy(quietLogging = true),
+                backend = TunBackendStore(this).selected(),
+            ) { establishRouteProbeTun(settings, underlyingNetwork) }
+        }
         val vpnNetwork = awaitRouteProbeNetwork(connectivityManager, existingVpnNetworks)
         delay(ROUTE_MTU_PROBE_WARMUP_MS)
         val before = nativeTunEngine.stats()
@@ -541,10 +572,13 @@ class UacVpnService : VpnService() {
         routeProbeJob?.cancel()
     }
 
+    @Volatile private var queuedConnect: ConnectRetry.Start? = null
+
     @Synchronized
-    private fun requestConnect() {
+    private fun requestConnect(persistent: Boolean = false, byUser: Boolean = false) {
         if (destroyed) return
         if (disconnectGate.queueConnect()) {
+            if (byUser || queuedConnect?.byUser != true) queuedConnect = ConnectRetry.Start(persistent, byUser)
             AppLogRepository.info(LogSource.SERVICE, "Connect queued until the current disconnect finishes")
             return
         }
@@ -557,13 +591,16 @@ class UacVpnService : VpnService() {
         val settings = advancedSettingsStore.snapshot()
         activeConnectionMode = settings.connectionMode
         activeEngine = engineModeStore.snapshot()
+        XrayFailureStore.clear()
         sessionTunBackend = TunBackendStore(this).selected()
         if (!isProxyMode() && !activeEngine.isDirect) {
             AppLogRepository.info(LogSource.TUN, "[TUN] Selected backend: ${sessionTunBackend.label}")
         }
         ConnectRescueStore.hide()
+        EngineLadderStore.clear()
         NetworkGuardStore.clearUserStopped()
         autoReconnectJob?.cancel()
+        if (byUser) autoReconnectAttempts = 0
         AppLogRepository.info(
             LogSource.SERVICE,
             "Connection requested engine=${activeEngine.id} mode=$activeConnectionMode",
@@ -572,6 +609,7 @@ class UacVpnService : VpnService() {
             profileStore.clearActive()
         }
         ConnectionStateStore.markConnecting()
+        runCatching { getSystemService(NotificationManager::class.java).cancel(FAILURE_NOTIFICATION_ID) }
         try {
             startForegroundNotification(connected = false)
         } catch (error: Throwable) {
@@ -583,22 +621,44 @@ class UacVpnService : VpnService() {
         }
 
         val token = generation.incrementAndGet()
+        connectKind = if (persistent) PendingConnect.UNATTENDED else PendingConnect.BY_HAND
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             try {
                 routeLifecycle.awaitRetirement()
-                lifecycleMutex.withLock {
-                    if (generation.get() != token || destroyed) return@withLock
-                    PowSocksConnectOnly.setTrafficPaused(false)
-                    DomesticSocksSplit.setTrafficPaused(false)
-                    when {
-                        activeEngine.isTor -> connectTorEngine(token, settings)
-                        activeEngine.isPow -> connectPowEngine(token, settings)
-                        activeEngine.isDirect -> connectDirectEngine(token, settings)
-                        else -> {
-                            val profile = profileStore.selectedProfile()
-                            connectXray(token, settings, profile)
+                var first = true
+                val attempt: suspend () -> Unit = {
+                    lifecycleMutex.withLock {
+                        if (generation.get() != token || destroyed) return@withLock
+                        if (!first) {
+                            cleanupRoute(holdVpn = true)
+                            resourcesActive = false
+                        }
+                        first = false
+                        PowSocksConnectOnly.setTrafficPaused(false)
+                        DomesticSocksSplit.setTrafficPaused(false)
+                        connectEngine(token, settings) { profileStore.selectedProfile() }
+                    }
+                }
+                if (persistent) {
+                    reconnectLoop.bringBack(
+                        isFinal = { it is TunBackendStartException || it is LocalPortBusyException },
+                        spareBattery = true,
+                    ) {
+                        try {
+                            attempt()
+                        } catch (miss: Exception) {
+                            if (miss is CancellationException && miss !is TimeoutCancellationException) throw miss
+                            coroutineContext.ensureActive()
+                            lifecycleMutex.withLock {
+                                if (generation.get() == token && !destroyed) cleanupRoute(holdVpn = true)
+                            }
+                            throw miss
                         }
                     }
+                } else if (byUser) {
+                    connectByHand(token, attempt)
+                } else {
+                    reconnectLoop.firstConnect(attempt)
                 }
             } catch (_: CancellationException) {
                 if (activeEngine.isDirect && token != generation.get()) return@launch
@@ -618,23 +678,31 @@ class UacVpnService : VpnService() {
                 if (activeEngine.isDirect && ConnectionStateStore.state.value != ConnectionState.CONNECTING) {
                     DirectStatusStore.reset()
                 }
+            } catch (noRoute: NoRouteException) {
+                XrayFailureStore.set(
+                    ConnectRetry.statusMessage(noRoute, noNetwork = deviceHasNoNetwork())
+                        .takeIf { it == ConnectFailure.NO_NETWORK || it.startsWith(ClockFault.MARK) }.orEmpty(),
+                )
+                lifecycleMutex.withLock { failClosedLocked(token) }
             } catch (error: Throwable) {
                 if (activeEngine.isDirect && token != generation.get()) return@launch
                 ConnectRescueStore.hide()
-                if (error is TunBackendStartException) {
+                if (error is TunBackendStartException || error is LocalPortBusyException) {
                     withContext(Dispatchers.Main) {
                         android.widget.Toast.makeText(this@UacVpnService, error.message, android.widget.Toast.LENGTH_LONG).show()
                     }
                 }
+                val status = ConnectRetry.statusMessage(error, noNetwork = deviceHasNoNetwork())
                 if (activeEngine.isTor) {
-                    TorStatusStore.update(TorPhase.FAILED, 0, error.message.orEmpty().ifBlank { "Tor connect failed" })
+                    TorStatusStore.update(TorPhase.FAILED, 0, status.ifBlank { "Tor connect failed" })
                 }
                 if (activeEngine.isPow) {
-                    PowStatusStore.update(PowPhase.FAILED, 0, error.message.orEmpty().ifBlank { "UAC PoW connect failed" })
+                    PowStatusStore.update(PowPhase.FAILED, 0, status.ifBlank { "UAC PoW connect failed" })
                 }
                 if (activeEngine.isDirect) {
-                    DirectStatusStore.update(DirectPhase.FAILED, 0, error.message.orEmpty().ifBlank { "UAC Direct connect failed" })
+                    DirectStatusStore.update(DirectPhase.FAILED, 0, status.ifBlank { "UAC Direct connect failed" })
                 }
+                if (!activeEngine.isTor && !activeEngine.isPow && !activeEngine.isDirect) XrayFailureStore.set(status)
                 Log.e(TAG, "connection worker failed", error)
                 AppLogRepository.error(LogSource.SERVICE, "Connection worker failed", error)
                 lifecycleMutex.withLock {
@@ -648,6 +716,125 @@ class UacVpnService : VpnService() {
     }
 
     
+    private suspend fun connectByHand(token: Long, attempt: suspend () -> Unit) {
+        val chosen = activeEngine
+        var pass: EngineLadder.Pass? = null
+        var network: String? = null
+        var firstMiss: Throwable? = null
+        var up = false
+        try {
+            while (true) {
+                var miss: Throwable? = null
+                try {
+                    reconnectLoop.firstConnect(attempt)
+                } catch (error: Throwable) {
+                    if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                    if (generation.get() != token || destroyed) throw error
+                    miss = error
+                }
+                val failure = miss ?: break
+                val first = firstMiss ?: failure.also { firstMiss = it }
+                val failed = activeEngine
+                var cause = EngineLadder.Cause.ENGINE
+                val next = runCatching {
+                    val ladder = pass ?: run {
+                        network = ladderNetworkKey()
+                        EngineLadder.Pass(chosen, EngineLadder.recall(engineModeStore.ladderMemory(), network))
+                            .also { pass = it }
+                    }
+                    if (failed != chosen && EngineLadder.recall(engineModeStore.ladderMemory(), network) == failed) {
+                        engineModeStore.setLadderMemory(EngineLadder.forget(engineModeStore.ladderMemory(), network))
+                    }
+                    cause = EngineLadder.cause(
+                        message = failure.message.orEmpty(),
+                        noNetwork = deviceHasNoNetwork(),
+                        noVpnPermission = !hasVpnConsent(),
+                        localPortBusy = failure is LocalPortBusyException || failure is TunBackendStartException,
+                    )
+                    if (
+                        ConnectRetry.statusMessage(failure, noNetwork = false).startsWith(ClockFault.MARK) ||
+                        ReconnectLoop.isNetworkChange(failure)
+                    ) {
+                        null
+                    } else {
+                        ladder.next(cause)
+                    }
+                }.getOrNull() ?: throw first
+                lifecycleMutex.withLock {
+                    if (generation.get() != token || destroyed) throw CancellationException("stale connect generation")
+                    cleanupRoute(holdVpn = true)
+                    resourcesActive = false
+                }
+                ConnectRescueStore.hide()
+                val notice = EngineLadderStore.switching(failed, next)
+                // Only somebody who looks at the screen can refuse.
+                val window = EngineLadder.refuseWindowMs(watched = isScreenInteractive())
+                var waited = 0L
+                while (waited < window && !EngineLadderStore.refused(notice)) {
+                    delay(LADDER_STEP_MS)
+                    waited += LADDER_STEP_MS
+                }
+                if (generation.get() != token || destroyed) throw CancellationException("stale connect generation")
+                if (!EngineLadderStore.trying(notice)) {
+                    pass?.refuse()
+                    AppLogRepository.info(LogSource.SERVICE, "Engine ladder: the user keeps ${chosen.id}")
+                    throw first
+                }
+                lifecycleMutex.withLock {
+                    if (generation.get() != token || destroyed) throw CancellationException("stale connect generation")
+                    useLadderEngine(next)
+                }
+                AppLogRepository.warning(
+                    LogSource.SERVICE,
+                    "Engine ladder: ${failed.id} did not connect ($cause), trying ${next.id}",
+                )
+            }
+            val state = ConnectionStateStore.state.value
+            up = !destroyed && !disconnectGate.isStopping() && generation.get() == token &&
+                state == ConnectionState.CONNECTED
+            if (up && pass?.switched == true) {
+                val working = activeEngine
+                runCatching { engineModeStore.setModeByLadder(working, persist = true) }
+                runCatching {
+                    if (network != null) {
+                        engineModeStore.setLadderMemory(
+                            EngineLadder.remember(engineModeStore.ladderMemory(), network, working),
+                        )
+                    }
+                }
+                EngineLadderStore.reason(chosen, working)
+                AppLogRepository.info(LogSource.SERVICE, "Engine ladder: connected with ${working.id} instead of ${chosen.id}")
+                if (EngineLadderStore.takeExit(working)) applyHeldExit(token, working)
+            }
+        } finally {
+            if (!up && pass != null) {
+                EngineLadderStore.clear()
+                val mine = generation.get() == token
+                val ending = destroyed || disconnectGate.isStopping()
+                if (mine || ending) {
+                    runCatching { engineModeStore.setModeByLadder(chosen, persist = false) }
+                    if (mine && !ending) activeEngine = chosen
+                } else {
+                    runCatching { engineModeStore.setModeByLadder(activeEngine, persist = false) }
+                }
+            }
+        }
+    }
+
+    private fun useLadderEngine(engine: EngineMode) {
+        activeEngine = engine
+        engineModeStore.setModeByLadder(engine, persist = false)
+        XrayFailureStore.clear()
+        when {
+            engine.isTor -> TorStatusStore.reset()
+            engine.isPow -> PowStatusStore.reset()
+            engine.isDirect -> DirectStatusStore.reset()
+        }
+    }
+
+    private fun ladderNetworkKey(): String? =
+        runCatching { fingerprintResolver.capture() }.getOrNull()?.takeIf { it.networkHandle >= 0L }?.exactStorageKey()
+
     private fun requestPauseToggle() {
         if (ConnectionStateStore.state.value != ConnectionState.CONNECTED || !resourcesActive) {
             AppLogRepository.info(LogSource.SERVICE, "Pause ignored; not connected")
@@ -655,40 +842,59 @@ class UacVpnService : VpnService() {
         }
         val nowPaused = VpnPauseStore.toggle()
         AppLogRepository.info(LogSource.SERVICE, if (nowPaused) "Tunnel paused (direct)" else "Tunnel resumed")
-        serviceScope.launch {
-            runCatching { applyPauseRouting(nowPaused) }
-                .onFailure {
-                    AppLogRepository.error(LogSource.SERVICE, "Pause apply failed; reverting", it)
-                    VpnPauseStore.setPaused(!nowPaused)
-                    PowSocksConnectOnly.setTrafficPaused(!nowPaused)
-                    DomesticSocksSplit.setTrafficPaused(!nowPaused)
+        if (nowPaused) directRepair?.cancel()
+        changeRouting {
+            val paused = VpnPauseStore.isPaused()
+            try {
+                applyPauseRouting(paused)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                AppLogRepository.error(LogSource.SERVICE, "Pause apply failed; reverting", error)
+                VpnPauseStore.setPaused(!paused)
+                PowSocksConnectOnly.setTrafficPaused(!paused)
+                DomesticSocksSplit.setTrafficPaused(!paused)
+                // Without a word the button would only jump back.
+                if (error is com.uacspoofer.mobile.engine.pow.PowPauseUnavailable) {
+                    serviceScope.launch(Dispatchers.Main) {
+                        runCatching {
+                            val persian = LanguageStore.get(this@UacVpnService).snapshot() == DrawerLanguage.PERSIAN
+                            val text = if (persian) "با این خروجی در حالت پروکسی، توقف موقت کار نمی‌کند." else error.message
+                            android.widget.Toast.makeText(this@UacVpnService, text, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
                 }
+            }
             updateNotification(connected = true)
         }
     }
 
-    /**
-     * Apply / lift pause without tearing down the VPN session.
-     * PoW/Tor: SOCKS-layer direct. Xray/Direct: reload core config on the same TUN/process.
-     */
+    private fun changeRouting(change: suspend () -> Unit) {
+        serviceScope.launch(routingChanges) {
+            lifecycleMutex.withLock {
+                if (resourcesActive && !destroyed && !disconnectGate.isStopping()) change()
+            }
+        }
+    }
+
     private suspend fun applyPauseRouting(paused: Boolean) {
         PowSocksConnectOnly.setTrafficPaused(paused)
         DomesticSocksSplit.setTrafficPaused(paused)
         when {
             activeEngine.isPow || activeEngine.isTor -> {
-                // SOCKS split already honors the flag; live sockets were dropped in setTrafficPaused.
+                if (activeEngine.isPow) powCoordinator.pauseTraffic(paused)
                 AppLogRepository.info(
                     LogSource.SERVICE,
                     if (paused) "Pause applied (PoW/Tor SOCKS direct-only)" else "Resume applied (PoW/Tor tunnel restored)",
                 )
             }
             activeEngine.isDirect -> {
-                val settings = advancedSettingsStore.snapshot()
+                val settings = advancedSettingsStore.snapshot().withSessionPort()
                 if (isProxyMode()) {
                     // Rebuild process config on the same session path.
                     directCoordinator.reloadForPause(settings, proxyMode = true)
                 } else {
-                    directCoordinator.reloadKeepingTun(settings)
+                    runInterruptible { directCoordinator.reloadKeepingTun(settings) }
                 }
                 AppLogRepository.info(
                     LogSource.SERVICE,
@@ -699,20 +905,21 @@ class UacVpnService : VpnService() {
                 val edge = activeEdge
                 val candidate = activeCandidate
                 if (edge == null || candidate == null) {
-                    // Do not leave the UI in "Paused" with the old proxy config still loaded.
                     error("Pause: missing active edge/candidate while connected")
                 }
                 val profile = profileStore.activeProfile() ?: profileStore.selectedProfile()
                 if (isProxyMode()) {
                     proxyCore.start(edge, candidate.settings, profile, candidate.runtimeOptions)
                 } else {
-                    nativeTunEngine.reloadKeepingTun(
-                        edge,
-                        candidate.settings,
-                        profile,
-                        candidate.runtimeOptions,
-                        aiRoute = aiRoutePlan,
-                    )
+                    runInterruptible {
+                        nativeTunEngine.reloadKeepingTun(
+                            edge,
+                            candidate.settings,
+                            profile,
+                            candidate.runtimeOptions,
+                            aiRoute = aiRoutePlan,
+                        )
+                    }
                 }
                 AppLogRepository.info(
                     LogSource.SERVICE,
@@ -722,24 +929,22 @@ class UacVpnService : VpnService() {
         }
     }
 
-    /** Live-apply manual direct domains without tearing the VPN down. */
     private fun requestApplyDirectWhitelist() {
         if (ConnectionStateStore.state.value != ConnectionState.CONNECTED || !resourcesActive) {
             AppLogRepository.info(LogSource.SERVICE, "Direct whitelist apply skipped; not connected")
             return
         }
-        serviceScope.launch {
-            runCatching { applyDirectWhitelistRouting() }
-                .onFailure {
-                    AppLogRepository.error(LogSource.SERVICE, "Direct whitelist apply failed", it)
-                }
+        changeRouting {
+            try {
+                applyDirectWhitelistRouting()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                AppLogRepository.error(LogSource.SERVICE, "Direct whitelist apply failed", error)
+            }
         }
     }
 
-    /**
-     * Rebuild Xray/Direct routing on the same TUN so whitelist adds/removes take effect now.
-     * PoW/Tor already read [DirectDomainWhitelist] / DomesticDirect live per CONNECT.
-     */
     private suspend fun applyDirectWhitelistRouting() {
         val hosts = com.uacspoofer.mobile.settings.DirectDomainWhitelist.snapshotOrEmpty()
         AppLogRepository.info(
@@ -748,15 +953,14 @@ class UacVpnService : VpnService() {
         )
         when {
             activeEngine.isPow || activeEngine.isTor -> {
-                // SOCKS match is live; nothing to rebuild.
                 AppLogRepository.info(LogSource.SERVICE, "Whitelist live for PoW/Tor SOCKS (no reload)")
             }
             activeEngine.isDirect -> {
-                val settings = advancedSettingsStore.snapshot()
+                val settings = advancedSettingsStore.snapshot().withSessionPort()
                 if (isProxyMode()) {
                     directCoordinator.reloadForPause(settings, proxyMode = true)
                 } else {
-                    directCoordinator.reloadKeepingTun(settings)
+                    runInterruptible { directCoordinator.reloadKeepingTun(settings) }
                 }
             }
             else -> {
@@ -770,30 +974,36 @@ class UacVpnService : VpnService() {
                 if (isProxyMode()) {
                     proxyCore.start(edge, candidate.settings, profile, candidate.runtimeOptions)
                 } else {
-                    nativeTunEngine.reloadKeepingTun(
-                        edge,
-                        candidate.settings,
-                        profile,
-                        candidate.runtimeOptions,
-                        aiRoute = aiRoutePlan,
-                    )
+                    runInterruptible {
+                        nativeTunEngine.reloadKeepingTun(
+                            edge,
+                            candidate.settings,
+                            profile,
+                            candidate.runtimeOptions,
+                            aiRoute = aiRoutePlan,
+                        )
+                    }
                 }
             }
         }
     }
 
-    @Synchronized
-    private fun requestDisconnect(closeAppTasks: Boolean = false) {
-        if (destroyed) return
+    private fun endPause() {
         VpnPauseStore.clear()
         PowSocksConnectOnly.setTrafficPaused(false)
         DomesticSocksSplit.setTrafficPaused(false)
+    }
+
+    @Synchronized
+    private fun requestDisconnect(closeAppTasks: Boolean = false) {
+        if (destroyed) return
+        endPause()
         AppLogRepository.info(LogSource.SERVICE, "Disconnect requested")
         NetworkGuardStore.markUserStopped()
         autoReconnectJob?.cancel()
         ConnectRescueStore.hide()
+        EngineLadderStore.clear()
         if (disconnectGate.repeatStop(closeAppTasks)) {
-            // Idempotent: a second tap (or notification + app) must not start a second teardown.
             AppLogRepository.info(LogSource.SERVICE, "Disconnect already in progress")
             if (activeEngine.isPow) runCatching { powCoordinator.signalStop() }
             return
@@ -804,16 +1014,17 @@ class UacVpnService : VpnService() {
         ConnectionStateStore.tryBeginDisconnect()
         val stopToken = generation.incrementAndGet()
         disconnectGate.begin(stopToken, closeAppTasks)
-        // Tell the PoW engine right away so a blocking native step (key race, certificate
-        // renewal, address scan, MASQUE dial) aborts before we start joining jobs.
         if (activeEngine.isPow) runCatching { powCoordinator.signalStop() }
-        val pendingJobs = listOfNotNull(
-            routeProbeJob, connectJob, healthJob, statsJob, latencyJob, adaptiveLearningJob, networkWatchJob,
-        ).distinct()
-        pendingJobs.forEach { it.cancel() }
+        if (activeEngine.isTor) runCatching { torCoordinator.signalStop() }
+        val changes = listOfNotNull(routeProbeJob, connectJob, directExitJob).distinct()
+        val checks =
+            listOfNotNull(healthJob, statsJob, latencyJob, adaptiveLearningJob, networkWatchJob, torExitJob) - changes.toSet()
+        (changes + checks).forEach { it.cancel() }
+        routingChanges.cancelChildren()
         val job = serviceScope.launch {
             try {
-                pendingJobs.joinAll()
+                changes.joinAll()
+                awaitChecks(checks)
                 routeLifecycle.awaitRetirement()
                 healthJob = null
                 statsJob = null
@@ -828,18 +1039,25 @@ class UacVpnService : VpnService() {
                 }
                 AppLogRepository.info(LogSource.SERVICE, "Disconnected; connection resources released")
                 withContext(Dispatchers.Main.immediate) { finishDisconnect(stopToken) }
-            } catch (_: CancellationException) {
-                AppLogRepository.info(LogSource.SERVICE, "Disconnect teardown interrupted")
             } catch (error: Throwable) {
-                AppLogRepository.error(LogSource.SERVICE, "Disconnect teardown failed", error)
-                withContext(Dispatchers.Main.immediate) {
-                    if (!destroyed && generation.get() == stopToken) stopSelf()
+                if (!isActive) {
+                    AppLogRepository.info(LogSource.SERVICE, "Disconnect teardown interrupted")
+                    return@launch
                 }
+                AppLogRepository.error(LogSource.SERVICE, "Disconnect teardown failed", error)
+                resourcesActive = false
+                withContext(Dispatchers.Main.immediate) { finishDisconnect(stopToken) }
             }
         }
         serviceScope.launch {
             delay(DISCONNECT_DRAIN_WARNING_MS)
             if (!job.isCompleted) warnDisconnectStillDraining(stopToken)
+        }
+    }
+
+    private suspend fun awaitChecks(checks: List<Job>) {
+        if (withTimeoutOrNull(DISCONNECT_CHECKS_MS) { checks.joinAll() } == null) {
+            AppLogRepository.info(LogSource.SERVICE, "A check is still waiting for the network; stopping without it")
         }
     }
 
@@ -857,9 +1075,12 @@ class UacVpnService : VpnService() {
         ConnectionStateStore.markDisconnected()
         if (completion.reconnect) {
             AppLogRepository.info(LogSource.SERVICE, "Running the connect that was queued during disconnect")
-            requestConnect()
+            val queued = queuedConnect
+            queuedConnect = null
+            requestConnect(persistent = queued?.persistent == true, byUser = queued?.byUser == true)
             return
         }
+        queuedConnect = null
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         if (completion.closeTasks) {
             runCatching { finishAppTasks() }
@@ -894,18 +1115,16 @@ class UacVpnService : VpnService() {
         ConnectionStateStore.markConnecting()
         runCatching { updateNotification(connected = false) }
 
-        val pendingHealth = healthJob
-        val pendingStats = statsJob
-        val pendingLatency = latencyJob
-        val pendingLearning = adaptiveLearningJob
-        val pendingNetworkWatch = networkWatchJob
+        val checks = listOfNotNull(healthJob, statsJob, latencyJob, adaptiveLearningJob, networkWatchJob)
+        checks.forEach { it.cancel() }
+        startSwitchJob(token, active, checks)
+    }
+
+    private fun startSwitchJob(token: Long, previous: ProxyProfile?, checks: List<Job>) {
         val job = serviceScope.launch {
+            var failed: ProxyProfile? = null
             try {
-                pendingHealth?.cancelAndJoin()
-                pendingStats?.cancelAndJoin()
-                pendingLatency?.cancelAndJoin()
-                pendingLearning?.cancelAndJoin()
-                pendingNetworkWatch?.cancelAndJoin()
+                awaitChecks(checks)
                 healthJob = null
                 statsJob = null
                 latencyJob = null
@@ -918,7 +1137,19 @@ class UacVpnService : VpnService() {
                     val settings = advancedSettingsStore.snapshot()
                     val latestSelection = profileStore.selectedProfile()
                     AppLogRepository.info(LogSource.SERVICE, "Reconnecting with ${latestSelection.name}")
-                    connectXray(token, settings, latestSelection)
+                    val up = try {
+                        connectXray(token, settings, latestSelection, failClosed = false)
+                    } catch (miss: Exception) {
+                        if (miss is CancellationException && miss !is TimeoutCancellationException) throw miss
+                        coroutineContext.ensureActive()
+                        AppLogRepository.error(LogSource.SERVICE, "Profile switch failed", miss)
+                        false
+                    }
+                    if (!up && token == generation.get()) {
+                        cleanupRoute(holdVpn = true)
+                        resourcesActive = false
+                        failed = latestSelection
+                    }
                 }
             } catch (_: CancellationException) {
                 
@@ -929,13 +1160,37 @@ class UacVpnService : VpnService() {
                     failClosedLocked(token)
                 }
             }
+            failed?.let { returnFromFailedSwitch(token, previous, it) }
         }
+        switchPrevious = previous
+        connectKind = PendingConnect.SWITCH
         connectJob = job
         job.invokeOnCompletion { if (connectJob === job) connectJob = null }
     }
 
+    private fun ladderHoldsConnect(engine: EngineMode): Boolean {
+        if (!EngineLadderStore.holdExit(engine)) return false
+        AppLogRepository.info(LogSource.SERVICE, "Exit change kept until the connection is up: another engine is being tried")
+        return true
+    }
+
+    private fun applyHeldExit(token: Long, engine: EngineMode) {
+        serviceScope.launch(Dispatchers.Main) {
+            // Stopped, or already on the way to the newest exit.
+            if (generation.get() != token || destroyed || disconnectGate.isStopping()) return@launch
+            runCatching {
+                when {
+                    engine.isTor -> requestApplyTorExit()
+                    engine.isPow && !powCoordinator.usesSavedSettings() -> requestApplyPowExit()
+                    engine.isDirect -> requestApplyDirectExit()
+                }
+            }.onFailure { AppLogRepository.warning(LogSource.SERVICE, "The kept exit change was not applied", it) }
+        }
+    }
+
     private fun requestApplyTorExit() {
         if (!engineModeStore.snapshot().isTor) return
+        if (ladderHoldsConnect(EngineMode.TOR_WEBTUNNEL)) return
         val state = ConnectionStateStore.state.value
         if (state != ConnectionState.CONNECTED && state != ConnectionState.CONNECTING) {
             AppLogRepository.info(LogSource.TOR, "Exit country saved for the next Tor connection")
@@ -949,74 +1204,36 @@ class UacVpnService : VpnService() {
         }
         val country = torSettings.validated().exitCountryCode.ifBlank { if (torSettings.fastExit) "fast" else "auto" }
         if (state == ConnectionState.CONNECTED && torCoordinator.isDaemonRunning()) {
-            // Control-port SETCONF ExitNodes + NEWNYM: no Tor restart, no TUN rebuild.
-            serviceScope.launch {
-                runCatching { torCoordinator.applyExitCountry(torSettings) }
-                    .onFailure { AppLogRepository.error(LogSource.TOR, "Live ExitNodes={$country} failed", it) }
+            val token = generation.get()
+            val previous = torExitJob
+            previous?.cancel()
+            val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+                // Two at once could leave the older country in Tor.
+                previous?.join()
+                if (token != generation.get()) return@launch
+                runCatching { torCoordinator.applyExitCountry(torSettings) }.onFailure {
+                    if (!isActive || token != generation.get()) return@onFailure
+                    AppLogRepository.error(LogSource.TOR, "Live ExitNodes={$country} failed", it)
+                    if (!torCoordinator.isDaemonRunning()) {
+                        scheduleRuntimeRecovery(token, "Tor exit change failed", penalizeCandidate = false)
+                    }
+                }
             }
+            torExitJob = job
+            job.invokeOnCompletion { if (torExitJob === job) torExitJob = null }
+            job.start()
             return
         }
         AppLogRepository.info(LogSource.TOR, "Reconnecting Tor engine for ExitNodes={$country}")
-        ConnectRescueStore.hide()
-        activeEngine = EngineMode.TOR_WEBTUNNEL
-        val token = generation.incrementAndGet()
-        ConnectionStateStore.markConnecting()
+        reconnectForExit(EngineMode.TOR_WEBTUNNEL, "Tor exit country changed")
         TorStatusStore.update(TorPhase.STARTING, 0, "Reconnecting for ExitNodes={$country}")
-        runCatching { updateNotification(connected = false) }
+    }
 
-        val pendingConnect = connectJob
-        val pendingHealth = healthJob
-        val pendingStats = statsJob
-        val pendingLatency = latencyJob
-        val pendingLearning = adaptiveLearningJob
-        val pendingNetworkWatch = networkWatchJob
-        val pendingRouteProbe = routeProbeJob
-        val job = serviceScope.launch {
-            try {
-                pendingRouteProbe?.cancelAndJoin()
-                pendingConnect?.cancelAndJoin()
-                pendingHealth?.cancelAndJoin()
-                pendingStats?.cancelAndJoin()
-                pendingLatency?.cancelAndJoin()
-                pendingLearning?.cancelAndJoin()
-                pendingNetworkWatch?.cancelAndJoin()
-                healthJob = null
-                statsJob = null
-                latencyJob = null
-                adaptiveLearningJob = null
-                networkWatchJob = null
-                routeProbeJob = null
-                if (token != generation.get()) return@launch
-                lifecycleMutex.withLock {
-                    if (token != generation.get()) return@withLock
-                    cleanupRoute(holdVpn = true)
-                    resourcesActive = false
-                    TorStatusStore.update(
-                        TorPhase.STARTING,
-                        0,
-                        "Reconnecting for ExitNodes={$country}",
-                    )
-                    AppLogRepository.info(LogSource.TOR, "Starting Tor connect cycle for ExitNodes={$country}")
-                    connectTorEngine(token, advancedSettingsStore.snapshot())
-                }
-            } catch (_: CancellationException) {
-                ConnectRescueStore.hide()
-            } catch (error: Throwable) {
-                ConnectRescueStore.hide()
-                TorStatusStore.update(
-                    TorPhase.FAILED,
-                    0,
-                    error.message.orEmpty().ifBlank { "Tor reconnect failed" },
-                )
-                Log.e(TAG, "Tor exit country reconnect failed", error)
-                AppLogRepository.error(LogSource.TOR, "Tor exit country reconnect failed", error)
-                lifecycleMutex.withLock {
-                    failClosedLocked(token)
-                }
-            }
-        }
-        connectJob = job
-        job.invokeOnCompletion { if (connectJob === job) connectJob = null }
+    private fun reconnectForExit(engine: EngineMode, reason: String) {
+        ConnectRescueStore.hide()
+        activeEngine = engine
+        routeProbeJob?.cancel()
+        scheduleRuntimeRecovery(generation.get(), reason, penalizeCandidate = false, replacePendingConnect = true)
     }
 
     private fun requestLatencyRefresh() {
@@ -1037,6 +1254,7 @@ class UacVpnService : VpnService() {
                 }
                 if (!resourcesActive) return@launch
                 val sample = runCatching { LivePing.measure(this@UacVpnService) }.getOrNull()
+                ensureActive()
                 if (sample != null) ConnectionMetricsStore.publishLivePing(sample)
                 else ConnectionMetricsStore.finishLatencyMeasurement()
             } catch (cancelled: CancellationException) {
@@ -1050,27 +1268,65 @@ class UacVpnService : VpnService() {
         job.invokeOnCompletion { if (latencyJob === job) latencyJob = null }
     }
 
-    /** Engine 1 entry: Auto resolves to a tested Patterniha config, anything else connects as before. */
+    private fun prepareSessionPort(settings: AdvancedSettingsData): AdvancedSettingsData {
+        val userPort = settings.socksPort.takeIf { settings.connectionMode == CONNECTION_MODE_PROXY }
+        LocalPorts.prepare(this, userPort, settings.socksPort)
+        return settings.withSessionPort()
+    }
+
+    private fun AdvancedSettingsData.withSessionPort() = copy(socksPort = LocalPorts.of(socksPort))
+
     private suspend fun connectXray(
         token: Long,
         settings: AdvancedSettingsData,
         profile: ProxyProfile,
         recovering: Boolean = false,
-    ) {
+        failClosed: Boolean = true,
+        blameServer: Boolean = true,
+    ): Boolean {
         if (!profile.isAuto) {
             AutoBootstrapStore.reset()
             activeAutoUri = null
             com.uacspoofer.mobile.auto.XrayLiveFlow.beginManual(profile.name)
             com.uacspoofer.mobile.auto.XrayLiveFlow.start(com.uacspoofer.mobile.auto.XrayFlowStageId.CONNECT, profile.name)
-            connectRoutes(token, settings, profile)
-            return
+            return connectRoutes(token, settings, profile, failClosed = failClosed)
         }
-        connectAuto(token, settings, recovering)
+        return connectAuto(token, settings, recovering, failClosed, blameServer)
+    }
+
+    private suspend fun connectEngine(
+        token: Long,
+        settings: AdvancedSettingsData,
+        recovering: Boolean = false,
+        blameServer: Boolean = true,
+        profile: () -> ProxyProfile,
+    ) {
+        when {
+            activeEngine.isTor -> connectTorEngine(token, settings)
+            activeEngine.isPow -> connectPowEngine(token, settings)
+            activeEngine.isDirect -> connectDirectEngine(token, settings)
+            else -> if (!connectXray(token, settings, profile(), recovering, failClosed = false, blameServer = blameServer)) throw NoRouteException()
+        }
+    }
+
+    private class NoRouteException : java.io.IOException("no route worked")
+
+    private val reconnectLoop by lazy {
+        ReconnectLoop(
+            network = { runCatching { fingerprintResolver.capture() }.getOrNull()?.takeIf { it.networkHandle >= 0L } },
+            same = NetworkFingerprint::isSameUnderlyingNetwork,
+            screenOn = ::isScreenInteractive,
+            waiting = ConnectionStateStore::reconnectWaits,
+            clock = SystemClock::elapsedRealtime,
+            onMiss = { miss, nextInMs ->
+                AppLogRepository.warning(LogSource.SERVICE, "Not connected yet, next try in ${nextInMs / 1_000} s", miss)
+                if (activeEngine.isXray) com.uacspoofer.mobile.auto.XrayLiveFlow.failRunning("وصل نشد؛ دوباره امتحان می‌شود")
+            },
+        )
     }
 
     private var autoSpeedJob: kotlinx.coroutines.Job? = null
 
-    /** Background, after connect only: real-speed sample of the top cached configs for next time. */
     private fun scheduleAutoSpeedRanking(
         token: Long,
         snapshot: UnderlyingNetworkSnapshot,
@@ -1098,24 +1354,32 @@ class UacVpnService : VpnService() {
         }
     }
 
-    private suspend fun connectAuto(token: Long, settings: AdvancedSettingsData, recovering: Boolean) {
+    private suspend fun connectAuto(
+        token: Long,
+        settings: AdvancedSettingsData,
+        recovering: Boolean,
+        failClosed: Boolean,
+        blameServer: Boolean,
+    ): Boolean {
         AutoBootstrapStore.begin()
         com.uacspoofer.mobile.auto.XrayLiveFlow.reset()
-        if (recovering) com.uacspoofer.mobile.auto.XrayLiveFlow.branch("پایش سلامت", "کانفیگ فعلی جواب نداد", "۳ کانفیگ بعدی")
+        if (recovering && blameServer) com.uacspoofer.mobile.auto.XrayLiveFlow.branch("پایش سلامت", "کانفیگ فعلی جواب نداد", "۳ کانفیگ بعدی")
         val snapshot = fingerprintResolver.captureAdaptiveContext()
         val systemDns = runCatching {
             val cm = getSystemService(android.net.ConnectivityManager::class.java)
             snapshot.network?.let { cm?.getLinkProperties(it)?.dnsServers }.orEmpty()
                 .filterIsInstance<java.net.Inet4Address>()
         }.getOrDefault(emptyList())
-        val failedUri = activeAutoUri.takeIf { recovering }
+        val failedUri = autoFailedUri(activeAutoUri, recovering, blameServer)
+        val keptUri = activeAutoUri.takeIf { recovering && !blameServer }
         activeAutoUri = null
         if (failedUri != null) {
             autoBootstrapper.recordFailure(snapshot, failedUri)
             AppLogRepository.warning(LogSource.ADAPTIVE, "AUTO config failed health check; trying the next cached configs")
         }
 
-        suspend fun tryEntries(uris: List<String>): Boolean {
+        val failedRoutes = FailedRoutes()
+        suspend fun tryEntries(uris: List<String>, patient: Boolean, lastTry: Boolean): Boolean {
             for (uri in uris) {
                 coroutineContext.ensureActive()
                 if (token != generation.get()) throw CancellationException("stale connect generation")
@@ -1123,20 +1387,20 @@ class UacVpnService : VpnService() {
                 AutoBootstrapStore.stage(AutoStage.CONNECT, AutoStageState.RUNNING, candidate.name.removePrefix("Auto · "))
                 com.uacspoofer.mobile.auto.XrayLiveFlow.start(com.uacspoofer.mobile.auto.XrayFlowStageId.CONNECT, candidate.name.removePrefix("Auto · "))
                 AppLogRepository.info(LogSource.ADAPTIVE, "AUTO connecting with ${candidate.name}")
-                if (connectRoutes(token, settings, candidate, failClosed = false, allowRescue = false)) {
+                if (connectRoutes(token, settings, candidate, failClosed = false, allowRescue = false, patient = patient, failedRoutes = failedRoutes)) {
                     activeAutoUri = uri
                     autoBootstrapper.recordSuccess(snapshot, uri)
                     AutoBootstrapStore.stage(AutoStage.CONNECT, AutoStageState.DONE)
                     scheduleAutoSpeedRanking(token, snapshot, settings, systemDns)
                     return true
                 }
-                autoBootstrapper.recordFailure(snapshot, uri)
+                if (lastTry) autoBootstrapper.recordFailure(snapshot, uri)
                 com.uacspoofer.mobile.auto.XrayLiveFlow.branch("اتصال", candidate.name.removePrefix("Auto · "), "کانفیگ بعدی")
             }
             return false
         }
 
-        val cached = autoBootstrapper.healthy(snapshot).map(AutoRankedEntry::uri).filter { it != failedUri }
+        val cached = autoReconnectOrder(autoBootstrapper.healthy(snapshot).map(AutoRankedEntry::uri), failedUri, keptUri)
         if (cached.isNotEmpty()) {
             AppLogRepository.info(LogSource.ADAPTIVE, "AUTO using ${cached.size} cached configs for this network")
             listOf(AutoStage.OPERATOR, AutoStage.LIST, AutoStage.CLEAN_IP, AutoStage.TEST).forEach {
@@ -1145,7 +1409,8 @@ class UacVpnService : VpnService() {
             com.uacspoofer.mobile.auto.XrayLiveFlow.AUTO_STAGES.forEach {
                 com.uacspoofer.mobile.auto.XrayLiveFlow.skip(it, "از رتبه‌بندی ذخیره‌شده‌ی این شبکه (${cached.size})")
             }
-            if (tryEntries(cached.take(AUTO_FAILOVER_TRIES))) return
+            val tries = com.uacspoofer.mobile.auto.savedServerTries(cached.take(AUTO_FAILOVER_TRIES))
+            if (tries.any { tryEntries(listOf(it.uri), it.patient, it.last) }) return true
             AppLogRepository.warning(LogSource.ADAPTIVE, "AUTO cached configs failed; re-bootstrapping")
             AutoBootstrapStore.begin()
             com.uacspoofer.mobile.auto.XrayLiveFlow.branch("کانفیگ‌های ذخیره‌شده", "هیچ‌کدام وصل نشد", "جستجوی تازه")
@@ -1155,24 +1420,25 @@ class UacVpnService : VpnService() {
         val ranked = autoBootstrapper.bootstrap(snapshot, settings, systemDns)
             .map(AutoRankedEntry::uri)
             .filter { it != failedUri }
-        if (ranked.isNotEmpty() && tryEntries(ranked.take(AUTO_FAILOVER_TRIES))) return
+        val best = ranked.take(AUTO_FAILOVER_TRIES)
+        if (tryEntries(best, patient = false, lastTry = false)) return true
+        if (tryEntries(best, patient = true, lastTry = true)) return true
         if (AutoBootstrapStore.snapshot.value.error.isBlank()) {
             AutoBootstrapStore.fail("اتصال به کانفیگ‌های تست‌شده ناموفق بود؛ دوباره تلاش کنید یا کانفیگ خودتان را وارد کنید")
         }
         AppLogRepository.error(LogSource.SERVICE, "AUTO found no working config for this network")
-        failClosedLocked(token)
+        if (failClosed) failClosedLocked(token)
+        return false
     }
 
-    /**
-     * Returns true once connected. With [failClosed] false a failed attempt leaves the state for the
-     * caller (Auto tries its next config); [allowRescue] gates the clean-IP rescue search.
-     */
     private suspend fun connectRoutes(
         token: Long,
         settings: AdvancedSettingsData,
         profile: ProxyProfile,
         failClosed: Boolean = true,
         allowRescue: Boolean = true,
+        patient: Boolean = false,
+        failedRoutes: FailedRoutes = FailedRoutes(),
     ): Boolean {
         activeConnectionMode = settings.connectionMode
         var lastFailure: Throwable? = null
@@ -1237,7 +1503,7 @@ class UacVpnService : VpnService() {
                             )
                         }
                     }
-                    val candidateSettings = candidate.settings
+                    val candidateSettings = prepareSessionPort(candidate.settings)
                     val source = routeSource(candidate)
                     val routeAttempt =
                         "ROUTE TRY source=$source position=${index + 1}/${candidates.size} " +
@@ -1265,17 +1531,19 @@ class UacVpnService : VpnService() {
                         )
                     } else {
                         aiRoutePlan = runCatching { aiRouteController.planFor(profile, edge) }.getOrNull()
-                        nativeTunEngine.start(
-                            edge = edge,
-                            settings = candidateSettings,
-                            profile = profile,
-                            runtimeOptions = candidate.runtimeOptions,
-                            aiRoute = aiRoutePlan,
-                            backend = sessionTunBackend,
-                        ) { establishTun(candidateSettings) }
+                        runInterruptible {
+                            nativeTunEngine.start(
+                                edge = edge,
+                                settings = candidateSettings,
+                                profile = profile,
+                                runtimeOptions = candidate.runtimeOptions,
+                                aiRoute = aiRoutePlan,
+                                backend = sessionTunBackend,
+                            ) { establishTun(candidateSettings) }
+                        }
                     }
                     delay(ADAPTIVE_PROBE_WARMUP_MS)
-                    val report = adaptiveProbe.verify(candidate)
+                    val report = adaptiveProbe.verify(candidate.copy(settings = candidateSettings))
                     if (bestReport == null || report.score > bestReport!!.score) bestReport = report
                     AppLogRepository.info(LogSource.ADAPTIVE, "Candidate ${candidate.id} result ${report.detail()}")
                     check(report.accepted) { report.detail() }
@@ -1285,7 +1553,7 @@ class UacVpnService : VpnService() {
                     resourcesActive = true
                     runtimeHealthSuccesses.set(0L)
                     activeEdge = edge
-                    activeCandidate = candidate
+                    activeCandidate = candidate.copy(settings = candidateSettings)
                     activeFingerprint = fingerprint
                     activeSignature = signature
                     profileStore.markActive(
@@ -1342,13 +1610,15 @@ class UacVpnService : VpnService() {
                     onSessionUp()
                     return true
                 } catch (cancelled: CancellationException) {
-                    cleanupRoute()
+                    cleanupRoute(holdVpn = token == generation.get())
                     resourcesActive = false
                     throw cancelled
                 } catch (error: Throwable) {
-                    if (error is TunBackendStartException) throw error
+                    if (error is TunBackendStartException || error is LocalPortBusyException) throw error
                     lastFailure = error
-                    adaptiveProfileStore.recordFailure(fingerprint, profile, signature, candidate.id)
+                    if (failedRoutes.isNew(profile.id, candidate.id)) {
+                        adaptiveProfileStore.recordFailure(fingerprint, profile, signature, candidate.id)
+                    }
                     Log.w(TAG, "adaptive candidate ${candidate.id} failed", error)
                     AppLogRepository.warning(LogSource.ADAPTIVE, "Candidate ${candidate.id} rejected", error)
                     cleanupRoute(holdVpn = true)
@@ -1396,7 +1666,7 @@ class UacVpnService : VpnService() {
                 "ROUTE SAVED_BACKUP ready id=$savedBackupId fingerprint=${fingerprint.learningKey()}",
             )
         }
-        val plan = adaptivePlanner.connectPlan(settings, fingerprint, profile)
+        val plan = adaptivePlanner.connectPlan(settings, fingerprint, profile, patient = patient)
         AppLogRepository.info(
             LogSource.ADAPTIVE,
             "Connect edge pool source=${plan.pool.source} profile=${profile.id} " +
@@ -1547,12 +1817,12 @@ class UacVpnService : VpnService() {
         if (token != generation.get()) throw CancellationException("stale connect generation")
         activeEngine = EngineMode.UAC_DIRECT
         DirectStatusStore.reset()
-        // Drop any leftover Tor / PoW / Xray listeners before Direct starts.
         runCatching { torCoordinator.stop() }
         runCatching { powCoordinator.stop() }
         runCatching { nativeTunEngine.stop() }
         runCatching { proxyCore.stop() }
-        directCoordinator.connect(settings, isProxyMode()) { establishTun(settings) }
+        val session = prepareSessionPort(settings)
+        directCoordinator.connect(session, isProxyMode()) { establishTun(session) }
         coroutineContext.ensureActive()
         if (token != generation.get()) throw CancellationException("stale connect generation")
         resourcesActive = true
@@ -1568,20 +1838,63 @@ class UacVpnService : VpnService() {
         startHealthMonitor(token)
         onSessionUp()
         AppLogRepository.success(LogSource.XRAY, DirectStatusStore.status.value.detail)
+        if (directCoordinator.exitOnTheWay) changeDirectExit()
     }
 
     private fun requestApplyDirectExit() {
         if (!activeEngine.isDirect || disconnectGate.isStopping()) return
+        if (ladderHoldsConnect(EngineMode.UAC_DIRECT)) return
         val state = ConnectionStateStore.state.value
         if (state != ConnectionState.CONNECTED && state != ConnectionState.CONNECTING) return
+        if (state == ConnectionState.CONNECTED && resourcesActive && directCoordinator.canChangeExit()) {
+            changeDirectExit()
+            return
+        }
         scheduleRuntimeRecovery(
             generation.get(), "Direct exit selection changed",
             penalizeCandidate = false, replacePendingConnect = true,
         )
     }
 
+    private fun changeDirectExit() {
+        val token = generation.get()
+        val previous = directExitJob
+        previous?.cancel()
+        DirectStatusStore.setExit(pending = DirectEngineStore.get(this).snapshot().exitProvider)
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                previous?.join()
+                lifecycleMutex.withLock {
+                    if (token != generation.get() || !resourcesActive) return@launch
+                    directCoordinator.beginExitChange(advancedSettingsStore.snapshot().withSessionPort(), isProxyMode())
+                }
+                directCoordinator.awaitExitStart()
+                var changed = false
+                while (!changed) {
+                    if (directCoordinator.exitOnTheWay) VpnPauseStore.paused.first { !it }
+                    lifecycleMutex.withLock {
+                        if (token != generation.get() || !resourcesActive) return@launch
+                        if (directCoordinator.exitOnTheWay && VpnPauseStore.isPaused()) return@withLock
+                        directCoordinator.changeExit(advancedSettingsStore.snapshot().withSessionPort(), isProxyMode())
+                        changed = true
+                        runCatching { updateNotification(connected = true) }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                AppLogRepository.warning(LogSource.XRAY, "Direct exit change failed", error)
+                scheduleRuntimeRecovery(token, "Direct exit change failed", penalizeCandidate = false)
+            }
+        }
+        directExitJob = job
+        job.invokeOnCompletion { if (directExitJob === job) directExitJob = null }
+        job.start()
+    }
+
     private fun requestApplyPowExit() {
         if (!engineModeStore.snapshot().isPow) return
+        if (ladderHoldsConnect(EngineMode.UAC_POW)) return
         val state = ConnectionStateStore.state.value
         if (state != ConnectionState.CONNECTED && state != ConnectionState.CONNECTING) {
             AppLogRepository.info(LogSource.POW, "Exit country saved for the next UAC PoW connection")
@@ -1589,61 +1902,8 @@ class UacVpnService : VpnService() {
         }
         val country = powEngineStore.snapshot().exitCountryCode.ifBlank { "auto" }
         AppLogRepository.info(LogSource.POW, "Reconnecting UAC PoW for egress=$country")
-        ConnectRescueStore.hide()
-        activeEngine = EngineMode.UAC_POW
-        val token = generation.incrementAndGet()
-        ConnectionStateStore.markConnecting()
+        reconnectForExit(EngineMode.UAC_POW, "PoW exit country changed")
         PowStatusStore.update(PowPhase.STARTING, 0, "Reconnecting for country $country")
-        runCatching { updateNotification(connected = false) }
-
-        val pendingConnect = connectJob
-        val pendingHealth = healthJob
-        val pendingStats = statsJob
-        val pendingLatency = latencyJob
-        val pendingLearning = adaptiveLearningJob
-        val pendingNetworkWatch = networkWatchJob
-        val pendingRouteProbe = routeProbeJob
-        val job = serviceScope.launch {
-            try {
-                pendingRouteProbe?.cancelAndJoin()
-                pendingConnect?.cancelAndJoin()
-                pendingHealth?.cancelAndJoin()
-                pendingStats?.cancelAndJoin()
-                pendingLatency?.cancelAndJoin()
-                pendingLearning?.cancelAndJoin()
-                pendingNetworkWatch?.cancelAndJoin()
-                healthJob = null
-                statsJob = null
-                latencyJob = null
-                adaptiveLearningJob = null
-                networkWatchJob = null
-                routeProbeJob = null
-                if (token != generation.get()) return@launch
-                lifecycleMutex.withLock {
-                    if (token != generation.get()) return@withLock
-                    cleanupRoute(holdVpn = true)
-                    resourcesActive = false
-                    connectPowEngine(token, advancedSettingsStore.snapshot())
-                }
-            } catch (_: CancellationException) {
-                if (ConnectionStateStore.state.value != ConnectionState.CONNECTING) {
-                    PowStatusStore.reset()
-                }
-            } catch (error: Throwable) {
-                PowStatusStore.update(
-                    PowPhase.FAILED,
-                    0,
-                    error.message.orEmpty().ifBlank { "UAC PoW reconnect failed" },
-                )
-                Log.e(TAG, "pow reconnect failed", error)
-                AppLogRepository.error(LogSource.POW, "UAC PoW reconnect failed", error)
-                lifecycleMutex.withLock {
-                    failClosedLocked(token)
-                }
-            }
-        }
-        connectJob = job
-        job.invokeOnCompletion { if (connectJob === job) connectJob = null }
     }
 
     private fun establishTun(
@@ -1708,7 +1968,6 @@ class UacVpnService : VpnService() {
     ): ParcelFileDescriptor? {
         val adopted = adoptEstablishedTun(pfd) ?: return null
         TunPacketFilter.applyFlags(networkGuardStore.snapshot())
-        // Reject QUIC at the TUN so browsers can immediately fall back to TCP.
         val rejectQuic = activeEngine.isDirect && !directCoordinator.usingOpenRung && !VpnPauseStore.isPaused() &&
             DirectEngineStore.get(this).snapshot().blockQuic
         return runCatching { TunPacketFilter.attach(adopted, mtu, rejectQuic) }
@@ -1718,10 +1977,6 @@ class UacVpnService : VpnService() {
             .getOrDefault(adopted)
     }
 
-    /**
-     * Grades the AI exit this connect carried, always after the tunnel is up so the connect
-     * path never waits on it and the probe travels through the finished tunnel.
-     */
     private fun startAiRouteMaintenance(settings: AdvancedSettingsData) {
         if (isProxyMode()) return
         aiRouteJob?.cancel()
@@ -1750,16 +2005,27 @@ class UacVpnService : VpnService() {
         adaptiveLearningJob = null
         networkWatchJob?.cancel()
         networkWatchJob = null
+        if (statsJob?.isActive == true) {
+            runCatching { TrafficStatsStore.update(activeStats(), SystemClock.elapsedRealtime()) }
+        }
         statsJob?.cancel()
         statsJob = null
         stopNotificationTraffic(resetCounters = true)
         latencyJob?.cancel()
         latencyJob = null
+        val exitChange = torExitJob
+        exitChange?.cancel()
         runCatching { torCoordinator.stop() }
+        if (exitChange != null) {
+            withContext(NonCancellable) { withTimeoutOrNull(DISCONNECT_CHECKS_MS) { exitChange.join() } }
+            runCatching { torCoordinator.stop() }
+        }
         runCatching { directCoordinator.stop() }
         runCatching { powCoordinator.stop() }
-        nativeTunEngine.stop()
-        proxyCore.stop()
+        runCatching { nativeTunEngine.stop() }
+            .onFailure { AppLogRepository.warning(LogSource.TUN, "Native TUN stop failed", it) }
+        runCatching { proxyCore.stop() }
+            .onFailure { AppLogRepository.warning(LogSource.XRAY, "Xray stop failed", it) }
         TunPacketFilter.stop()
         activeEdge = null
         activeCandidate = null
@@ -1829,8 +2095,11 @@ class UacVpnService : VpnService() {
             val currentStats = activeStats()
             val stable = if (candidate.settings.connectionMode == CONNECTION_MODE_PROXY) {
                 try {
-                    val http = connectivityProbe.verifyRuntime()
-                    val dns = dnsProbe.verify(candidate.settings)
+                    val checked = candidate.settings.withSessionPort()
+                    val http = connectivityProbe.verifyRuntime(
+                        socksPort = LocalPorts.checked(MciConfig.LOCAL_SOCKS_PORT, checked.socksPort),
+                    )
+                    val dns = dnsProbe.verify(checked)
                     AppLogRepository.debug(
                         LogSource.ADAPTIVE,
                         "Proxy stability gate candidate=${candidate.id} http=${http.success} dns=${dns.success} " +
@@ -1884,8 +2153,15 @@ class UacVpnService : VpnService() {
             var mismatchCount = 0
             var observedIdentity = "${initial.carrierClass}|${initial.networkAsn}|${initial.networkProvider}"
             while (true) {
-                delay(NETWORK_WATCH_INTERVAL_MS)
+                val screenOnSeen = screenOnSignal
+                val screenOn = isScreenInteractive()
+                delayOrScreenOn(
+                    screenOnSeen,
+                    screenOn,
+                    networkWatchWaitMs(screenOn, mismatchCount > 0, NETWORK_WATCH_INTERVAL_MS, NETWORK_WATCH_SCREEN_OFF_MS),
+                )
                 if (token != generation.get() || !resourcesActive) return@launch
+                if (VpnPauseStore.isPaused()) continue
                 val current = fingerprintResolver.captureAdaptive()
                 if (current.isSameUnderlyingNetwork(initial)) {
                     val currentIdentity = "${current.carrierClass}|${current.networkAsn}|${current.networkProvider}"
@@ -1933,24 +2209,21 @@ class UacVpnService : VpnService() {
         val job = serviceScope.launch {
             while (true) {
                 if (token != generation.get() || !resourcesActive) return@launch
+                val screenOnSeen = screenOnSignal
+                val screenOn = isScreenInteractive()
                 TrafficStatsStore.update(activeStats(), SystemClock.elapsedRealtime())
-                delay(statsIntervalMs())
+                delayOrScreenOn(screenOnSeen, screenOn, statsWaitMs(screenOn, STATS_INTERVAL_MS, STATS_INTERVAL_SCREEN_OFF_MS))
             }
         }
         statsJob = job
         job.invokeOnCompletion { if (statsJob === job) statsJob = null }
     }
 
-    private fun statsIntervalMs(): Long =
-        if (
-            (batterySettings.snapshot().slowBackgroundStats ||
-                (activeEngine.isPow && powEngineStore.snapshot().optimizedMode)) &&
-            !isScreenInteractive()
-        ) {
-            STATS_INTERVAL_SCREEN_OFF_MS
-        } else {
-            STATS_INTERVAL_MS
-        }
+    @Volatile private var screenOnSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    private suspend fun delayOrScreenOn(signal: kotlinx.coroutines.CompletableDeferred<Unit>, screenOn: Boolean, ms: Long) {
+        if (screenOn) delay(ms) else withTimeoutOrNull(ms) { signal.await() }
+    }
 
     @Volatile private var lastPrewarmAt = 0L
 
@@ -2019,9 +2292,14 @@ class UacVpnService : VpnService() {
         ).filter { it.second.isNotBlank() }
     }
 
-    /** Screen on after a pause: one light request through Xray so DNS, route and NAT are warm before the user taps. */
     private val screenOnReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+            val waiting = screenOnSignal
+            screenOnSignal = kotlinx.coroutines.CompletableDeferred()
+            waiting.complete(Unit)
+            // The health loop would take up to one slow step to do this.
+            if (resourcesActive && activeEngine.isDirect) runCatching { directCoordinator.setBackgroundIdle(false) }
+            if (resourcesActive && activeEngine.isPow) runCatching { com.uacspoofer.mobile.engine.pow.AetherNative.setIdle(false) }
             maybePrewarm("screen-on")
         }
     }
@@ -2045,31 +2323,60 @@ class UacVpnService : VpnService() {
         getSystemService(PowerManager::class.java)?.isInteractive ?: true
     }.getOrDefault(true)
 
+    private suspend fun coreHasEnded(): Boolean =
+        !activeCoreRunning() && lifecycleMutex.withLock { resourcesActive && !activeCoreRunning() }
+
     private fun startHealthMonitor(token: Long) {
         healthJob?.cancel()
         val job = serviceScope.launch {
             val guard = RuntimeHealthGuard(MciConfig.RUNTIME_HEALTH_MAX_FAILURES)
             var nextDelayMs = POST_CONNECT_HEALTH_DELAY_MS
-            var previousStats = activeStats()
+            val xrayTraffic = XrayTrafficWatch(activeStats(), activeProbeStats())
             val directHealth = DirectHealth()
             while (true) {
-                delay(nextDelayMs)
-                if (token != generation.get() || !resourcesActive) return@launch
+                var left = nextDelayMs
+                var waited = 0L
+                val xrayIdleWait = activeEngine.isXray && nextDelayMs > MciConfig.HEALTH_CHECK_INTERVAL_MS
+                while (left > 0L) {
+                    val step = minOf(left, CORE_WATCH_MS)
+                    delay(step)
+                    left -= step
+                    waited += step
+                    if (token != generation.get() || !resourcesActive) return@launch
+                    if ((activeEngine.isTor || xrayIdleWait) && !activeCoreRunning()) break
+                    if (xrayIdleWait && xrayIdleWaitOver(waited, isScreenInteractive(), MciConfig.HEALTH_CHECK_INTERVAL_MS)) break
+                }
 
                 if (activeEngine.isTor) {
+                    if (VpnPauseStore.isPaused()) {
+                        nextDelayMs = CORE_WATCH_MS
+                        continue
+                    }
                     if (!activeCoreRunning()) {
+                        if (torExitJob != null) {
+                            nextDelayMs = 2_000L
+                            continue
+                        }
                         AppLogRepository.warning(LogSource.TOR, "Tor engine process exited; recovering")
                         scheduleRuntimeRecovery(token, "Tor engine process exited", penalizeCandidate = false)
                         return@launch
                     }
-                    // Light watchdog: one SOCKS stream per minute, screen on only.
+                    if (!torCoordinator.watchdogDue(waited)) {
+                        torCoordinator.networkStep(isScreenInteractive())
+                        nextDelayMs = torCoordinator.watchdogStepMs(CORE_WATCH_MS)
+                        continue
+                    }
                     if (!torCoordinator.watchdogTick(isScreenInteractive())) {
                         if (token != generation.get() || !resourcesActive) return@launch
                         AppLogRepository.warning(LogSource.TOR, "Tor watchdog: no stream gets through; recovering")
                         scheduleRuntimeRecovery(token, "Tor watchdog failed", penalizeCandidate = false)
                         return@launch
                     }
-                    nextDelayMs = TOR_WATCHDOG_INTERVAL_MS
+                    val doubts = torCoordinator.watchdogDoubts && isScreenInteractive()
+                    nextDelayMs = torCoordinator.watchdogAgainIn(
+                        if (doubts) TOR_WATCHDOG_DOUBT_MS else TOR_WATCHDOG_INTERVAL_MS,
+                        CORE_WATCH_MS,
+                    )
                     continue
                 }
                 if (activeEngine.isPow) {
@@ -2088,10 +2395,18 @@ class UacVpnService : VpnService() {
                         scheduleRuntimeRecovery(token, "OpenDirect relay lease expired or changed", penalizeCandidate = false)
                         return@launch
                     }
-                    val background = batterySettings.snapshot().lightDirectChecks && !isScreenInteractive()
+                    val background = !isScreenInteractive()
                     directCoordinator.setBackgroundIdle(background)
                     nextDelayMs = if (background) 15_000L else 10_000L
-                    if (VpnPauseStore.isPaused()) continue
+                    if (directCoordinator.changingExit) {
+                        nextDelayMs = 2_000L
+                        continue
+                    }
+                    if (VpnPauseStore.isPaused()) {
+                        if (!coreHasEnded()) continue
+                        scheduleRuntimeRecovery(token, "Direct core exited during the pause", penalizeCandidate = false)
+                        return@launch
+                    }
                     val network = runCatching { fingerprintResolver.capture() }.getOrNull()
                     val suspended = if (network != null && network.networkHandle >= 0 &&
                         android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
@@ -2111,10 +2426,11 @@ class UacVpnService : VpnService() {
                         continue
                     }
                     if (alive && check == DirectCheck.PASSIVE) continue
-                    val settings = advancedSettingsStore.snapshot()
+                    val settings = advancedSettingsStore.snapshot().withSessionPort()
                     val result = if (alive) directCoordinator.verify(settings, tryLightCheck = check == DirectCheck.LIGHT)
                         else DirectConnectionCoordinator.ProbeResult(false, "Direct component exited")
                     if (token != generation.get() || !resourcesActive) return@launch
+                    if (directCoordinator.changingExit || VpnPauseStore.isPaused()) continue
                     directHealth.checked(SystemClock.elapsedRealtime(), check, result.ok, directCoordinator.foreignTraffic(afterProbe = true))
                     if (result.ok) {
                         guard.recordHealthy()
@@ -2124,16 +2440,30 @@ class UacVpnService : VpnService() {
                     if (guard.recordFailure(coreRunning = alive) == RuntimeHealthAction.RECOVER) {
                         val repaired = lifecycleMutex.withLock {
                             if (token != generation.get() || !resourcesActive) return@launch
-                            try { directCoordinator.repair(settings, isProxyMode(), result)?.ok == true }
-                            catch (cancelled: CancellationException) { throw cancelled }
-                            catch (e: Exception) {
+                            if (VpnPauseStore.isPaused()) return@withLock null
+                            try {
+                                coroutineScope {
+                                    val work = async { directCoordinator.repair(settings, isProxyMode(), result)?.ok == true }
+                                    directRepair = work
+                                    if (VpnPauseStore.isPaused()) work.cancel()
+                                    work.await()
+                                }
+                            } catch (cancelled: CancellationException) {
+                                ensureActive()
+                                null
+                            } catch (e: Exception) {
                                 AppLogRepository.warning(LogSource.XRAY, "Direct layer repair failed", e)
                                 false
+                            } finally {
+                                directRepair = null
                             }
                         }
+                        if (repaired == null) continue
                         if (repaired) {
                             guard.recordHealthy()
+                            runCatching { updateNotification(connected = true) }
                             directHealth.checked(SystemClock.elapsedRealtime(), DirectCheck.FULL, true, directCoordinator.foreignTraffic(afterProbe = true))
+                            if (directCoordinator.exitOnTheWay) changeDirectExit()
                         } else {
                             scheduleRuntimeRecovery(token, result.detail, penalizeCandidate = false)
                             return@launch
@@ -2143,17 +2473,21 @@ class UacVpnService : VpnService() {
                     continue
                 }
 
-                if (!activeCoreRunning()) {
+                if (coreHasEnded()) {
                     AppLogRepository.warning(LogSource.SERVICE, "Active ${activeModeLabel()} core exited; recovering")
-                    scheduleRuntimeRecovery(token, "active ${activeModeLabel()} core exited")
+                    scheduleRuntimeRecovery(token, "active ${activeModeLabel()} core exited", penalizeCandidate = false)
                     return@launch
+                }
+                if (VpnPauseStore.isPaused()) {
+                    nextDelayMs = MciConfig.HEALTH_CHECK_INTERVAL_MS
+                    continue
                 }
 
                 val currentStats = activeStats()
-                val hasUplink = currentStats.hasUplinkGrowthSince(previousStats)
-                val hasDownlink = currentStats.hasDownlinkGrowthSince(previousStats)
+                xrayTraffic.tick(currentStats, activeProbeStats())
+                val hasUplink = xrayTraffic.uplink
+                val hasDownlink = xrayTraffic.downlink
                 if (hasDownlink) {
-                    previousStats = currentStats
                     guard.recordHealthy()
                     runtimeHealthSuccesses.incrementAndGet()
                     nextDelayMs = MciConfig.HEALTH_CHECK_INTERVAL_MS
@@ -2163,33 +2497,31 @@ class UacVpnService : VpnService() {
                     )
                     continue
                 }
-                previousStats = currentStats
 
-                val settings = activeCandidate?.settings ?: advancedSettingsStore.snapshot()
+                val settings = activeCandidate?.settings ?: advancedSettingsStore.snapshot().withSessionPort()
                 val control = try {
-                    val http = connectivityProbe.verifyRuntime()
-                    val dns = dnsProbe.verify(settings)
-                    val tun = if (isProxyMode()) null else tunConnectivityProbe.verifyTunRuntime()
-                    val tunReady = tun == null || tun.success || tun.hasSuccessfulPayload()
-                    val dnsReady = dns.success || (!isProxyMode() && http.success && tunReady)
-                    RuntimeControlGate(
-                        healthy = isRuntimeControlHealthy(isProxyMode(), http, dns, tun),
-                        latencyMs = tun?.latencyMs ?: http.latencyMs,
-                        detail = "http=[${http.detail}] dns=[${dns.detail}] " +
-                            "dnsDegraded=${!dns.success && dnsReady} " +
-                            "tun=[${tun?.detail ?: "proxy-mode"}] tunCounters=${tun?.success ?: true}",
+                    adaptiveProbe.verifyRuntimeControl(
+                        settings = settings,
+                        socksPort = LocalPorts.checked(MciConfig.LOCAL_SOCKS_PORT, settings.socksPort),
+                        proxyMode = isProxyMode(),
+                        failures = guard.consecutiveFailures,
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    RuntimeControlGate(false, null, "${error.javaClass.simpleName}: ${error.message.orEmpty()}")
+                    RuntimeControl(false, null, "${error.javaClass.simpleName}: ${error.message.orEmpty()}")
                 }
+                xrayTraffic.probed(activeProbeStats())
+                // The pause began under this check.
+                if (VpnPauseStore.isPaused()) continue
 
                 if (control.healthy) {
                     guard.recordHealthy()
                     runtimeHealthSuccesses.incrementAndGet()
                     ConnectionMetricsStore.updateLatency(control.latencyMs)
-                    nextDelayMs = MciConfig.HEALTH_CHECK_INTERVAL_MS
+                    nextDelayMs = xrayNextCheckMs(
+                        isScreenInteractive(), hasUplink, MciConfig.HEALTH_CHECK_INTERVAL_MS, XRAY_IDLE_HEALTH_INTERVAL_MS,
+                    )
                     AppLogRepository.debug(
                         LogSource.SERVICE,
                         "Runtime control gate passed uplinkOnly=$hasUplink ${control.detail}",
@@ -2236,14 +2568,19 @@ class UacVpnService : VpnService() {
         if (destroyed || disconnectGate.isStopping()) return
         val recoveryToken = failedToken + 1L
         if (!generation.compareAndSet(failedToken, recoveryToken)) return
+        EngineLadderStore.clear()
+        endPause()
         val pendingConnect = if (replacePendingConnect) connectJob else null
         pendingConnect?.cancel()
+        val pendingExit = directExitJob
+        pendingExit?.cancel()
 
         val failedEdge = activeEdge
         val failedCandidate = activeCandidate
         val failedFingerprint = activeFingerprint
         val failedSignature = activeSignature
         val profile = profileStore.activeProfile() ?: profileStore.selectedProfile()
+        val selectedAtFailure = profileStore.selectedProfile().id
         if (activeEngine.isXray) {
             com.uacspoofer.mobile.auto.XrayLiveFlow.fail(com.uacspoofer.mobile.auto.XrayFlowStageId.HEALTH, reason)
             com.uacspoofer.mobile.auto.XrayLiveFlow.branch("پایش سلامت", reason, "اتصال دوباره / کانفیگ بعدی")
@@ -2262,21 +2599,33 @@ class UacVpnService : VpnService() {
             "Self-healing connection${failedEdge?.let { " from ${it.role}" }.orEmpty()}: $reason",
         )
 
+        connectKind = PendingConnect.RECOVERY
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
             try {
                 pendingConnect?.join()
+                pendingExit?.join()
                 lifecycleMutex.withLock {
-                    if (recoveryToken != generation.get()) return@withLock
+                    if (recoveryToken != generation.get()) return@launch
+                    endPause()
                     cleanupRoute(holdVpn = true)
                     resourcesActive = false
                     delay(MciConfig.RUNTIME_RECOVERY_BACKOFF_MS)
-                    if (recoveryToken != generation.get()) throw CancellationException("stale recovery generation")
-                    val settings = advancedSettingsStore.snapshot()
-                    when {
-                        activeEngine.isTor -> connectTorEngine(recoveryToken, settings)
-                        activeEngine.isPow -> connectPowEngine(recoveryToken, settings)
-                        activeEngine.isDirect -> connectDirectEngine(recoveryToken, settings)
-                        else -> connectXray(recoveryToken, settings, profile, recovering = true)
+                }
+                reconnectLoop.bringBack(isFinal = { it is TunBackendStartException || it is LocalPortBusyException }) {
+                    lifecycleMutex.withLock {
+                        if (recoveryToken != generation.get()) throw CancellationException("stale recovery generation")
+                        cleanupRoute(holdVpn = true)
+                        resourcesActive = false
+                        try {
+                            connectEngine(recoveryToken, advancedSettingsStore.snapshot(), recovering = true, blameServer = penalizeCandidate) {
+                                profileStore.selectedProfile().takeIf { it.id != selectedAtFailure } ?: profile
+                            }
+                        } catch (miss: Exception) {
+                            if (miss is CancellationException && miss !is TimeoutCancellationException) throw miss
+                            coroutineContext.ensureActive()
+                            cleanupRoute(holdVpn = true)
+                            throw miss
+                        }
                     }
                 }
             } catch (_: CancellationException) {
@@ -2284,9 +2633,13 @@ class UacVpnService : VpnService() {
             } catch (error: Exception) {
                 Log.e(TAG, "runtime recovery failed", error)
                 AppLogRepository.error(LogSource.SERVICE, "Runtime recovery failed", error)
+                val status = ConnectRetry.statusMessage(error, noNetwork = deviceHasNoNetwork())
                 lifecycleMutex.withLock {
-                    if (recoveryToken == generation.get() && activeEngine.isDirect) {
-                        DirectStatusStore.update(DirectPhase.FAILED, 0, error.message.orEmpty())
+                    if (recoveryToken == generation.get()) when {
+                        activeEngine.isDirect -> DirectStatusStore.update(DirectPhase.FAILED, 0, status)
+                        activeEngine.isTor -> TorStatusStore.update(TorPhase.FAILED, 0, status)
+                        activeEngine.isPow -> PowStatusStore.update(PowPhase.FAILED, 0, status)
+                        else -> XrayFailureStore.set(status)
                     }
                     failClosedLocked(recoveryToken)
                 }
@@ -2297,13 +2650,101 @@ class UacVpnService : VpnService() {
         job.start()
     }
 
+    private fun hasVpnConsent(): Boolean =
+        advancedSettingsStore.snapshot().connectionMode == CONNECTION_MODE_PROXY ||
+            runCatching { VpnService.prepare(this) == null }.getOrDefault(false)
+
+    private fun deviceHasNoNetwork(): Boolean =
+        runCatching { fingerprintResolver.capture() }.getOrNull()?.let { it.networkHandle < 0L } == true
+
+    private fun returnFromFailedSwitch(token: Long, previous: ProxyProfile?, failed: ProxyProfile) {
+        val backTo = ConnectRetry.profileAfterFailedSwitch(previous?.id, failed.id, profileStore.selectedProfile().id) { id ->
+            profileStore.snapshot().allProfiles.any { it.id == id }
+        }
+        val selectedAgain = backTo != null && runCatching { profileStore.select(backTo) }.isSuccess
+        AppLogRepository.warning(
+            LogSource.SERVICE,
+            "Profile switch to ${failed.name} did not connect; " +
+                if (selectedAgain) "going back to ${previous?.name}" else "trying the selected profile until it connects",
+        )
+        if (selectedAgain) {
+            serviceScope.launch(Dispatchers.Main) {
+                runCatching {
+                    val persian = com.uacspoofer.mobile.ui.LanguageStore.get(this@UacVpnService).snapshot() ==
+                        com.uacspoofer.mobile.ui.DrawerLanguage.PERSIAN
+                    val text = com.uacspoofer.mobile.ui.ConnectFailureCopy.text(
+                        persian, com.uacspoofer.mobile.ui.ConnectFailureCopy.NEW_CONFIG,
+                    )
+                    android.widget.Toast.makeText(this@UacVpnService, text, android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        scheduleRuntimeRecovery(token, "The new config did not connect", penalizeCandidate = false)
+    }
+
+    private val connectRestartPacer = RestartPacer()
+    @Volatile private var connectRestartJob: Job? = null
+
+    private fun restartPendingConnect() {
+        if (connectJob?.isActive != true || disconnectGate.isStopping()) return
+        if (connectRestartJob?.isActive == true) return
+        val pauseMs = connectRestartPacer.nextPauseMs(SystemClock.elapsedRealtime())
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            delay(pauseMs)
+            restartConnectNow()
+        }
+        connectRestartJob = job
+        job.start()
+    }
+
+    @Volatile private var connectKind = PendingConnect.RECOVERY
+    @Volatile private var switchPrevious: ProxyProfile? = null
+
+    private suspend fun restartConnectNow() {
+        if (destroyed || disconnectGate.isStopping()) return
+        if (ConnectionStateStore.state.value != ConnectionState.CONNECTING) return
+        val pending = connectJob?.takeIf { it.isActive } ?: return
+        val kind = connectKind
+        val previous = switchPrevious
+        val token = generation.get()
+        val reason = "network adapter or address changed while connecting"
+        if (ConnectRetry.restartsWithoutEnd(kind)) {
+            scheduleRuntimeRecovery(token, reason, penalizeCandidate = false, replacePendingConnect = true)
+            return
+        }
+        AppLogRepository.warning(LogSource.SERVICE, "Starting the connect again: $reason")
+        pending.cancel()
+        pending.join()
+        lifecycleMutex.withLock {
+            if (token != generation.get()) return
+            cleanupRoute(holdVpn = true)
+            resourcesActive = false
+        }
+        // Something else has restarted or ended it meanwhile.
+        if (destroyed || token != generation.get() || disconnectGate.isStopping()) return
+        if (ConnectionStateStore.state.value != ConnectionState.CONNECTING) return
+        if (kind == PendingConnect.SWITCH) startSwitchJob(token, previous, emptyList()) else requestConnect()
+    }
+
+    private fun requestNetworkRecovery() {
+        if (ConnectionStateStore.state.value == ConnectionState.CONNECTING) {
+            restartPendingConnect()
+            return
+        }
+        if (!resourcesActive || ConnectionStateStore.state.value != ConnectionState.CONNECTED) return
+        if (activeEngine.isPow) {
+            if (!powCoordinator.isRetuning()) powCoordinator.notifyPathLost("network address changed")
+            return
+        }
+        scheduleRuntimeRecovery(generation.get(), "network adapter or address changed", penalizeCandidate = false)
+    }
+
     private fun shouldHoldKillSwitch(): Boolean =
         NetworkGuardPolicy.holdOnFailure(networkGuardStore.snapshot().killSwitch, isProxyMode())
 
     private fun adoptEstablishedTun(pfd: ParcelFileDescriptor?): ParcelFileDescriptor? {
         if (pfd == null) return null
-        val previous = killSwitchFd
-        killSwitchFd = null
+        val previous = killSwitchFd.getAndSet(null)
         if (previous != null && previous !== pfd && previous.fd != pfd.fd) {
             runCatching { previous.close() }
         }
@@ -2324,10 +2765,13 @@ class UacVpnService : VpnService() {
                 .allowFamily(OsConstants.AF_INET)
                 .addDisallowedApplication(packageName)
             val next = builder.establish() ?: return@runCatching false
-            val previous = killSwitchFd
-            killSwitchFd = next
+            val previous = killSwitchFd.getAndSet(next)
             if (previous != null && previous !== next && previous.fd != next.fd) {
                 runCatching { previous.close() }
+            }
+            if (!shouldHoldKillSwitch()) {
+                closeKillSwitchTun()
+                return@runCatching false
             }
             AppLogRepository.warning(LogSource.TUN, "Kill switch is holding the VPN interface")
             true
@@ -2338,8 +2782,7 @@ class UacVpnService : VpnService() {
     }
 
     private fun closeKillSwitchTun() {
-        val held = killSwitchFd
-        killSwitchFd = null
+        val held = killSwitchFd.getAndSet(null)
         runCatching { held?.close() }
     }
 
@@ -2349,28 +2792,35 @@ class UacVpnService : VpnService() {
         resourcesActive = false
         if (token != generation.get()) return
         ConnectionStateStore.markError()
+        EngineLadderStore.clear()
         if (activeEngine.isXray) com.uacspoofer.mobile.auto.XrayLiveFlow.failRunning("اتصال ناموفق بود")
-        val held = shouldHoldKillSwitch() && killSwitchFd != null
+        val held = shouldHoldKillSwitch() && killSwitchFd.get() != null
         if (held) {
             NetworkGuardStore.setBlocking(true)
             runCatching { updateKillSwitchNotification() }
             maybeScheduleAutoReconnect()
         } else {
-            runCatching { updateFailureNotification() }
             stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { updateFailureNotification() }
             stopSelf()
         }
     }
+
+    @Volatile private var autoReconnectFailingSinceMs = 0L
 
     private fun maybeScheduleAutoReconnect() {
         autoReconnectJob?.cancel()
         if (!networkGuardStore.snapshot().autoConnect) return
         if (NetworkGuardStore.userStoppedThisProcess) return
-        if (autoReconnectAttempts >= 8) return
-        val delayMs = (3_000L * (1L shl autoReconnectAttempts.coerceAtMost(4))).coerceAtMost(60_000L)
+        val now = SystemClock.elapsedRealtime()
+        if (autoReconnectAttempts == 0) autoReconnectFailingSinceMs = now
+        val screenOnSeen = screenOnSignal
+        val screenOn = isScreenInteractive()
+        val usualMs = ConnectRetry.autoReconnectPauseMs(autoReconnectAttempts)
+        val delayMs = ConnectRetry.screenOffPauseMs(usualMs, now - autoReconnectFailingSinceMs, screenOn)
         autoReconnectAttempts += 1
         val job = serviceScope.launch {
-            delay(delayMs)
+            if (delayMs > usualMs) delayOrScreenOn(screenOnSeen, screenOn, delayMs) else delay(delayMs)
             if (resourcesActive || connectJob?.isActive == true) return@launch
             if (!networkGuardStore.snapshot().autoConnect) return@launch
             if (NetworkGuardStore.userStoppedThisProcess) return@launch
@@ -2386,6 +2836,18 @@ class UacVpnService : VpnService() {
         autoReconnectAttempts = 0
         autoReconnectJob?.cancel()
         startLanShare()
+        if (!activeEngine.isTor) {
+            val token = generation.get()
+            serviceScope.launch {
+                delay(BRIDGE_REFRESH_DELAY_MS)
+                if (token != generation.get() || !resourcesActive || VpnPauseStore.isPaused()) return@launch
+                runCatching {
+                    com.uacspoofer.mobile.engine.tor.TorBridgeRefresh.throughEngine(torEngineStore, lanShareUpstreamPort()) {
+                        token == generation.get() && resourcesActive
+                    }
+                }.onFailure { AppLogRepository.debug(LogSource.TOR, "New bridges did not come: ${it.message}") }
+            }
+        }
     }
 
     private fun lanShareUpstreamPort(): Int = when {
@@ -2393,7 +2855,7 @@ class UacVpnService : VpnService() {
         activeEngine.isDirect -> directCoordinator.socksPort()
         activeEngine.isTor -> torCoordinator.publicSocksPort().takeIf { it > 0 }
             ?: torEngineStore.snapshot().socksPort
-        else -> advancedSettingsStore.snapshot().socksPort
+        else -> LocalPorts.of(advancedSettingsStore.snapshot().socksPort)
     }
 
     private fun startLanShare() {
@@ -2419,6 +2881,7 @@ class UacVpnService : VpnService() {
     private fun applyNetworkGuard() {
         TunPacketFilter.applyFlags(networkGuardStore.snapshot())
         serviceScope.launch {
+            if (!networkGuardStore.snapshot().killSwitch) closeKillSwitchTun()
             lifecycleMutex.withLock {
                 if (resourcesActive) {
                     startLanShare()
@@ -2431,7 +2894,6 @@ class UacVpnService : VpnService() {
                     NetworkGuardStore.blocking.value &&
                     !networkGuardStore.snapshot().killSwitch
                 ) {
-                    closeKillSwitchTun()
                     NetworkGuardStore.setBlocking(false)
                     ConnectionStateStore.markDisconnected()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -2494,13 +2956,6 @@ class UacVpnService : VpnService() {
     private fun trafficSnapshot(connected: Boolean): NotificationTraffic? =
         if (connected) notificationTrafficMeter.last else null
 
-    /**
-     * Refreshes the ongoing notification with traffic totals and speeds about once a
-     * second while connected and not paused. Uses the engine's tunnel counters
-     * ([activeStats]); falls back to the app's own TrafficStats counters when the
-     * engine reports none (proxy mode). Skips work while the screen is off. Runs on
-     * [serviceScope] (no Handler), and stops on pause, disconnect, failure or destroy.
-     */
     private fun startNotificationTraffic() {
         synchronized(notificationTrafficLock) {
             val token = generation.get()
@@ -2512,6 +2967,7 @@ class UacVpnService : VpnService() {
             val job = serviceScope.launch {
                 while (true) {
                     if (token != generation.get() || !resourcesActive || !notificationTrafficLive) return@launch
+                    val screenOnSeen = screenOnSignal
                     val interactive = isScreenInteractive()
                     if (
                         ConnectionStateStore.state.value == ConnectionState.CONNECTED &&
@@ -2534,12 +2990,16 @@ class UacVpnService : VpnService() {
                             }
                         }
                     }
-                    delay(
-                        when {
-                            !batterySettings.snapshot().slowNotification -> NOTIFICATION_TRAFFIC_INTERVAL_MS
-                            interactive -> BATTERY_NOTIFICATION_INTERVAL_MS
-                            else -> STATS_INTERVAL_SCREEN_OFF_MS
-                        },
+                    delayOrScreenOn(
+                        screenOnSeen,
+                        interactive,
+                        notificationWaitMs(
+                            interactive,
+                            batterySettings.snapshot().slowNotification,
+                            NOTIFICATION_TRAFFIC_INTERVAL_MS,
+                            BATTERY_NOTIFICATION_INTERVAL_MS,
+                            STATS_INTERVAL_SCREEN_OFF_MS,
+                        ),
                     )
                 }
             }
@@ -2573,10 +3033,30 @@ class UacVpnService : VpnService() {
 
     private fun updateFailureNotification() {
         stopNotificationTraffic()
-        getSystemService(NotificationManager::class.java).notify(
-            NOTIFICATION_ID,
-            buildNotification(R.string.vpn_failed_notification),
+        getSystemService(NotificationManager::class.java).notify(FAILURE_NOTIFICATION_ID, buildFailureNotification())
+    }
+
+    private fun buildFailureNotification(): Notification {
+        val openApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val persian = LanguageStore.get(this).snapshot() == DrawerLanguage.PERSIAN
+        val copy = if (persian) persianNotificationResources else englishNotificationResources
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_uac)
+            .setContentTitle(copy.getString(R.string.vpn_failed_notification))
+            .setContentIntent(openApp)
+            .setColor(ContextCompat.getColor(this, R.color.notification_accent))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .build()
     }
 
     private fun buildNotification(textRes: Int, traffic: NotificationTraffic? = null): Notification {
@@ -2617,6 +3097,9 @@ class UacVpnService : VpnService() {
             val label = GpsSpoofTarget.displayName(metadata.countryCode, persian).ifBlank { metadata.countryName }
             VpnNotificationCountry(label, CountryFlagResources.drawableFor(metadata.countryCode))
         }
+        val connectedAt = ConnectionStateStore.connectedSince.value?.let {
+            ConnectedSession.startedAt(it, SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        }
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_uac)
             .setVpnContent(this, message, country, traffic, showRates = engineStatus)
@@ -2628,7 +3111,9 @@ class UacVpnService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setShowWhen(false)
+            .setShowWhen(connectedAt != null)
+            .setUsesChronometer(connectedAt != null)
+            .apply { if (connectedAt != null) setWhen(connectedAt) }
             .addAction(
                 R.drawable.ic_notification_disconnect,
                 copy.getString(R.string.notification_disconnect),
@@ -2660,7 +3145,6 @@ class UacVpnService : VpnService() {
     private fun notificationResourcesFor(locale: Locale) =
         createConfigurationContext(Configuration(resources.configuration).apply { setLocale(locale) }).resources
 
-    /** Country shown beside the connected title. Exit IP wins once the lookup matches this session. */
     private fun connectedCountryFor(textRes: Int): CountryMetadata? {
         if (textRes != R.string.vpn_connected_notification && textRes != R.string.proxy_connected_notification) {
             return null
@@ -2682,10 +3166,11 @@ class UacVpnService : VpnService() {
             if (fromExit != null) return fromExit
         }
         val raw = when {
+            // The chosen country only while it is in use.
             engine.isPow -> PowStatusStore.status.value.exitRegion.ifBlank {
-                powEngineStore.snapshot().exitCountryCode
+                if (PowLiveExit.warpOnly) "" else powEngineStore.snapshot().exitCountryCode
             }
-            engine.isTor -> torEngineStore.snapshot().exitCountryCode
+            engine.isTor -> if (TorStatusStore.exitFallback.value.isEmpty()) torEngineStore.snapshot().exitCountryCode else ""
             engine.isDirect -> ""
             else -> profileStore.selectedProfile().country.countryCode
         }
@@ -2713,7 +3198,6 @@ class UacVpnService : VpnService() {
 
     fun protectSocket(fd: Int): Boolean = protectOutbound(fd)
 
-    /** Gated VpnService.protect — when socket protect is OFF, returns true without calling protect. */
     fun protectOutbound(fd: Int): Boolean {
         if (!SocketProtectGate.isEnabled(this)) return true
         return protect(fd)
@@ -2731,6 +3215,8 @@ class UacVpnService : VpnService() {
     companion object {
         private val routeLifecycle = VpnRouteLifecycle(CoroutineScope(SupervisorJob() + Dispatchers.IO))
         private const val DISCONNECT_DRAIN_WARNING_MS = 5_000L
+        private const val DISCONNECT_CHECKS_MS = 2_000L
+        private const val LADDER_STEP_MS = 100L
         const val ACTION_CONNECT = "com.uacspoofer.mobile.CONNECT"
         const val ACTION_DISCONNECT = "com.uacspoofer.mobile.DISCONNECT"
         const val ACTION_PAUSE_TOGGLE = "com.uacspoofer.mobile.PAUSE_TOGGLE"
@@ -2741,18 +3227,18 @@ class UacVpnService : VpnService() {
         const val ACTION_APPLY_DIRECT_EXIT = "com.uacspoofer.mobile.APPLY_DIRECT_EXIT"
         const val ACTION_APPLY_NETWORK_GUARD = "com.uacspoofer.mobile.APPLY_NETWORK_GUARD"
         const val ACTION_APPLY_DIRECT_WHITELIST = "com.uacspoofer.mobile.APPLY_DIRECT_WHITELIST"
+        const val ACTION_NETWORK_REPLACED = "com.uacspoofer.mobile.NETWORK_REPLACED"
         const val ACTION_ROUTE_MTU_PROBE = "com.uacspoofer.mobile.ROUTE_MTU_PROBE"
         const val ACTION_CANCEL_ROUTE_MTU_PROBE = "com.uacspoofer.mobile.CANCEL_ROUTE_MTU_PROBE"
         const val ACTION_REFRESH_LATENCY = "com.uacspoofer.mobile.REFRESH_LATENCY"
         const val EXTRA_ROUTE_PROBE_ID = "route_probe_id"
 
         private const val TAG = "UAC-SNI"
-        /** Auto failover: cached configs tried before re-bootstrapping. */
         private const val AUTO_FAILOVER_TRIES = 3
-        /** Lets the first page loads finish before the background speed sample starts. */
         private const val AUTO_SPEED_DELAY_MS = 20_000L
         private const val NOTIFICATION_CHANNEL = "uac_mci_vpn"
         private const val NOTIFICATION_ID = 1001
+        private const val FAILURE_NOTIFICATION_ID = 1011
         private const val NOTIFICATION_DISCONNECT_REQUEST = 1002
         private const val NOTIFICATION_PAUSE_REQUEST = 1004
         private const val NOTIFICATION_CLOSE_REQUEST = 1003
@@ -2763,10 +3249,15 @@ class UacVpnService : VpnService() {
         private const val ADAPTIVE_STABILITY_WINDOW_MS = 60_000L
         private const val ADAPTIVE_PROBE_WARMUP_MS = 800L
         private const val TOR_WATCHDOG_INTERVAL_MS = 60_000L
+        private const val CORE_WATCH_MS = 10_000L
+        private const val TOR_WATCHDOG_DOUBT_MS = 15_000L
         private const val POST_CONNECT_HEALTH_DELAY_MS = 8_000L
         private const val PREWARM_MIN_GAP_MS = 60_000L
         private const val PREWARM_TIMEOUT_MS = 4_000
         private const val NETWORK_WATCH_INTERVAL_MS = 3_000L
+        private const val NETWORK_WATCH_SCREEN_OFF_MS = 15_000L
+        private const val XRAY_IDLE_HEALTH_INTERVAL_MS = 120_000L
+        private const val BRIDGE_REFRESH_DELAY_MS = 60_000L
         private const val NETWORK_CHANGE_CONFIRMATIONS = 2
         private const val AI_ROUTE_SETTLE_MS = 2_500L
         private const val ROUTE_MTU_PROBE_WARMUP_MS = 300L
@@ -2777,8 +3268,3 @@ class UacVpnService : VpnService() {
     }
 }
 
-private data class RuntimeControlGate(
-    val healthy: Boolean,
-    val latencyMs: Long?,
-    val detail: String,
-)

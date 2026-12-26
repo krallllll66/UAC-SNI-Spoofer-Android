@@ -83,7 +83,6 @@ impl CarrierStartupTrace {
     }
 
     pub fn advance(&self, stage: CarrierStartupStage) {
-        // Both TLS variants can run at once. A later poll must never move the trace backwards.
         self.stage.fetch_max(stage as u8, Ordering::Relaxed);
         #[cfg(feature = "pow-diagnostics")]
         if let Some(timing) = &self.diagnostic {
@@ -127,12 +126,6 @@ fn advance_startup(trace: Option<&CarrierStartupTrace>, stage: CarrierStartupSta
         trace.advance(stage);
     }
 }
-
-// ---- TLS ClientHello fingerprint for MASQUE over HTTP/2 -----------------
-//
-// App setting. `Default` is the hello this core always sent and runs the
-// exact old code path in `build_tls`. The other profiles only change the
-// ClientHello shape; every one keeps ALPN h2 and the MASQUE client cert.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -187,7 +180,6 @@ const RANDOM_FINGERPRINTS: [TlsFingerprint; 4] = [
     TlsFingerprint::Android,
 ];
 static TLS_FINGERPRINT: AtomicU8 = AtomicU8::new(0);
-/// Profile named in the last fingerprint log line (255 = none yet).
 static TLS_FINGERPRINT_LOGGED: AtomicU8 = AtomicU8::new(255);
 
 pub fn set_tls_fingerprint(raw: &str) {
@@ -209,8 +201,6 @@ fn pick_fingerprint(setting: TlsFingerprint) -> TlsFingerprint {
     }
 }
 
-/// One line per dial session: logged when the profile changes, and on every
-/// pick when the setting is random.
 fn note_fingerprint(setting: TlsFingerprint, used: TlsFingerprint, detail: &str) {
     let random = setting == TlsFingerprint::Random;
     let previous = TLS_FINGERPRINT_LOGGED.swap(used as u8, Ordering::AcqRel);
@@ -240,7 +230,6 @@ const SAFARI_CIPHERS: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-G
 ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:\
 ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES256-SHA:\
 ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA";
-/// OkHttp MODERN_TLS order (Conscrypt / BoringSSL on Android).
 const ANDROID_CIPHERS: &str = CHROME_CIPHERS;
 
 use boring::ssl::SslSignatureAlgorithm as Sig;
@@ -284,8 +273,6 @@ fn tls_err(error: boring::error::ErrorStack) -> AetherError {
     AetherError::Tls(error.to_string())
 }
 
-/// First group list this BoringSSL accepts (PQ lists are refused when the
-/// build has no ML-KEM).
 fn set_first_groups(
     builder: &mut boring::ssl::SslContextBuilder,
     lists: &[&'static str],
@@ -300,7 +287,6 @@ fn set_first_groups(
     Err(AetherError::Tls(format!("no TLS group list accepted: {last}")))
 }
 
-/// Non-default ClientHello profiles. Returns a short note for the log line.
 fn apply_fingerprint(
     builder: &mut boring::ssl::SslContextBuilder,
     profile: TlsFingerprint,
@@ -354,17 +340,12 @@ fn apply_fingerprint(
     }
 }
 
-// HTTP/2 flow-control windows for the single CONNECT-IP stream. The h2 crate
-// defaults to 65,535 bytes for both the stream and the connection, which caps
-// the whole tunnel's download at ~64 KB per round trip (~5 Mbps at 100 ms).
 const H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 const H2_MAX_SEND_BUFFER: usize = 1024 * 1024;
 
-// Smaller windows when the app turns "large HTTP/2 windows" off (less memory).
 const H2_STREAM_WINDOW_SMALL: u32 = 1024 * 1024;
 const H2_CONNECTION_WINDOW_SMALL: u32 = 4 * 1024 * 1024;
-/// SO_SNDBUF / SO_RCVBUF asked for on the outer TCP socket when socket tuning is on.
 const H2_SOCKET_BUFFER: u32 = 1024 * 1024;
 
 fn env_flag(key: &str, default: bool) -> bool {
@@ -374,18 +355,14 @@ fn env_flag(key: &str, default: bool) -> bool {
     }
 }
 
-/// `AETHER_MASQUE_H2_LARGE_WINDOWS` (default on): 16 MB connection / 8 MB stream.
 pub(crate) fn large_windows() -> bool {
     env_flag("AETHER_MASQUE_H2_LARGE_WINDOWS", true)
 }
 
-/// `AETHER_MASQUE_H2_SOCKET_TUNING` (default on): TCP_NODELAY + 1 MB socket buffers.
 pub(crate) fn socket_tuning() -> bool {
     env_flag("AETHER_MASQUE_H2_SOCKET_TUNING", true)
 }
 
-/// `AETHER_MASQUE_H2_SPEED_PICK` (default on): race the top saved clean
-/// addresses and keep the quickest instead of the first that answers.
 pub(crate) fn speed_pick() -> bool {
     env_flag("AETHER_MASQUE_H2_SPEED_PICK", true)
 }
@@ -466,8 +443,9 @@ pub async fn connect_tcp(peer: SocketAddr) -> Result<TcpStream> {
     }
     .map_err(AetherError::Io)?;
     crate::platform::protect_socket(&socket).map_err(AetherError::Io)?;
+    #[cfg(windows)]
+    crate::underlay::bind(&socket, peer.ip())?;
     if socket_tuning() {
-        // Best effort: the kernel may clamp these; failure is not fatal.
         let _ = socket.set_send_buffer_size(H2_SOCKET_BUFFER);
         let _ = socket.set_recv_buffer_size(H2_SOCKET_BUFFER);
         let _ = socket.set_nodelay(true);
@@ -527,18 +505,6 @@ pub fn enable_fallback() {
     H2_FALLBACK.store(true, Ordering::Release);
 }
 
-/// Undo [enable_fallback], leaving an explicit user choice alone.
-///
-/// The fallback used to be a one-way door: once an HTTP/3 scan came up empty the
-/// flag stayed set for the life of the process, so every later reconnect went
-/// straight to HTTP/2 and never asked UDP again. On a carrier that drops UDP/443
-/// but leaves other UDP ports open that is the difference between connecting and
-/// never connecting — the field log from Irancell showed nine minutes of HTTP/2
-/// scanning after a single failed HTTP/3 pass, while plain WireGuard on the same
-/// network worked immediately.
-///
-/// `H2_PREFERRED` is deliberately untouched: that is the user pinning HTTP/2 in
-/// settings, not a fallback we chose for them.
 pub fn clear_fallback() {
     H2_FALLBACK.store(false, Ordering::Release);
 }
@@ -579,8 +545,6 @@ fn validation_timeout() -> Duration {
 }
 
 const DATA_PROBE_REQUIRED_SUCCESSES: u32 = 2;
-/// The scan check (verify_h2) re-sends its DNS probe this often while no answer
-/// came, so one lost probe does not hold a gateway for the whole verify timeout.
 const DATA_PROBE_RESEND: Duration = Duration::from_millis(700);
 
 fn build_tls(cfg: &H2TunnelConfig, web_pki: bool) -> Result<boring::ssl::ConnectConfiguration> {
@@ -597,9 +561,7 @@ fn build_tls(cfg: &H2TunnelConfig, web_pki: bool) -> Result<boring::ssl::Connect
         .map_err(|e| AetherError::Tls(e.to_string()))?;
 
     let fingerprint_detail = if profile == TlsFingerprint::Default {
-        // Unchanged default hello (the one this core always sent).
         builder.set_grease_enabled(true);
-        // Chrome's TLS 1.2 selection, the fingerprint PattNG sends on MASQUE.
         builder
             .set_cipher_list("ALL:!aPSK:!ECDSA+SHA1:!3DES")
             .map_err(|e| AetherError::Tls(e.to_string()))?;
@@ -652,10 +614,6 @@ fn build_tls(cfg: &H2TunnelConfig, web_pki: bool) -> Result<boring::ssl::Connect
     Ok(config)
 }
 
-/// PattNG's HTTP/2 carrier: a plain CONNECT to `authority:443` with
-/// `cf-connect-proto`, not an extended CONNECT. Extended CONNECT (`:protocol`)
-/// is what the public edge answers 400 to. The h2 crate omits `:scheme` and
-/// `:path` for this shape, which is what that carrier sends.
 fn authority_host(cfg: &H2TunnelConfig) -> String {
     let host = cfg.authority.trim();
     if host.contains(':') {
@@ -702,18 +660,11 @@ fn build_connect_request_shape(cfg: &H2TunnelConfig, extended: bool) -> Result<h
     Ok(request)
 }
 
-/// Test-only accessor for [`build_connect_request`].
-///
-/// The header shape is the entire fix for the `status 400` failures, so it is
-/// asserted from `main.rs`'s test module rather than left uncovered.
 #[doc(hidden)]
 pub fn connect_request_for_test(cfg: &H2TunnelConfig) -> Result<http::Request<()>> {
     build_connect_request(cfg)
 }
 
-/// Irancell completes a fragmented ClientHello and rejects ECH. MCI completes a
-/// whole ClientHello for www.cloudflare.com and drops the fragmented one. Race
-/// both, and do not require ECH.
 async fn connect_tls(
     cfg: &H2TunnelConfig,
     trace: Option<&CarrierStartupTrace>,
@@ -722,7 +673,8 @@ async fn connect_tls(
     if trace.is_some_and(|trace| trace.diagnostic.is_some()) {
         return connect_tls_once(cfg, FragmentConfig::disabled(), trace).await;
     }
-    let fragmented = FragmentConfig::from_env();
+    let shaped = crate::shaping::next();
+    let fragmented = shaped.as_ref().map_or_else(FragmentConfig::from_env, |pick| pick.config);
     if !fragmented.enabled {
         return connect_tls_once(cfg, FragmentConfig::disabled(), trace).await;
     }
@@ -740,11 +692,23 @@ async fn connect_tls(
                 Err(error) => plain_err = Some(error),
             },
             result = &mut split, if split_err.is_none() => match result {
-                Ok(tls) => return Ok(tls),
+                Ok(tls) => {
+                    let Some(pick) = &shaped else { return Ok(tls) };
+                    if plain_err.is_none() {
+                        if let Ok(Ok(whole)) = tokio::time::timeout(crate::shaping::WHOLE_HELLO_GRACE, &mut plain).await {
+                            return Ok(whole);
+                        }
+                    }
+                    crate::shaping::won(pick.index);
+                    return Ok(tls);
+                }
                 Err(error) => split_err = Some(error),
             },
             else => break,
         }
+    }
+    if let Some(pick) = &shaped {
+        crate::shaping::lost(pick.index);
     }
     Err(plain_err.or(split_err).unwrap_or_else(|| {
         AetherError::Tls("h2 tls handshake: no attempt".into())
@@ -813,20 +777,25 @@ async fn response_snippet(response: &mut http::Response<h2::RecvStream>) -> Stri
 }
 
 pub async fn verify_h2(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Duration> {
-    verify_h2_shape(cfg, timeout, false).await
+    verify_h2_shape(cfg, timeout, false, data_check_enabled()).await
 }
 
 pub async fn verify_h2_extended(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Duration> {
-    verify_h2_shape(cfg, timeout, true).await
+    verify_h2_shape(cfg, timeout, true, data_check_enabled()).await
+}
+
+#[cfg(feature = "pow")]
+pub(crate) async fn verify_h2_data(cfg: &H2TunnelConfig, timeout: Duration) -> Result<Duration> {
+    verify_h2_shape(cfg, timeout, false, true).await
 }
 
 async fn verify_h2_shape(
     cfg: &H2TunnelConfig,
     timeout: Duration,
     extended: bool,
+    data_check: bool,
 ) -> Result<Duration> {
     let start = Instant::now();
-    let data_check = data_check_enabled();
 
     let attempt = async {
         let tls = connect_tls(cfg, None).await?;
@@ -959,7 +928,7 @@ pub(crate) async fn run_with_readiness(
 ) -> Result<()> {
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
-    let data_check = data_check_enabled();
+    let data_check = !crate::wireguard::DIRECT_CORE && data_check_enabled();
     let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
@@ -1038,11 +1007,11 @@ pub(crate) async fn run_with_readiness(
     if cfg!(feature = "pow") && response.headers().get("capsule-protocol").is_some_and(|v| v.as_bytes() == b"?0") {
         return Err(AetherError::Masque("edge rejected Capsule protocol".into()));
     }
-    advance_startup(trace, CarrierStartupStage::MasqueDataValidation);
     let recv_body = response.into_body();
 
     let mut validate_deadline: Option<Instant> = None;
     if data_check {
+        advance_startup(trace, CarrierStartupStage::MasqueDataValidation);
         let framed = masque::encode_datagram_capsule(&probe_packet);
         if let Err(e) = send_capsule(&mut send_stream, Bytes::from(framed)).await {
             log::debug!("[h2] initial data-plane probe: {e}");
@@ -1070,12 +1039,9 @@ pub(crate) async fn run_with_readiness(
     let mut keepalive_interval = tokio::time::interval_at(first_ping, keepalive_period);
     keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut awaiting_pong = false;
-    let mut pong_deadline: Option<Instant> = None;
+    let mut pong_watch: Option<crate::h2_transport::PongWatch> = None;
     let keepalive_timeout = h2_keepalive_timeout();
 
-    // Sending lives in its own task. Waiting for HTTP/2 send window used to
-    // happen inside a select arm, which froze the receive side for as long as
-    // the upload was window-limited, so an upload stalled the download.
     let (send_cmd_tx, send_cmd_rx) = mpsc::channel::<SendCmd>(SEND_CMD_QUEUE);
     let (sender_done_tx, mut sender_done) = oneshot::channel::<Result<()>>();
     let collect_stats = !publish_ready && (cfg.pin_endpoint || trace.is_some());
@@ -1087,8 +1053,6 @@ pub(crate) async fn run_with_readiness(
     });
     let _sender_guard = AbortOnDrop(sender_handle);
 
-    // The receive worker may await the bounded netstack queue without holding
-    // the controller or upload path hostage. All workers are aborted on exit.
     let receive_stats = std::sync::Arc::new(crate::h2_receive::ReceiveStats::default());
     let worker_stats = receive_stats.clone();
     let (validation_tx, mut validation_rx) = tokio::sync::watch::channel(0u32);
@@ -1118,12 +1082,13 @@ pub(crate) async fn run_with_readiness(
     let mut last_delivered = 0;
     let mut pow_ping_deferred = false;
     let max_window = pow_h2_window_limit();
-    // Keep the existing fast-start window; shrink only after a real traffic/RTT sample.
     let mut window_tuner = crate::h2_transport::WindowTuner::new(max_window, max_window);
     let mut sample_started = Instant::now();
     let mut sample_received = 0;
     let mut sample_waits = 0;
     let mut ping_started = Instant::now();
+    let mut idle_ticks_skipped = false;
+    let mut ping_after_stretch = false;
 
     loop {
         if data_check && !ready_fired {
@@ -1140,15 +1105,16 @@ pub(crate) async fn run_with_readiness(
             }
         }
 
-        if let Some(dl) = pong_deadline {
-            if Instant::now() >= dl {
+        if let Some(watch) = pong_watch.as_mut() {
+            let received = receive_stats.released_bytes.load(Ordering::Relaxed);
+            if watch.expired(tokio::time::Instant::now(), received) {
+                crate::h2_transport::carrier_lost_after_ping(ping_after_stretch);
+                let keepalive_timeout = watch.waited();
                 let message = format!(
                     "HTTP/2 keepalive PONG missed after {keepalive_timeout:?}"
                 );
                 log::warn!("[h2] {message}");
                 crate::ffi::record_log(&message);
-                // This edge accepted the session and then stopped answering.
-                // Drop it so the caller scans another outer leg.
                 close_sender(&send_cmd_tx, &mut sender_done).await;
                 return Err(AetherError::Masque(format!(
                     "h2 keepalive PONG missed after {keepalive_timeout:?}"
@@ -1156,8 +1122,6 @@ pub(crate) async fn run_with_readiness(
             }
         }
 
-        // Not `biased`: every arm gets a fair turn, so a steady stream of
-        // outbound packets (or ACKs) can no longer starve the receive arm.
         tokio::select! {
             _ = stats_interval.tick(), if collect_stats => {
                 let stats = send_stats.as_ref().expect("carrier counter");
@@ -1167,10 +1131,11 @@ pub(crate) async fn run_with_readiness(
                 if transferred.saturating_sub(reported_bytes) >= 64 * 1024 {
                     reported_bytes = transferred;
                     crate::app::h3_diagnostic(format!(
-                        "{} carrier H2 tx_bytes={} writes={} capacity_waits={} capacity_wait_ms={} rx_bytes={} rx_queue_waits={}",
+                        "{} carrier H2 tx_bytes={} writes={} capacity_waits={} capacity_wait_ms={} rx_bytes={} rx_queue_waits={} inner_tcp={}",
                         cfg.peer, bytes, stats.writes.load(Ordering::Relaxed),
                         stats.waits.load(Ordering::Relaxed), stats.wait_micros.load(Ordering::Relaxed) / 1000,
                         received, receive_stats.queue_waits.load(Ordering::Relaxed),
+                        crate::netstack::live_tcp(),
                     ));
                 }
             }
@@ -1191,6 +1156,14 @@ pub(crate) async fn run_with_readiness(
                         continue;
                     }
                     pow_ping_deferred = false;
+                    if crate::h2_transport::pow_idle_skips_ping(
+                        keepalive_period, crate::h2_transport::pow_idle(), true, payload, last_ping.elapsed(),
+                    ) {
+                        idle_ticks_skipped = true;
+                        continue;
+                    }
+                    ping_after_stretch = std::mem::take(&mut idle_ticks_skipped);
+                    last_ping = Instant::now();
                 } else if crate::wireguard::DIRECT_CORE {
                     let received = receive_stats.released_bytes.load(Ordering::Relaxed);
                     let idle = crate::wireguard::DIRECT_IDLE.load(Ordering::Relaxed);
@@ -1205,10 +1178,15 @@ pub(crate) async fn run_with_readiness(
                     Ok(()) => {
                         ping_started = Instant::now();
                         awaiting_pong = true;
-                        pong_deadline = Some(Instant::now() + keepalive_timeout);
+                        pong_watch = Some(crate::h2_transport::PongWatch::new(
+                            tokio::time::Instant::now(),
+                            keepalive_timeout,
+                            receive_stats.released_bytes.load(Ordering::Relaxed),
+                        ));
                         log::debug!("[h2] keepalive ping sent");
                     }
                     Err(e) => {
+                        crate::h2_transport::carrier_lost_after_ping(ping_after_stretch);
                         if cfg!(feature = "pow") { return Err(AetherError::Masque(format!("h2 keepalive ping send failed: {e}"))); }
                         log::debug!("[h2] keepalive ping send failed: {e}");
                     },
@@ -1216,14 +1194,14 @@ pub(crate) async fn run_with_readiness(
             }
 
             pong = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(pong_deadline.unwrap_or_else(Instant::now)),
+                pong_watch.as_ref().map_or_else(tokio::time::Instant::now, |watch| watch.deadline()),
                 std::future::poll_fn(|cx| ping_pong.poll_pong(cx)),
             ), if awaiting_pong => {
                 match pong {
-                    Err(_) => continue, // Re-enter the deadline/error handling even on an otherwise idle link.
+                    Err(_) => continue,
                     Ok(Ok(_)) => {
                         awaiting_pong = false;
-                        pong_deadline = None;
+                        pong_watch = None;
                         if cfg!(feature = "pow") {
                             let received = receive_stats.released_bytes.load(Ordering::Relaxed);
                             let waits = receive_stats.queue_waits.load(Ordering::Relaxed);
@@ -1237,6 +1215,7 @@ pub(crate) async fn run_with_readiness(
                         log::debug!("[h2] keepalive pong received");
                     }
                     Ok(Err(e)) => {
+                        crate::h2_transport::carrier_lost_after_ping(ping_after_stretch);
                         let message = format!("HTTP/2 keepalive PONG failed: {e}");
                         log::warn!("[h2] {message}");
                         crate::ffi::record_log(&message);
@@ -1259,7 +1238,6 @@ pub(crate) async fn run_with_readiness(
                 match ctrl {
                     Some(Control::Close) | None => {
                         close_sender(&send_cmd_tx, &mut sender_done).await;
-                        // Let h2 flush the queued END_STREAM/RST and close its transport.
                         drop(h2);
                         drop(ping_pong);
                         _sender_guard.0.abort();
@@ -1268,11 +1246,11 @@ pub(crate) async fn run_with_readiness(
                         log_or_debug(quiet, "[h2] closing tunnel".to_string());
                         return Ok(());
                     }
-                    Some(Control::Migrate) => {}
                 }
             }
 
             done = &mut driver_done => {
+                crate::h2_transport::carrier_lost_after_ping(awaiting_pong && ping_after_stretch);
                 return Err(AetherError::Masque(match done {
                     Ok(Err(e)) => format!("h2 connection ended: {e}"),
                     Ok(Ok(())) => "h2 connection closed".into(),
@@ -1316,6 +1294,7 @@ pub(crate) async fn run_with_readiness(
                             last_delivered = receive_stats.delivered_packets.load(Ordering::Relaxed);
                             last_received = receive_stats.released_bytes.load(Ordering::Relaxed);
                             keepalive_interval.reset_after(keepalive_period);
+                            last_ping = Instant::now();
                         }
                         if publish_ready {
                             crate::ffi::mark_ready();
@@ -1336,11 +1315,7 @@ pub(crate) async fn run_with_readiness(
     }
 }
 
-/// Packets/chunks handled per wake-up in each direction (same as quic.rs).
 const PACKET_BATCH: usize = 32;
-/// Upper bound for one coalesced DATA write. Capsules are a byte stream, so
-/// several datagram capsules can share one send; staying at one default frame
-/// keeps the capacity wait bounded even if the peer's window is small.
 const SEND_COALESCE_BYTES: usize = 16 * 1024;
 const SEND_CMD_QUEUE: usize = 64;
 
@@ -1357,8 +1332,6 @@ struct CarrierSendStats {
     wait_micros: AtomicU64,
 }
 
-/// Owns the HTTP/2 send half: device packets (batched) and control capsules.
-/// Ends the stream on Close or when the device side goes away.
 async fn sender_loop(
     mut send_stream: h2::SendStream<Bytes>,
     mut outbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -1409,7 +1382,6 @@ async fn sender_loop(
     }
 }
 
-/// Ask the sender to end the stream and give it a moment to do so.
 async fn close_sender(
     send_cmd_tx: &mpsc::Sender<SendCmd>,
     sender_done: &mut oneshot::Receiver<Result<()>>,
@@ -1450,7 +1422,6 @@ async fn send_capsule_profiled(
                 stats.wait_micros.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
-        // Capsules span DATA frames: consume every usable byte of the peer window.
         let n = send.capacity().min(data.len());
         send.send_data(data.split_to(n), false)
             .map_err(|e| AetherError::Masque(format!("h2 send_data: {e}")))?;
@@ -1530,9 +1501,6 @@ mod tests {
 
     #[test]
     fn a_fallback_can_be_undone_but_the_users_own_choice_survives() {
-        // One test, not two: these flags are process-globals and the test
-        // harness runs threads in parallel, so splitting them would let the two
-        // halves interleave.
         set_preferred(false);
         assert!(!enabled(), "no fallback and no preference means HTTP/3");
         enable_fallback();

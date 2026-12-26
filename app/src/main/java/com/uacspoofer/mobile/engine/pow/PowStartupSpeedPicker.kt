@@ -4,7 +4,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-/** Runs only inside connect(), before the device TUN is opened. No background jobs. */
 internal object PowStartupSpeedPicker {
     const val MAX_EXTRA_MS = 60_000L
     const val ATTEMPT_MS = 30_000L
@@ -15,7 +14,6 @@ internal object PowStartupSpeedPicker {
     data class Choice(val route: Route, val sample: Sample?)
 
     fun candidates(initial: Route, peers: List<String>, strategies: List<String>, remembered: Route?): List<Route> {
-        // Reuse discovered numeric peers only, in the already working IP family.
         val known = (listOf(initial.peer) + peers).distinct().filter {
             validPeer(it) && it.startsWith('[') == initial.peer.startsWith('[')
         }
@@ -44,7 +42,6 @@ internal object PowStartupSpeedPicker {
     fun better(candidate: Sample, best: Sample): Boolean =
         candidate.bitsPerSecond > 0 && candidate.bitsPerSecond > best.bitsPerSecond * 110 / 100
 
-    /** Preserve the live route when the download host is blocked; never mistake latency for bandwidth. */
     suspend fun select(
         initial: Route,
         candidates: List<Route>,
@@ -71,7 +68,6 @@ internal object PowStartupSpeedPicker {
             currentCoroutineContext().ensureActive()
             val remaining = deadline - now()
             if (remaining < 10_000) break
-            // activate owns teardown; on failure the previous route needs restoring.
             live = null
             if (!tryActivate(route, minOf(ATTEMPT_MS, remaining))) break
             live = route
@@ -84,15 +80,12 @@ internal object PowStartupSpeedPicker {
         }
         currentCoroutineContext().ensureActive()
         if (live == best.route) return best
-        // Aether is a singleton: candidates are sequential, so restore the best recipe.
-        // Keep a known connected recipe as fallback if the winning recipe cannot reconnect.
         val recoveryDeadline = now() + 2 * ATTEMPT_MS
         for (route in listOf(best.route, lastWorking, initial).distinct()) {
             currentCoroutineContext().ensureActive()
             val remaining = recoveryDeadline - now()
             if (remaining <= 0) break
             if (tryActivate(route, minOf(ATTEMPT_MS, remaining))) {
-                // Reconnection can select a different Psiphon server: report the actual final rate.
                 val finalSample = measure()
                 report("selected ${route.peer} ${route.strategy}: ${finalSample?.bitsPerSecond?.div(1000) ?: "unmeasured"} kbit/s")
                 return Choice(route, finalSample)

@@ -11,7 +11,6 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 
-/** Per-listener resources prevent a mode switch from reusing an old connection's state. */
 internal class LanShareServer(
     listenPort: Int,
     private val upstreamHost: String,
@@ -51,7 +50,12 @@ internal class LanShareServer(
 
     private fun acceptLoop() {
         while (!closed && !listener.isClosed) {
-            val client = try { listener.accept() } catch (_: IOException) { break }
+            val client = try {
+                listener.accept()
+            } catch (_: IOException) {
+                if (runCatching { Thread.sleep(100) }.isFailure) break
+                continue
+            }
             val admitted = synchronized(gate) {
                 if (closed || streams >= LanSharePolicy.MAX_STREAMS ||
                     !LanSharePolicy.acceptClient(client.inetAddress?.hostAddress)) false
@@ -103,7 +107,7 @@ internal class LanShareServer(
             remote.tcpNoDelay = true
             remote.keepAlive = true
             remote.connect(InetSocketAddress(upstreamHost, upstreamPort), HANDSHAKE_TIMEOUT_MS)
-            remote.soTimeout = HANDSHAKE_TIMEOUT_MS
+            remote.soTimeout = ANSWER_TIMEOUT_MS
             val upIn = BufferedInputStream(remote.getInputStream())
             val upOut = remote.getOutputStream()
             val reply = LanShareSocks.connect(upIn, upOut, request)
@@ -131,7 +135,6 @@ internal class LanShareServer(
                 } else if (socksAccepted) client.getOutputStream().write(LanShareSocks.failure(1))
             }
         } catch (_: OutOfMemoryError) {
-            // Keep the service alive if a trusted client's relay thread cannot allocate.
         } finally {
             release(client, upstream)
             runCatching { upstream?.close() }
@@ -162,6 +165,7 @@ internal class LanShareServer(
 
     companion object {
         private const val HANDSHAKE_TIMEOUT_MS = 8_000
+        private const val ANSWER_TIMEOUT_MS = 45_000
         private val CONNECT_OK = "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII)
     }
 }

@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -42,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,6 +59,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,28 +71,37 @@ import com.uacspoofer.mobile.engine.tor.TorDaemon
 import com.uacspoofer.mobile.engine.tor.TorEngineSettings
 import com.uacspoofer.mobile.engine.tor.TorEngineStore
 import com.uacspoofer.mobile.engine.tor.TorPhase
+import com.uacspoofer.mobile.engine.tor.TorExitCountry
 import com.uacspoofer.mobile.engine.tor.TorStatusStore
+import com.uacspoofer.mobile.engine.tor.TorTransport
 import com.uacspoofer.mobile.engine.tor.WebTunnelBridgeParser
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.ui.theme.UacColors
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun TorSettingsScreen(onBack: () -> Unit) {
     val accent = UacColors.DisconnectedBlue
-    ToolPageScaffold(
-        accent = accent,
-        verticalSpacing = PowGap,
-        header = {
-            PowCompactHeader(
-                accent = accent,
-                onBack = onBack,
-                title = homeText("Tor", "Tor"),
-                subtitle = homeText("Connection settings", "تنظیمات اتصال"),
-                icon = Icons.Outlined.Shield,
-            )
-        },
-    ) {
-        item { TorSettingsPanel() }
+    // The header follows the language too, as on the Direct page.
+    PowDirectional {
+        ToolPageScaffold(
+            accent = accent,
+            verticalSpacing = PowGap,
+            textStyle = homeLocalizedTextStyle().copy(textAlign = TextAlign.Start),
+            header = {
+                PowCompactHeader(
+                    accent = accent,
+                    onBack = onBack,
+                    title = homeText("Tor", "Tor"),
+                    subtitle = homeText("Connection settings", "تنظیمات اتصال"),
+                    icon = Icons.Outlined.Shield,
+                )
+            },
+        ) {
+            item { TorSettingsPanel() }
+        }
     }
 }
 
@@ -99,7 +112,7 @@ private fun TorSettingsPanel() {
     val daemon = remember(context) { TorDaemon(context) }
     val settings by store.settings.collectAsStateWithLifecycle()
     val lastConnect by store.lastConnect.collectAsStateWithLifecycle()
-    val torStatus by TorStatusStore.status.collectAsStateWithLifecycle()
+    val exitFallback by TorStatusStore.exitFallback.collectAsStateWithLifecycle()
     val connection by ConnectionStateStore.state.collectAsStateWithLifecycle()
     val accent = UacColors.DisconnectedBlue
     val parsedBridges = remember(settings.bridgeLines) { WebTunnelBridgeParser.parseAll(settings.bridgeLines) }
@@ -109,8 +122,12 @@ private fun TorSettingsPanel() {
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .count() - parsedBridges.size
     }
-    val torBinaryReady = remember { daemon.locateTorBinary() != null }
-    val pluginReady = remember { daemon.locateWebTunnelPlugin() != null }
+    val torBinaryReady by produceState(true, daemon) {
+        value = withContext(Dispatchers.IO) { runCatching { daemon.locateTorBinary() != null }.getOrDefault(true) }
+    }
+    val pluginReady by produceState(true, daemon) {
+        value = withContext(Dispatchers.IO) { runCatching { daemon.locateWebTunnelPlugin() != null }.getOrDefault(true) }
+    }
 
     val pinned = settings.exitCountryCode
     val exitChoices = buildList {
@@ -152,8 +169,8 @@ private fun TorSettingsPanel() {
             TorEngineSettings.FRAGMENT_AUTO,
             homeText("Auto", "خودکار"),
             homeText(
-                "Splits the WebTunnel ClientHello; turns itself off if the bridge plugin refuses.",
-                "ClientHello پل WebTunnel تکه می‌شود؛ اگر افزونه پل قبول نکند خودش خاموش می‌شود.",
+                "Sends the whole ClientHello and, a moment later, a split one; whichever gets through is used.",
+                "اول ClientHello کامل فرستاده می‌شود و کمی بعد نسخهٔ تکه‌شده؛ هر کدام رد شد همان استفاده می‌شود.",
             ),
         ),
         PowMenuChoice(
@@ -167,6 +184,27 @@ private fun TorSettingsPanel() {
             homeText("Never split. Fastest when the bridge is not filtered.", "هیچ‌وقت تکه نمی‌شود؛ اگر پل فیلتر نیست سریع‌ترین است."),
         ),
     )
+    val transports = listOf(
+        PowMenuChoice(
+            TorEngineSettings.TRANSPORT_AUTO,
+            homeText("Automatic", "خودکار"),
+            homeText(
+                "WebTunnel and obfs4 race side by side; the fastest ones are used.",
+                "WebTunnel و obfs4 هم‌زمان امتحان می‌شوند؛ سریع‌ترین‌ها استفاده می‌شوند.",
+            ),
+        ),
+        PowMenuChoice(
+            TorTransport.WEBTUNNEL.id,
+            homeLtr(TorTransport.WEBTUNNEL.title),
+            homeText("Looks like ordinary HTTPS to a website.", "شبیه اتصال HTTPS معمولی به یک سایت است."),
+        ),
+        PowMenuChoice(
+            TorTransport.OBFS4.id,
+            homeLtr(TorTransport.OBFS4.title),
+            homeText("Random-looking traffic to a fixed IP. Works best with your own private lines.", "ترافیک بی‌شکل به یک IP ثابت. با پل خصوصی خودتان بهتر جواب می‌دهد."),
+        ),
+    )
+    val transportTitle = transports.firstOrNull { it.id == settings.transportMode }?.title.orEmpty()
     fun applyExit(id: String) {
         val next = when (id) {
             "fast" -> settings.copy(exitCountryCode = "", exitStrict = false, fastExit = true)
@@ -184,11 +222,12 @@ private fun TorSettingsPanel() {
             if (parsedBridges.isEmpty()) {
                 homeText("No pasted bridges", "پل دستی ندارید")
             } else {
-                homeText("${parsedBridges.size} pasted", "${parsedBridges.size} پل دستی")
+                homeText("${parsedBridges.size} pasted", "${faDigits(parsedBridges.size)} پل دستی")
             },
         )
-        if (ignoredBridgeLines > 0) append(homeText(" · $ignoredBridgeLines ignored", " · $ignoredBridgeLines خط نامعتبر"))
+        if (ignoredBridgeLines > 0) append(homeText(" · $ignoredBridgeLines ignored", " · ${faDigits(ignoredBridgeLines)} خط نامعتبر"))
         append(homeText(" · built-in list on", " · فهرست داخلی فعال"))
+        append(" · ").append(transportTitle)
     }
     val refreshedCount = remember(settings.bridgeRefresh, lastConnect) {
         WebTunnelBridgeParser.parseAll(store.refreshedBridges).size
@@ -218,11 +257,12 @@ private fun TorSettingsPanel() {
                 )
             }
             if (!pluginReady) {
-                TorNotice(homeText("WebTunnel plugin is missing (libwebtunnel.so).", "افزونه WebTunnel (libwebtunnel.so) پیدا نشد."))
+                TorNotice(homeText("Tor transport plugin is missing (libwebtunnel.so).", "افزونهٔ پل‌های Tor (libwebtunnel.so) پیدا نشد."))
             }
             TorLiveFlowButton(accent = accent, onClick = { flowVisible = true })
             TorLiveFlowDialog(visible = flowVisible, onDismissRequest = { flowVisible = false })
-            TorStatusCard(phase = torStatus.phase, progress = torStatus.bootstrapPercent, described = lastConnect.describe())
+            TorLiveStatusCard(described = lastConnect.describe())
+            if (exitFallback.isNotEmpty()) TorNotice(TorExitCountry.fallbackNotice(exitFallback, LocalHomePersian.current))
 
             TorSection(
                 icon = Icons.Outlined.Public,
@@ -244,7 +284,7 @@ private fun TorSettingsPanel() {
                 PowSwitchRow(
                     icon = Icons.Outlined.Favorite,
                     title = homeText("Light watchdog", "نگهبان سبک"),
-                    subtitle = homeText("One check a minute, screen on only", "اگه اتصال قطع شد خودش وصلش می‌کنه؛ فقط وقتی صفحه روشنه"),
+                    subtitle = homeText("Reconnects by itself if the link drops; only while the screen is on", "اگه اتصال قطع شد خودش وصلش می‌کنه؛ فقط وقتی صفحه روشنه"),
                     checked = settings.watchdog,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(watchdog = it)) },
@@ -258,8 +298,18 @@ private fun TorSettingsPanel() {
                 accent = accent,
                 summaryColor = if (ignoredBridgeLines > 0) UacColors.ErrorRed else UacColors.TextSecondary,
             ) {
+                PowPickerRow(
+                    icon = Icons.Outlined.Hub,
+                    label = homeText("Bridge type", "نوع پل"),
+                    sheetTitle = homeText("Bridge type", "نوع پل"),
+                    choices = transports,
+                    selectedId = settings.transportMode,
+                    accent = accent,
+                    onSelect = { store.save(settings.copy(transportMode = it)) },
+                )
+                PowRowDivider()
                 Column(modifier = Modifier.padding(PowPad), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PowHint(homeText("Your lines go first; built-in list is always kept", "خطوط شما اول امتحان می‌شوند؛ فهرست داخلی همیشه هست"))
+                    PowHint(homeText("Your lines go first; built-in list is always kept. webtunnel, obfs4 and snowflake lines are accepted.", "خطوط شما اول امتحان می‌شوند؛ فهرست داخلی همیشه هست. خط‌های webtunnel و obfs4 و snowflake پذیرفته می‌شوند."))
                     OutlinedTextField(
                         value = settings.bridgeLines,
                         onValueChange = { store.save(settings.copy(bridgeLines = it)) },
@@ -278,26 +328,35 @@ private fun TorSettingsPanel() {
                         homeText(
                             "Bridges are scored per network (success, failures, latency, speed); failing ones rest 30 min.",
                             "پل‌ها برای هر شبکه امتیاز می‌گیرند (موفقیت، خطا، تأخیر، سرعت)؛ پل‌های خراب ۳۰ دقیقه کنار می‌روند.",
-                        ) + if (refreshedCount > 0) homeText(" · $refreshedCount refreshed", " · $refreshedCount پل تازه") else "",
+                        ) + if (refreshedCount > 0) homeText(" · $refreshedCount refreshed", " · ${faDigits(refreshedCount)} پل تازه") else "",
                     )
                 }
                 PowRowDivider()
                 PowSwitchRow(
                     icon = Icons.Outlined.CloudDownload,
                     title = homeText("Daily bridge refresh", "تازه‌سازی روزانه پل‌ها"),
-                    subtitle = homeText("Once a day, fetched through Tor itself", "روزی یک بار پل‌های تازه می‌گیره"),
+                    subtitle = homeText("Gets fresh bridges once a day, through Tor itself", "روزی یک بار پل‌های تازه می‌گیره"),
                     checked = settings.bridgeRefresh,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(bridgeRefresh = it)) },
                 )
-                if (settings.bridgeRefresh) {
-                    Column(modifier = Modifier.padding(horizontal = PowPad, vertical = 6.dp)) {
+                EngineSettingsExpand(visible = settings.bridgeRefresh) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = PowPad, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         TorMiniField(
                             label = homeText("Bridge list URL (empty = Tor Moat)", "آدرس فهرست پل (خالی = Moat تور)"),
                             value = settings.bridgeRefreshUrl,
                             onChange = { store.save(settings.copy(bridgeRefreshUrl = it)) },
                             keyboardType = KeyboardType.Uri,
                             modifier = Modifier.fillMaxWidth(),
+                        )
+                        PowHint(
+                            homeText(
+                                "Moat is Tor's own service that hands out bridges. Leave this empty unless someone gave you an address.",
+                                "Moat سرویس خود Tor برای گرفتن پل است. اگر کسی آدرسی به شما نداده، این‌جا را خالی بگذارید.",
+                            ),
                         )
                     }
                 }
@@ -319,17 +378,19 @@ private fun TorSettingsPanel() {
                     accent = accent,
                     onSelect = { store.save(settings.copy(fragmentMode = it)) },
                 )
-                if (settings.fragmentEnabled) {
+                Column(modifier = Modifier.padding(start = PowPad, end = PowPad, bottom = 8.dp)) {
+                    PowHint(
+                        homeText(
+                            "Sends the first message of the connection (ClientHello) in pieces, so that the filter (DPI) does not recognise it. If unsure, keep Auto.",
+                            "اولین پیام اتصال (ClientHello) تکه‌تکه فرستاده می‌شود تا فیلتر (DPI) آن را نشناسد. اگر مطمئن نیستید، روی «خودکار» بماند.",
+                        ),
+                    )
+                }
+                EngineSettingsExpand(visible = settings.fragmentEnabled) {
                     PowRowDivider()
                     Column(modifier = Modifier.padding(horizontal = PowPad, vertical = 8.dp)) {
-                        PowHint(homeText("Packet type, bytes per piece, delay between pieces.", "نوع بسته، تعداد بایت هر تکه، فاصله بین تکه‌ها."))
+                        PowHint(homeText("Bytes per piece (at most 8 pieces, always cutting the site name) and delay between pieces.", "تعداد بایت هر تکه (حداکثر ۸ تکه و همیشه از وسط نام سایت) و فاصله بین تکه‌ها."))
                         Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TorMiniField(
-                                label = homeText("Packet", "بسته"),
-                                value = settings.fragmentPacket,
-                                onChange = { store.save(settings.copy(fragmentPacket = it)) },
-                                modifier = Modifier.weight(1.2f),
-                            )
                             TorMiniField(
                                 label = homeText("Bytes", "بایت"),
                                 value = settings.fragmentLength.toString(),
@@ -355,15 +416,15 @@ private fun TorSettingsPanel() {
             TorSection(
                 icon = Icons.Outlined.Speed,
                 title = homeText("Speed", "سرعت"),
-                summary = homeText("Guards ", "گارد ") + (if (settings.dualGuards) "2" else "1") +
-                    homeText(" · MTU ", " · MTU ") + mtuTitle +
+                summary = homeText("Guards ", "گارد ") + (if (settings.dualGuards) homeText("2", "۲") else homeText("1", "۱")) +
+                    (if (PlatformFeatures.TUN_INTERFACE) homeText(" · MTU ", " · MTU ") + mtuTitle else "") +
                     homeText(" · padding ", " · پدینگ ") + if (settings.reducedPadding) homeText("low", "کم") else homeText("normal", "عادی"),
                 accent = accent,
             ) {
                 PowSwitchRow(
                     icon = Icons.AutoMirrored.Outlined.AltRoute,
                     title = homeText("Two bridges at once", "دو پل همزمان"),
-                    subtitle = homeText("2 guards + conflux for throughput", "با دو پل همزمان سرعت بیشتر می‌شه"),
+                    subtitle = homeText("Two bridges together for more speed (2 guards, conflux)", "با دو پل همزمان سرعت بیشتر می‌شه"),
                     checked = settings.dualGuards,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(dualGuards = it)) },
@@ -377,11 +438,11 @@ private fun TorSettingsPanel() {
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(throughputScoring = it)) },
                 )
-                PowRowDivider()
-                PowSwitchRow(
+                if (PlatformFeatures.TUN_INTERFACE) PowRowDivider()
+                if (PlatformFeatures.TUN_INTERFACE) PowSwitchRow(
                     icon = Icons.Outlined.SettingsEthernet,
                     title = homeText("Larger buffers", "بافر بزرگ‌تر"),
-                    subtitle = homeText("256 KB tunnel buffers + TCP_NODELAY", "ویدیوها روون‌تر پخش می‌شن"),
+                    subtitle = homeText("Videos play more smoothly (256 KB buffers, TCP_NODELAY)", "ویدیوها روون‌تر پخش می‌شن"),
                     checked = settings.bigBuffers,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(bigBuffers = it)) },
@@ -390,7 +451,7 @@ private fun TorSettingsPanel() {
                 PowSwitchRow(
                     icon = Icons.Outlined.Bolt,
                     title = homeText("Fast relays", "رله‌های پرسرعت"),
-                    subtitle = homeText("Middle hops from highest-bandwidth relays", "از سرورهای پرسرعت‌تر Tor استفاده می‌کنه"),
+                    subtitle = homeText("Uses the faster Tor servers (relays) on the way", "از سرورهای پرسرعت‌تر Tor استفاده می‌کنه"),
                     checked = settings.fastRelays,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(fastRelays = it)) },
@@ -399,7 +460,7 @@ private fun TorSettingsPanel() {
                 PowSwitchRow(
                     icon = Icons.Outlined.Bolt,
                     title = homeText("Multi-circuit", "چند مداره"),
-                    subtitle = homeText("Separate circuit per destination (IsolateDestAddr)", "هر سایت مسیر جدا می‌گیره؛ صفحه‌ها همزمان سریع‌تر باز می‌شن"),
+                    subtitle = homeText("Each site gets its own route, so pages open side by side (IsolateDestAddr)", "هر سایت مسیر جدا می‌گیره؛ صفحه‌ها همزمان سریع‌تر باز می‌شن"),
                     checked = settings.multiCircuit,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(multiCircuit = it)) },
@@ -408,7 +469,7 @@ private fun TorSettingsPanel() {
                 PowSwitchRow(
                     icon = Icons.Outlined.Bolt,
                     title = homeText("Replace slow circuits", "تعویض مدار کند"),
-                    subtitle = homeText("Under load < 150 KB/s → new circuits (max every 2 min)", "اگه مسیر کند شد، خودش یه مسیر تازه می‌سازه"),
+                    subtitle = homeText("If the route gets slow (under 150 KB/s), a new one is made by itself", "اگه مسیر کند شد، خودش یه مسیر تازه می‌سازه"),
                     checked = settings.slowCircuitSwap,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(slowCircuitSwap = it)) },
@@ -422,8 +483,8 @@ private fun TorSettingsPanel() {
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(reducedPadding = it)) },
                 )
-                PowRowDivider()
-                PowPickerRow(
+                if (PlatformFeatures.TUN_INTERFACE) PowRowDivider()
+                if (PlatformFeatures.TUN_INTERFACE) PowPickerRow(
                     icon = Icons.Outlined.Hub,
                     label = homeText("Tunnel MTU", "MTU تونل"),
                     sheetTitle = homeText("Tor tunnel MTU", "MTU تونل Tor"),
@@ -439,13 +500,13 @@ private fun TorSettingsPanel() {
                 title = homeText("Stability", "پایداری"),
                 summary = homeText("Swap ", "تعویض پل ") + onOff(settings.singleProcess) +
                     homeText(" · stage timeouts ", " · مهلت مرحله‌ای ") + onOff(settings.stageTimeouts) +
-                    homeText(" · UDP ", " · UDP ") + if (settings.blockUdp) homeText("blocked", "مسدود") else homeText("open", "باز"),
+                    if (PlatformFeatures.TUN_INTERFACE) homeText(" · UDP ", " · UDP ") + if (settings.blockUdp) homeText("blocked", "مسدود") else homeText("open", "باز") else "",
                 accent = accent,
             ) {
                 PowSwitchRow(
                     icon = Icons.AutoMirrored.Outlined.AltRoute,
                     title = homeText("Swap bridges without restart", "تعویض پل بدون ری‌استارت"),
-                    subtitle = homeText("One Tor process; next batch via control port", "عوض کردن پل بدون قطع و وصل کامل"),
+                    subtitle = homeText("Changes the bridge without a full disconnect and reconnect", "عوض کردن پل بدون قطع و وصل کامل"),
                     checked = settings.singleProcess,
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(singleProcess = it)) },
@@ -459,8 +520,8 @@ private fun TorSettingsPanel() {
                     accent = accent,
                     onCheckedChange = { store.save(settings.copy(stageTimeouts = it)) },
                 )
-                PowRowDivider()
-                PowSwitchRow(
+                if (PlatformFeatures.TUN_INTERFACE) PowRowDivider()
+                if (PlatformFeatures.TUN_INTERFACE) PowSwitchRow(
                     icon = Icons.Outlined.Block,
                     title = homeText("Block UDP", "مسدود کردن UDP"),
                     subtitle = homeText("Tor has no UDP; apps fall back to TCP faster", "Tor از UDP پشتیبانی نمی‌کنه؛ برنامه‌ها زودتر از TCP استفاده می‌کنن"),
@@ -470,7 +531,7 @@ private fun TorSettingsPanel() {
                 )
             }
 
-            TorSection(
+            if (PlatformFeatures.LOGCAT) TorSection(
                 icon = Icons.Outlined.BugReport,
                 title = homeText("Diagnostics", "عیب‌یابی"),
                 summary = homeText("logcat ", "logcat ") + onOff(settings.logcatMirror),
@@ -489,7 +550,6 @@ private fun TorSettingsPanel() {
     }
 }
 
-/** Collapsible category card, same look as the PoW «تنظیمات پیشرفته» card. */
 @Composable
 private fun TorSection(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -503,15 +563,25 @@ private fun TorSection(
     var expanded by androidx.compose.runtime.saveable.rememberSaveable(title) { mutableStateOf(initiallyExpanded) }
     val chevron by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(260),
+        animationSpec = UacMotion.standard(),
         label = "torSectionChevron",
+    )
+    val edge by animateColorAsState(
+        if (expanded) accent.copy(alpha = 0.35f) else UacColors.Divider.copy(alpha = 0.45f),
+        UacMotion.standard(),
+        label = "torSectionEdge",
+    )
+    val chevronTint by animateColorAsState(
+        if (expanded) accent else UacColors.TextSecondary,
+        UacMotion.standard(),
+        label = "torSectionChevronTint",
     )
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(PowShape)
             .background(Color.White.copy(alpha = 0.04f))
-            .border(1.dp, if (expanded) accent.copy(alpha = 0.35f) else UacColors.Divider.copy(alpha = 0.45f), PowShape),
+            .border(1.dp, edge, PowShape),
     ) {
         Row(
             modifier = Modifier
@@ -536,22 +606,36 @@ private fun TorSection(
             Icon(
                 Icons.Outlined.ExpandMore,
                 contentDescription = null,
-                tint = if (expanded) accent else UacColors.TextSecondary,
+                tint = chevronTint,
                 modifier = Modifier.size(22.dp).rotate(chevron),
             )
         }
-        PowExpandBody(visible = expanded) { content() }
+        EngineSettingsExpand(visible = expanded) {
+            HorizontalDivider(color = UacColors.Divider.copy(alpha = 0.45f), thickness = 1.dp)
+            content()
+        }
     }
 }
+
+@Composable
+private fun TorLiveStatusCard(described: String) {
+    val torStatus by TorStatusStore.status.collectAsStateWithLifecycle()
+    TorStatusCard(phase = torStatus.phase, progress = torStatus.bootstrapPercent, described = described)
+}
+
 @Composable
 private fun TorStatusCard(phase: TorPhase, progress: Int, described: String) {
     val connecting = phase in setOf(TorPhase.STARTING, TorPhase.BOOTSTRAPPING, TorPhase.BRIDGING)
-    val tone = when {
-        phase == TorPhase.CONNECTED -> UacColors.ConnectedGreen
-        phase == TorPhase.FAILED -> UacColors.ErrorRed
-        connecting -> UacColors.DisconnectingAmber
-        else -> UacColors.TextSecondary
-    }
+    val tone by animateColorAsState(
+        when {
+            phase == TorPhase.CONNECTED -> UacColors.ConnectedGreen
+            phase == TorPhase.FAILED -> UacColors.ErrorRed
+            connecting -> UacColors.DisconnectingAmber
+            else -> UacColors.TextSecondary
+        },
+        UacMotion.standard(),
+        label = "torStatusTone",
+    )
     val title = when {
         phase == TorPhase.CONNECTED -> homeText("Connected", "متصل")
         phase == TorPhase.FAILED -> homeText("Connection failed", "اتصال ناموفق")

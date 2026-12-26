@@ -42,7 +42,6 @@ internal enum class ConnectPanelMode {
     CLOSED,
 }
 
-/** Remembers whether the connect status card and the step list are open, collapsed, or closed. */
 internal class ConnectPanelStore private constructor(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val statusFlow = MutableStateFlow(read(KEY_STATUS))

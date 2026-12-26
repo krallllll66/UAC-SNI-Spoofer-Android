@@ -137,7 +137,6 @@ class MainActivity : ComponentActivity() {
         while (isActive) {
             if (ConnectionStateStore.state.value != ConnectionState.CONNECTED) {
                 awaitingFirst = true
-                // Suspend until connected instead of waking every 400 ms while idle.
                 ConnectionStateStore.state.first { it == ConnectionState.CONNECTED }
                 continue
             }

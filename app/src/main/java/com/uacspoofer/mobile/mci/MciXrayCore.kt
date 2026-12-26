@@ -6,6 +6,8 @@ import android.os.SystemClock
 import android.util.Log
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.platform.NativePrograms
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.settings.NetworkGuardStore
 import com.uacspoofer.mobile.profiles.ProxyProfile
 import com.uacspoofer.mobile.settings.AdvancedSettingsData
@@ -23,7 +25,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 class MciXrayCore(
@@ -71,7 +72,7 @@ class MciXrayCore(
         listeners: List<Pair<String, Int>>,
     ): XrayStartupTiming {
         AppLogRepository.info(LogSource.XRAY, "Starting core for $label")
-        val binary = File(context.applicationInfo.nativeLibraryDir, "libxray.so")
+        val binary = NativePrograms.file(context, "libxray.so")
         check(binary.isFile && binary.length() > 0L) {
             "Xray binary missing for ${Build.SUPPORTED_ABIS.joinToString()}"
         }
@@ -110,13 +111,14 @@ class MciXrayCore(
 
         val readinessStarted = SystemClock.elapsedRealtime()
         return try {
-            withTimeout(XRAY_START_TIMEOUT_MS) {
+            withTimeoutOrNull(XRAY_START_TIMEOUT_MS) {
                 while (true) {
                     check(isAlive(started)) { "Xray exited with code ${started.exitValue()}" }
                     if (listeners.all { (address, port) -> isSocksReady(address, port) }) break
                     delay(READY_POLL_MS)
                 }
-            }
+                true
+            } ?: throw XrayStartTimeoutException(XRAY_START_TIMEOUT_MS)
             val ports = listeners.joinToString(",") { it.second.toString() }
             Log.i(TAG, "Xray SOCKS ready on $ports")
             AppLogRepository.info(LogSource.XRAY, "SOCKS listeners ready on $ports")
@@ -200,7 +202,7 @@ class MciXrayCore(
 
     companion object {
         private const val TAG = "UAC-SNI"
-        private const val XRAY_START_TIMEOUT_MS = 5_000L
+        internal val XRAY_START_TIMEOUT_MS = if (PlatformFeatures.PHONE) 5_000L else 30_000L
         private const val XRAY_GRACEFUL_STOP_MS = 1_000L
         private const val XRAY_FORCE_STOP_MS = 2_000L
         private const val READY_POLL_MS = 50L
@@ -218,6 +220,9 @@ class MciXrayCore(
         )
     }
 }
+
+internal class XrayStartTimeoutException(limitMs: Long) :
+    IllegalStateException("Xray did not open its ports within ${limitMs / 1_000} s")
 
 data class XrayStartupTiming(
     val configPrepareMs: Long,

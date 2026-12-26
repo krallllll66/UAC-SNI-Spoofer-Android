@@ -321,7 +321,12 @@ internal fun AppBypassScreen(onMenuClick: () -> Unit) {
                                         selected,
                                     )
                                 },
-                                modifier = if (index == 0) Modifier.focusRequester(listStartFocus) else Modifier,
+                                modifier = (if (index == 0) Modifier.focusRequester(listStartFocus) else Modifier)
+                                    .animateItem(
+                                        fadeInSpec = UacMotion.standard(),
+                                        placementSpec = UacMotion.standard(),
+                                        fadeOutSpec = UacMotion.quick(),
+                                    ),
                             )
                         }
                         item { Spacer(Modifier.height(12.dp)) }

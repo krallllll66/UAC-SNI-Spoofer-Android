@@ -33,11 +33,6 @@ pub struct TlsParams<'a> {
     pub key_pem: &'a [u8],
     pub curve_preset: crate::TlsCurvePreset,
     pub pin_endpoint: bool,
-    /// SHA-256 SPKI hashes of expected server certificates for pin-based verification.
-    /// When non-empty and `pin_endpoint` is true, the server cert's SPKI hash is checked
-    /// against these pins instead of relying on standard CA chain validation.
-    /// This allows the TLS handshake to succeed even when SNI is spoofed for DPI bypass,
-    /// while still preventing MITM attacks.
     pub expected_pins: &'a [&'a [u8]],
 }
 
@@ -71,7 +66,19 @@ pub(crate) fn install_web_pki(builder: &mut SslContextBuilder) -> Result<()> {
             builder.cert_store_mut().add_cert(root).map_err(tls_error)?;
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    {
+        static ROOTS: std::sync::LazyLock<Vec<X509>> = std::sync::LazyLock::new(|| {
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .filter_map(|der| X509::from_der(der).ok())
+                .collect()
+        });
+        for root in ROOTS.iter() {
+            builder.cert_store_mut().add_cert(root.clone()).map_err(tls_error)?;
+        }
+    }
+    #[cfg(not(any(target_os = "android", windows)))]
     builder.set_default_verify_paths().map_err(tls_error)?;
     Ok(())
 }
@@ -91,8 +98,6 @@ fn build_carrier_connector(cert: &[u8], key: &[u8]) -> Result<boring::ssl::SslCo
     Ok(builder.build())
 }
 
-/// Authenticate the public H2 hostname before using its key with the H2 engine.
-/// The pin is scoped to this run and is never learned from an unverified peer.
 pub(crate) async fn authenticate_h2_carrier(
     peer: std::net::SocketAddr,
     host: &str,
@@ -108,6 +113,8 @@ pub(crate) async fn authenticate_h2_carrier(
     let verify = async {
         let socket = if peer.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
         crate::platform::protect_socket(&socket)?;
+        #[cfg(windows)]
+        crate::underlay::bind(&socket, peer.ip())?;
         let tcp = socket.connect(peer).await?;
         let stream = crate::fragment::FragmentingStream::new(tcp, crate::fragment::FragmentConfig::from_env());
         let stream = tokio_boring::connect(config, host, stream)
@@ -124,18 +131,6 @@ pub(crate) async fn authenticate_h2_carrier(
         .map_err(|_| AetherError::Tls("H2 carrier Web PKI handshake timed out".into()))?
 }
 
-/// Install TLS verification on an `SslContextBuilder`.
-///
-/// When `pin_endpoint` is true and `expected_pins` is non-empty:
-///   Pin-only verification: leaf cert SPKI hash is checked against pins.
-///   No CA chain verification is performed (Cloudflare MASQUE edges use
-///   self-signed certs that would fail chain validation).
-///
-/// When `pin_endpoint` is false (or no pins provided):
-///   SslVerifyMode::NONE — no server cert verification.
-///   Required because Cloudflare edges serve different certs per SNI
-///   and some are self-signed. Security relies on the pin-based path
-///   being used in production.
 pub fn install_verification(
     builder: &mut SslContextBuilder,
     pin_endpoint: bool,
@@ -174,12 +169,6 @@ pub fn install_verification(
             expected_pins.len()
         ));
     } else {
-        // No pin-based verification configured — disable server cert verification.
-        // This is required because Aether connects to Cloudflare edge IPs with
-        // SNI=www.cloudflare.com so the ClientHello looks like a normal Cloudflare
-        // page. The MASQUE host stays inside the encrypted request. Standard CA
-        // validation is skipped because the edge certificate is for that public
-        // name, not for the tunnel hostname.
         builder.set_verify(SslVerifyMode::NONE);
         announce_once("tls verification: disabled (no pin configured)".to_string());
     }
@@ -264,12 +253,8 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     Ok(config)
 }
 
-/// DATAGRAM queue length used by the optional HTTP/3 tuning (default is 65536).
 pub const TUNED_DGRAM_QUEUE: usize = 2048;
 
-/// Optional HTTP/3 tuning (`AETHER_QUIC_TUNED=1`): BBRv2 congestion control and
-/// short DATAGRAM queues, so a burst waits in the device's TCP instead of
-/// sitting seconds deep inside QUIC. Off leaves `build_config` untouched.
 pub fn apply_quic_tuning(config: &mut quiche::Config) {
     config.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
     config.enable_pacing(true);
@@ -321,4 +306,33 @@ pub fn decode_ech_config_list(b64: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .map_err(|e| AetherError::Ech(e.to_string()))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn public_certificates_can_be_verified_without_certificate_files() {
+        let mut builder = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        install_web_pki(&mut builder).unwrap();
+        let context = builder.build();
+        for name in ["GTS Root R4", "ISRG Root X1"] {
+            let root = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .map(|der| X509::from_der(der).unwrap())
+                .find(|cert| {
+                    cert.subject_name()
+                        .entries_by_nid(boring::nid::Nid::COMMONNAME)
+                        .any(|entry| entry.data().as_slice() == name.as_bytes())
+                })
+                .unwrap();
+            let chain = boring::stack::Stack::new().unwrap();
+            let trusted = boring::x509::X509StoreContext::new()
+                .unwrap()
+                .init(context.cert_store(), &root, &chain, |check| check.verify_cert())
+                .unwrap();
+            assert!(trusted, "{name} is not trusted");
+        }
+    }
 }

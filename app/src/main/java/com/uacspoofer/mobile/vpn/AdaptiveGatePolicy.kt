@@ -53,6 +53,9 @@ internal fun isRuntimeControlHealthy(
     return http.success && dnsReady && tunReady
 }
 
+internal fun isSavedTimeFresh(savedAtMs: Long, nowMs: Long, ttlMs: Long): Boolean =
+    savedAtMs > 0L && nowMs - savedAtMs in 0L..ttlMs
+
 internal fun candidateRouteSettleDelayMs(transport: String): Long = when (transport) {
     "cellular" -> 1_500L
     "wifi" -> 750L

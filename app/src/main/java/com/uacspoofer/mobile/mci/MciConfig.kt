@@ -31,10 +31,6 @@ object MciConfig {
 
     
     const val TLS_SERVER_NAME = "jp3.yohototo.top"
-    /**
-     * Stable ClientHello for the built-in SNI. `unsafe` keeps the cipher list
-     * fixed so the fragment below always ends before the SNI extension.
-     */
     const val TLS_FINGERPRINT = "unsafe"
     const val TLS_CIPHER_SUITES =
         "TLS_AES_256_GCM_SHA384:" +
@@ -50,10 +46,6 @@ object MciConfig {
             "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:" +
             "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256:" +
             "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"
-    /**
-     * First record stops at the end of the cipher-suite list (byte 104 of an
-     * unsafe hello). The SNI then leaves in its own record.
-     */
     const val IRAN_HELLO_FINALMASK =
         """"finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","lengths":["0","104","1"],"delays":["0"],"maxSplit":"0"}},{"type":"fragment","settings":{"packets":"1-1","lengths":["114","1"],"delays":["1"],"maxSplit":"11"}}]}"""
     const val WEBSOCKET_HOST = "jp3.yohototo.top"

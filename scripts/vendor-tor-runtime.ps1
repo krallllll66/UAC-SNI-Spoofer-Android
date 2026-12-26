@@ -25,7 +25,7 @@ foreach ($abi in $abis) {
 
 $goWork = Join-Path $root "third_party\webtunnel-client"
 if (-not (Test-Path (Join-Path $goWork "go.mod"))) {
-    throw "Patched webtunnel client is missing at $goWork"
+    throw "Tor transport plugin source is missing at $goWork"
 }
 
 $sdkDir = "C:\AndroidSdk"
@@ -53,9 +53,9 @@ function Build-WebTunnel($abi, $goarch, $goarm, $clang) {
     $clangPath = Join-Path $ndkPrebuilt $clang
     $env:CGO_ENABLED = "1"
     $env:CC = $clangPath
-    Write-Host "Building libwebtunnel.so $abi (android/$goarch) cc=$clang"
-    & go build -trimpath -ldflags="-s -w" -buildmode=pie -o $out .
-    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "webtunnel build failed for $abi" }
+    Write-Host "Building libwebtunnel.so (webtunnel+obfs4+snowflake) $abi (android/$goarch) cc=$clang"
+    & go build -trimpath -ldflags="-s -w -checklinkname=0" -buildmode=pie -o $out .
+    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Tor transport plugin build failed for $abi" }
     Pop-Location
 }
 
