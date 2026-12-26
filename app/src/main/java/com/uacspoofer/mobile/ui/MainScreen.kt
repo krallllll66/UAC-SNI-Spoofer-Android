@@ -96,6 +96,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Icon
 import com.uacspoofer.mobile.core.ConnectionState
 import com.uacspoofer.mobile.core.VpnController
