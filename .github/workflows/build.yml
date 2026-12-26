@@ -58,12 +58,12 @@ jobs:
       - name: Collect APK
         run: |
           mkdir dist
-          f=$(find app/build/outputs/apk/debug -name "*.apk" | head -1); echo "$f"; cp "$f" dist/SCD-COR-arm64-v8a-debug.apk
+          f=$(find app/build/outputs/apk/debug -name "*.apk" | head -1); echo "$f"; cp "$f" dist/UAC-SCDCOR-build${{ github.run_number }}-debug.apk
           r=$(find app/build/outputs/apk/release -name "*.apk" 2>/dev/null | head -1)
-          if [ -n "$r" ]; then echo "$r"; cp "$r" dist/SCD-COR-arm64-v8a.apk; fi; ls -l dist
+          if [ -n "$r" ]; then echo "$r"; cp "$r" dist/UAC-SCDCOR-build${{ github.run_number }}.apk; fi; ls -l dist
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: scd-cor-${{ github.run_number }}
-          name: SCD-COR build ${{ github.run_number }}
+          name: UAC SCD-COR build ${{ github.run_number }}
           files: |
             dist/*.apk
