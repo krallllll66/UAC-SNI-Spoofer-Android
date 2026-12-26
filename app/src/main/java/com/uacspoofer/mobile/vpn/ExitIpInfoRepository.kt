@@ -105,6 +105,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
             )
             val socks = when {
                 engine.isFoxy -> MciConfig.LOCAL_SOCKS_ADDRESS to com.uacspoofer.mobile.engine.foxy.FoxyTunnel.SOCKS_PORT
+                engine.isUrnetwork -> MciConfig.LOCAL_SOCKS_ADDRESS to com.uacspoofer.mobile.engine.urnetwork.UrnetworkCore.SOCKS_PORT
                 engine.isTor -> {
                     val tor = torEngineStore.snapshot()
                     MciConfig.LOCAL_SOCKS_ADDRESS to tor.socksPort
@@ -123,9 +124,10 @@ class ExitIpInfoRepository private constructor(context: Context) {
                     settings.socksAddress to settings.socksPort
                 }
             }
-            val timeoutMs = if (engine.isTor || engine.isPow || engine.isFoxy) TOR_LOOKUP_TIMEOUT_MS else LOOKUP_TIMEOUT_MS
+            val timeoutMs = if (engine.isTor || engine.isPow || engine.isFoxy || engine.isUrnetwork) TOR_LOOKUP_TIMEOUT_MS else LOOKUP_TIMEOUT_MS
             val via = when {
                 engine.isFoxy -> "Foxy SOCKS"
+                engine.isUrnetwork -> "URnetwork SOCKS"
                 engine.isTor -> "Tor SOCKS"
                 powWarpOnly -> "SCD-COR PoW WARP SOCKS"
                 engine.isPow -> "SCD-COR PoW SOCKS"

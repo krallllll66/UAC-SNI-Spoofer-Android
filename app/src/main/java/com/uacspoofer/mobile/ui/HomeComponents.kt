@@ -1097,6 +1097,7 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
             val text = foxy.detail.ifBlank { "Connecting to Foxy" }
             homeText("Foxy · $text", "Foxy · ${foxyDetailFa(foxy.index, foxy.detail)}")
         }
+        engineMode.isUrnetwork -> homeText("Starting URnetwork", "در حال راه‌اندازی URnetwork")
         engineMode.isDirect -> homeText(
             "Starting Direct ${directStatus.progressPercent}%",
             "در حال راه‌اندازی Direct ${directStatus.progressPercent}٪",
@@ -1127,6 +1128,11 @@ internal fun ConnectionStatus(state: ConnectionState, accent: Color) {
                 homeText("Local Foxy SOCKS only · no device VPN", "فقط SOCKS محلی Foxy · بدون VPN دستگاه")
             } else {
                 homeText("Device VPN is routing through Foxy", "VPN دستگاه از Foxy می‌گذره")
+            }
+            engineMode.isUrnetwork -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
+                homeText("Local URnetwork SOCKS only · no device VPN", "فقط SOCKS محلی URnetwork · بدون VPN دستگاه")
+            } else {
+                homeText("Device VPN is routing through URnetwork", "VPN دستگاه از URnetwork می‌گذره")
             }
             engineMode.isPow -> if (advanced.connectionMode == CONNECTION_MODE_PROXY) {
                 homeText("Local SCD-COR PoW SOCKS only · no device VPN", "فقط SOCKS محلی SCD-COR PoW · بدون VPN دستگاه")

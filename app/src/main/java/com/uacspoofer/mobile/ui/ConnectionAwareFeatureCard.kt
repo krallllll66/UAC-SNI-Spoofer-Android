@@ -137,8 +137,8 @@ internal fun ConnectionAwareFeatureCard(
 
     LaunchedEffect(state, lookupId) {
         if (state == ConnectionState.CONNECTED) {
-            if (engineMode.isTor || engineMode.isPow || engineMode.isFoxy) delay(6_000)
-            exitInfoRepository.refresh(profile.id, force = engineMode.isTor || engineMode.isPow || engineMode.isFoxy)
+            if (engineMode.isTor || engineMode.isPow || engineMode.isFoxy || engineMode.isUrnetwork) delay(6_000)
+            exitInfoRepository.refresh(profile.id, force = engineMode.isTor || engineMode.isPow || engineMode.isFoxy || engineMode.isUrnetwork)
         } else {
             activeDialog = null
         }

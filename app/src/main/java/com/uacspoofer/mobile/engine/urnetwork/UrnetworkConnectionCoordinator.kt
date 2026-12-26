@@ -69,7 +69,7 @@ class UrnetworkConnectionCoordinator(private val service: VpnService) {
         try {
             relay.start(
                 service, backend, tun,
-                SocksTunRelay.Config(UrnetworkCore.SOCKS_PORT, mtu, udp = false, fakeDns = "198.18.0.2"),
+                SocksTunRelay.Config(UrnetworkCore.SOCKS_PORT, mtu, udp = true, fakeDns = "198.18.0.2"),
             ) {
                 "urnetwork/hev.yml" to yaml(mtu, UrnetworkCore.SOCKS_PORT, settings.tunAddress)
             }

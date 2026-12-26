@@ -1031,6 +1031,13 @@ private fun HomeScreenContent(
                                 Spacer(Modifier.height(6.dp))
                                 GeminiHelpChip(accent = stateColors.accent, engineMode = engineMode)
                             }
+                            if (engineMode.isUrnetwork && state != ConnectionState.DISCONNECTED) {
+                                Spacer(Modifier.height(6.dp))
+                                UrnetworkConnectDetails(
+                                    accent = stateColors.accent,
+                                    modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
+                                )
+                            }
                             if (engineMode.isFoxy && state != ConnectionState.DISCONNECTED) {
                                 Spacer(Modifier.height(6.dp))
                                 FoxyConnectDetails(

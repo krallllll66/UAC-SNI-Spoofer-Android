@@ -17,7 +17,18 @@ data class UrnetworkStatus(
     /** Providers currently carrying traffic. */
     val added: Int = 0,
     val target: Int = 0,
+    val evaluating: Int = 0,
+    val evalFailed: Int = 0,
+    val notAdded: Int = 0,
+    val removed: Int = 0,
+    val stall: String = "",
+    /** Providers in the chosen location, from the core's own list. */
+    val providers: Int = 0,
     val countries: List<UrnetworkCountry> = emptyList(),
+    /** The account's data is used up: URnetwork carries nothing until the next grant. */
+    val insufficient: Boolean = false,
+    val blocker: Boolean = false,
+    val blocked: Long = 0L,
     val accountName: String? = null,
     val error: String? = null,
     val log: List<String> = emptyList(),
@@ -35,7 +46,7 @@ object UrnetworkStatusStore {
 
     fun account(name: String?) = mutable.update { it.copy(accountName = name) }
 
-    fun line(text: String) = mutable.update { it.copy(log = (it.log + text).takeLast(12)) }
+    fun line(text: String) = mutable.update { it.copy(log = (it.log + text).takeLast(40)) }
 
     fun fail(message: String) = mutable.update { it.copy(error = message) }
 }
