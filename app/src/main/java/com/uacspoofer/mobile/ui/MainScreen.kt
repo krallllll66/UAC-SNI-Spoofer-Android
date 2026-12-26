@@ -830,6 +830,9 @@ private fun HomeScreenContent(
     val context = LocalContext.current.applicationContext
     val engineStore = remember(context) { EngineModeStore.get(context) }
     val engineMode by engineStore.mode.collectAsStateWithLifecycle()
+    var detailsOpen by rememberSaveable { mutableStateOf(false) }
+    val hasDetails = (engineMode.isUrnetwork || engineMode.isFoxy) && state != ConnectionState.DISCONNECTED
+    LaunchedEffect(state) { if (state == ConnectionState.DISCONNECTED) detailsOpen = false }
     val guideStore = remember(context) { HomeGuideStore.get(context) }
     val drawerOpen = LocalDrawerOpen.current
     var engineSeen by remember { mutableStateOf(guideStore.engineSeen()) }
@@ -1001,6 +1004,24 @@ private fun HomeScreenContent(
                                                 onClick = onPrimaryAction,
                                             )
                                         }
+                                        if (hasDetails) {
+                                            Box(
+                                                Modifier
+                                                    .align(Alignment.CenterEnd)
+                                                    .padding(end = 6.dp)
+                                                    .size(44.dp)
+                                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                                    .background(stateColors.accent.copy(alpha = 0.16f))
+                                                    .clickable { detailsOpen = true },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    androidx.compose.material.icons.Icons.Filled.Info,
+                                                    contentDescription = null,
+                                                    tint = stateColors.accent,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                                 Spacer(Modifier.height(if (tight) 4.dp else if (compact) 7.dp else 11.dp))
@@ -1034,21 +1055,6 @@ private fun HomeScreenContent(
                                 Spacer(Modifier.height(6.dp))
                                 GeminiHelpChip(accent = stateColors.accent, engineMode = engineMode)
                             }
-                            if (engineMode.isUrnetwork && state != ConnectionState.DISCONNECTED) {
-                                Spacer(Modifier.height(6.dp))
-                                UrnetworkConnectDetails(
-                                    accent = stateColors.accent,
-                                    modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
-                                )
-                            }
-                            if (engineMode.isFoxy && state != ConnectionState.DISCONNECTED) {
-                                Spacer(Modifier.height(6.dp))
-                                FoxyConnectDetails(
-                                    accent = stateColors.accent,
-                                    connecting = state == ConnectionState.CONNECTING,
-                                    modifier = Modifier.fillMaxWidth(neonHome?.insightWidth ?: 0.86f),
-                                )
-                            }
                             Spacer(Modifier.height(if (tight) 2.dp else if (compact) 3.dp else 6.dp))
                         }
                     }
@@ -1074,6 +1080,27 @@ private fun HomeScreenContent(
                     .then(if (neonHome != null) Modifier.graphicsLayer { alpha = neonHome.waveAlpha } else Modifier)
                     .clip(RectangleShape),
             )
+        }
+        if (detailsOpen && hasDetails) {
+            androidx.compose.ui.window.Dialog(onDismissRequest = { detailsOpen = false }) {
+                Column(
+                    Modifier
+                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
+                        .background(Color(0xF2101722))
+                        .padding(14.dp),
+                ) {
+                    if (engineMode.isUrnetwork) {
+                        UrnetworkConnectDetails(accent = stateColors.accent, modifier = Modifier.fillMaxWidth())
+                    }
+                    if (engineMode.isFoxy) {
+                        FoxyConnectDetails(
+                            accent = stateColors.accent,
+                            connecting = state == ConnectionState.CONNECTING,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
         }
         PowConnectSheet(
             modifier = Modifier
