@@ -1,0 +1,26 @@
+// The name that Windows shows for this program. After a change: ..\about.ps1
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Floxu1 (behroozuac)"
+            VALUE "FileDescription", "WebTunnel and obfs4 for Tor, built for UAC SNI Spoofer"
+            VALUE "LegalCopyright", "With parts of the Tor Project, see THIRD_PARTY_NOTICES.md"
+            VALUE "ProductName", "UAC SNI Spoofer"
+            VALUE "InternalName", "uac-pt"
+            VALUE "OriginalFilename", "uac-pt.exe"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END
