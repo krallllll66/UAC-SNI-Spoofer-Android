@@ -469,7 +469,7 @@ fun MainScreen(
                     controller = routeSpeedTestController,
                     onBackClick = { selectedDestination = DrawerDestination.HOME },
                 )
-                DrawerDestination.ENGINE_PICKER -> EnginePickerScreen(onMenuClick = openDrawer)
+                DrawerDestination.ENGINE_PICKER -> EnginePickerScreen(onMenuClick = openDrawer, onOpenSettings = { selectedDestination = it })
                 DrawerDestination.LIVE_LOGS -> LiveLogsScreen(onMenuClick = openDrawer)
                 DrawerDestination.APP_BYPASS -> AppBypassScreen(onMenuClick = openDrawer)
                 DrawerDestination.BATTERY -> BatteryManagementScreen(engineMode, onMenuClick = openDrawer)
@@ -532,6 +532,7 @@ fun MainScreen(
                         },
                         onMenuClick = openDrawer,
                         showProfileSelector = true,
+                        onMethodClick = { selectedDestination = DrawerDestination.ENGINE_PICKER },
                         onConfigClick = {
                             when {
                                 engineMode.isTor -> homeTorCountriesVisible = true
@@ -822,6 +823,7 @@ private fun HomeScreenContent(
     onMenuClick: () -> Unit,
     showProfileSelector: Boolean = true,
     onConfigClick: () -> Unit = {},
+    onMethodClick: () -> Unit = {},
 ) {
     val stateColors = colorsFor(state)
     val safeDrawingPadding = WindowInsets.safeDrawing.asPaddingValues()
@@ -1003,6 +1005,7 @@ private fun HomeScreenContent(
                                 }
                                 Spacer(Modifier.height(if (tight) 4.dp else if (compact) 7.dp else 11.dp))
                                 ConnectionStatus(state = state, accent = stateColors.accent)
+                                MethodChip(accent = stateColors.accent, onClick = onMethodClick)
                                 if (showProfileSelector) {
                                     Spacer(Modifier.height(if (tight) 2.dp else if (compact) 5.dp else 7.dp))
                                     SelectedProfileRow(

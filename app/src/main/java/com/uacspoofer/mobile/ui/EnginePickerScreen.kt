@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -45,7 +47,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Connection method list: it used to be a rail beside the connect button on the home page. */
 @Composable
-internal fun EnginePickerScreen(onMenuClick: () -> Unit) {
+internal fun EnginePickerScreen(onMenuClick: () -> Unit, onOpenSettings: (DrawerDestination) -> Unit = {}) {
     val context = LocalContext.current.applicationContext
     val store = remember(context) { EngineModeStore.get(context) }
     val selected by store.mode.collectAsStateWithLifecycle()
@@ -101,23 +103,19 @@ internal fun EnginePickerScreen(onMenuClick: () -> Unit) {
                     ) {
                         EngineMode.entries.forEach { mode ->
                             val on = mode == selected
-                            val shape = RoundedCornerShape(12.dp)
-                            Text(
-                                text = when (mode) {
-                                    EngineMode.XRAY_CF -> homeText("Xray", "Xray")
-                                    EngineMode.TOR_WEBTUNNEL -> homeText("Tor Bridge", "Tor Bridge")
-                                    EngineMode.UAC_POW -> homeText("PoW (auto)", "PoW (خودکار)")
-                                    EngineMode.UAC_DIRECT -> homeText("Direct", "Direct")
-                                    EngineMode.FOXY -> homeText("Foxy", "Foxy")
-                                    EngineMode.URNETWORK -> homeText("URnetwork (providers)", "URnetwork (ارائه‌دهندگان)")
-                                },
-                                color = if (on) accent else UacColors.TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                                fontFamily = homeLocalizedFont(),
-                                modifier = Modifier
+                            val shape = RoundedCornerShape(14.dp)
+                            val (about, settingsPage) = when (mode) {
+                                EngineMode.XRAY_CF -> homeText("Configs through Cloudflare / V2Ray", "کانفیگ‌ها از طریق کلودفلر / V2Ray") to DrawerDestination.ADVANCED_SETTINGS
+                                EngineMode.TOR_WEBTUNNEL -> homeText("Tor with bridges", "تور با پل‌ها") to DrawerDestination.TOR_SETTINGS
+                                EngineMode.UAC_POW -> homeText("Automatic, tries many routes at once", "خودکار، چند مسیر را هم‌زمان امتحان می‌کند") to DrawerDestination.POW_SETTINGS
+                                EngineMode.UAC_DIRECT -> homeText("Direct lanes and WireGuard", "مسیرهای دایرکت و وایرگارد") to DrawerDestination.DIRECT_SETTINGS
+                                EngineMode.FOXY -> homeText("Account-based relay", "رله با حساب کاربری") to DrawerDestination.FOXY_SETTINGS
+                                EngineMode.URNETWORK -> homeText("Provider network, account made for you", "شبکه ارائه‌دهندگان، حساب خودکار") to DrawerDestination.URNETWORK_SETTINGS
+                            }
+                            Row(
+                                Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 52.dp)
+                                    .heightIn(min = 64.dp)
                                     .clip(shape)
                                     .background(if (on) accent.copy(alpha = 0.15f) else UacColors.Surface)
                                     .border(1.dp, if (on) accent else UacColors.CardBorder, shape)
@@ -130,8 +128,28 @@ internal fun EnginePickerScreen(onMenuClick: () -> Unit) {
                                             }
                                         }
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 15.dp),
-                            )
+                                    .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        mode.displayName(),
+                                        color = if (on) accent else UacColors.TextPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                                        fontFamily = homeLocalizedFont(),
+                                    )
+                                    Text(about, color = UacColors.TextSecondary, fontSize = 11.5.sp, fontFamily = homeLocalizedFont())
+                                }
+                                Text(
+                                    homeText("Settings", "تنظیمات"),
+                                    color = accent, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onOpenSettings(settingsPage) }
+                                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                                )
+                            }
                         }
                     }
                 }
