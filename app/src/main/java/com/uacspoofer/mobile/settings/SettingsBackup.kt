@@ -929,7 +929,6 @@ object SettingsBackup {
             h2Fingerprint = bag.choice("${p}adv_h2_fingerprint", current.h2Fingerprint, d.h2Fingerprint, PowEngineSettings.H2_FP_CHOICES.toSet()),
             masqueIpVersion = bag.choice("${p}adv_masque_ip_version", current.masqueIpVersion, d.masqueIpVersion, PowEngineSettings.MASQUE_IP_CHOICES.toSet()),
             masqueH2Sni = bag.text("${p}adv_masque_h2_sni", current.masqueH2Sni, PowEngineSettings::normalizeMasqueH2Sni) ?: d.masqueH2Sni,
-            adaptiveShaping = current.adaptiveShaping,
             customOpener = current.customOpener,
         ).validated().also { validated ->
             bag.noteDerivedBool("${p}chain_psiphon", validated.chainPsiphon)

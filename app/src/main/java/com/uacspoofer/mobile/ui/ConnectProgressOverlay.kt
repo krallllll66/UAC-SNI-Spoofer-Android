@@ -894,19 +894,11 @@ private fun LazyListScope.directIpChecks(scan: DirectIpScan, scanning: Boolean, 
                 DirectIpStage.HTTPS_FAILED, DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
                 DirectIpStage.AVAILABLE, DirectIpStage.SELECTED -> UacColors.ConnectedGreen
             }
-            Row(
-                Modifier.fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    homeLtr(listOfNotNull(check.transport?.label, check.address.substringBeforeLast(':')).joinToString(" · ")),
-                    color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
-                )
-                Box(Modifier.size(4.dp).background(color, CircleShape))
-                Text(result, color = color, fontSize = 10.5.sp, fontFamily = font, maxLines = 1)
+            val badgeColor = when {
+                stopped -> UacColors.TextSecondary
+                check.stage == DirectIpStage.HTTPS_FAILED || check.stage == DirectIpStage.WIREGUARD_FAILED -> UacColors.ErrorRed
+                check.stage == DirectIpStage.SELECTED -> themeDoneColor()
+                else -> themeProgressColor()
             }
             val family = if (check.address.count { it == ':' } > 2) "IPv6" else "IPv4"
             MethodAttemptRow(
