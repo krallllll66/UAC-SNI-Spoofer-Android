@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -48,35 +50,37 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.settings.AdvancedSettingsData
 import com.uacspoofer.mobile.settings.AdvancedSettingsStore
 import com.uacspoofer.mobile.ui.theme.UacColors
 
-/**
- * Engine 1 (Xray) settings: only the knobs the config builder and VPN service really read.
- * Built-in server identity, edges and internal TUN plumbing stay stored but are not shown.
- */
 @Composable
 internal fun XraySettingsScreen(onBack: () -> Unit) {
     val accent = UacColors.DisconnectedBlue
-    ToolPageScaffold(
-        accent = accent,
-        verticalSpacing = PowGap,
-        header = {
-            PowCompactHeader(
-                accent = accent,
-                onBack = onBack,
-                title = homeText("Xray", "Xray"),
-                subtitle = homeText("Engine 1 settings", "تنظیمات موتور ۱"),
-                icon = Icons.Outlined.Tune,
-            )
-        },
-    ) {
-        item { XraySettingsPanel() }
+    // The header follows the language too, as on the Direct page.
+    PowDirectional {
+        ToolPageScaffold(
+            accent = accent,
+            verticalSpacing = PowGap,
+            textStyle = homeLocalizedTextStyle().copy(textAlign = TextAlign.Start),
+            header = {
+                PowCompactHeader(
+                    accent = accent,
+                    onBack = onBack,
+                    title = homeText("Xray", "Xray"),
+                    subtitle = homeText("Engine 1 settings", "تنظیمات موتور ۱"),
+                    icon = Icons.Outlined.Tune,
+                )
+            },
+        ) {
+            item { XraySettingsPanel() }
+        }
     }
 }
 
@@ -114,7 +118,7 @@ private fun XraySettingsPanel() {
     )
     val dohTitle = dohChoices.firstOrNull { it.id == s.dnsResolverUrl }?.title.orEmpty()
     val speedOn = listOfNotNull(
-"Fast Open".takeIf { s.tcpFastOpen },
+"Fast Open".takeIf { PlatformFeatures.TCP_FAST_OPEN && s.tcpFastOpen },
         homeText("big buffer", "بافر بزرگ").takeIf { s.bigBuffers },
         "Mux".takeIf { s.muxEnabled },
     )
@@ -127,10 +131,10 @@ private fun XraySettingsPanel() {
             XraySection(
                 icon = Icons.Outlined.Speed,
                 title = homeText("Speed", "سرعت"),
-                summary = (if (speedOn.isEmpty()) homeText("All off", "همه خاموش") else speedOn.joinToString("، ")) + " · MTU ${s.tunMtu}",
+                summary = (if (speedOn.isEmpty()) homeText("All off", "همه خاموش") else speedOn.joinToString("، ")) + if (PlatformFeatures.TUN_INTERFACE) " · MTU ${s.tunMtu}" else "",
                 accent = accent,
             ) {
-PowSwitchRow(
+if (PlatformFeatures.TCP_FAST_OPEN) PowSwitchRow(
                     icon = Icons.Outlined.Bolt,
                     title = homeText("TCP Fast Open", "TCP Fast Open"),
                     subtitle = homeText("Sites open a little sooner.", "سایت‌ها یه کم زودتر باز می‌شن."),
@@ -138,7 +142,7 @@ PowSwitchRow(
                     accent = accent,
                     onCheckedChange = { v -> save { it.copy(tcpFastOpen = v) } },
                 )
-                PowRowDivider()
+                if (PlatformFeatures.TCP_FAST_OPEN) PowRowDivider()
                 PowSwitchRow(
                     icon = Icons.Outlined.SettingsEthernet,
                     title = homeText("Larger buffers", "بافر بزرگ‌تر"),
@@ -147,8 +151,8 @@ PowSwitchRow(
                     accent = accent,
                     onCheckedChange = { v -> save { it.copy(bigBuffers = v) } },
                 )
-                PowRowDivider()
-                PowSwitchRow(
+                if (PlatformFeatures.SCREEN_STATE) PowRowDivider()
+                if (PlatformFeatures.SCREEN_STATE) PowSwitchRow(
                     icon = Icons.Outlined.Timer,
                     title = homeText("Warm up on screen on", "آماده‌سازی با روشن شدن صفحه"),
                     subtitle = homeText("When you unlock, the connection is ready to answer faster.", "با روشن شدن گوشی، اتصال آماده می‌شه تا سریع‌تر جواب بده."),
@@ -165,13 +169,13 @@ PowSwitchRow(
                     accent = accent,
                     onCheckedChange = { v -> save { it.copy(muxEnabled = v) } },
                 )
-                if (s.muxEnabled) {
+                EngineSettingsExpand(visible = s.muxEnabled) {
                     Column(modifier = Modifier.padding(horizontal = PowPad, vertical = 6.dp)) {
                         XrayIntField(homeText("Connections per Mux", "تعداد اتصال در Mux"), s.muxConcurrency, 1..1024, Modifier.fillMaxWidth()) { v -> save { it.copy(muxConcurrency = v) } }
                     }
                 }
-                PowRowDivider()
-                PowPickerRow(
+                if (PlatformFeatures.TUN_INTERFACE) PowRowDivider()
+                if (PlatformFeatures.TUN_INTERFACE) PowPickerRow(
                     icon = Icons.Outlined.Lan,
                     label = homeText("MTU", "MTU"),
                     sheetTitle = homeText("Packet size (MTU)", "اندازه‌ی بسته (MTU)"),
@@ -180,7 +184,7 @@ PowSwitchRow(
                     accent = accent,
                     onSelect = { id -> id.toIntOrNull()?.let { v -> save { it.copy(tunMtu = v) } } },
                 )
-                Column(modifier = Modifier.padding(start = PowPad, end = PowPad, bottom = 8.dp)) {
+                if (PlatformFeatures.TUN_INTERFACE) Column(modifier = Modifier.padding(start = PowPad, end = PowPad, bottom = 8.dp)) {
                     PowHint(homeText("Packet size; lower it if some sites don't open.", "اندازه‌ی بسته‌ها؛ اگه بعضی سایت‌ها باز نمی‌شن کمش کن."))
                 }
             }
@@ -225,6 +229,7 @@ PowSwitchRow(
                     sheetTitle = homeText("If unsure, keep UseIPv4", "اگه مطمئن نیستی، UseIPv4 بمونه"),
                     choices = strategies,
                     selectedId = s.domainStrategy,
+                    subtitle = homeText("Which kind of address is used to reach the server. If unsure, don't change it.", "با چه نوع آدرسی به سرور وصل بشه. اگه مطمئن نیستی، دست نزن."),
                     accent = accent,
                     onSelect = { id -> save { it.copy(domainStrategy = id) } },
                 )
@@ -233,7 +238,7 @@ PowSwitchRow(
             XraySection(
                 icon = Icons.Outlined.Timer,
                 title = homeText("Stability", "پایداری"),
-                summary = homeText("Keep-alive every ${s.keepAliveIntervalSeconds} s", "زنده نگه‌داشتن اتصال هر ${s.keepAliveIntervalSeconds} ثانیه"),
+                summary = homeText("Keep-alive every ${s.keepAliveIntervalSeconds} s", "زنده نگه‌داشتن اتصال هر ${faDigits(s.keepAliveIntervalSeconds)} ثانیه"),
                 accent = accent,
             ) {
                 Column(modifier = Modifier.padding(horizontal = PowPad, vertical = 8.dp)) {
@@ -272,10 +277,10 @@ PowSwitchRow(
     if (resetDialog) {
         AlertDialog(
             onDismissRequest = { resetDialog = false },
-            title = { Text(homeText("Restore defaults?", "بازگشت به پیش‌فرض؟")) },
-            text = { Text(homeText("Every Xray setting goes back to the tested defaults.", "همه تنظیمات Xray به مقادیر تست‌شده برمی‌گردند.")) },
-            confirmButton = { TextButton({ store.resetDefaults(); resetDialog = false }) { Text(homeText("Restore", "بازگردانی"), color = UacColors.ErrorRed) } },
-            dismissButton = { TextButton({ resetDialog = false }) { Text(homeText("Cancel", "انصراف")) } },
+            title = { Text(homeText("Restore defaults?", "بازگشت به پیش‌فرض؟"), fontFamily = homeLocalizedFont()) },
+            text = { Text(homeText("Every Xray setting goes back to the tested defaults.", "همه تنظیمات Xray به مقادیر تست‌شده برمی‌گردند."), fontFamily = homeLocalizedFont()) },
+            confirmButton = { TextButton({ store.resetDefaults(); resetDialog = false }) { Text(homeText("Restore", "بازگردانی"), color = UacColors.ErrorRed, fontFamily = homeLocalizedFont()) } },
+            dismissButton = { TextButton({ resetDialog = false }) { Text(homeText("Cancel", "انصراف"), fontFamily = homeLocalizedFont()) } },
         )
     }
 }
@@ -289,13 +294,23 @@ private fun XraySection(
     content: @Composable () -> Unit,
 ) {
     var expanded by androidx.compose.runtime.saveable.rememberSaveable(title) { mutableStateOf(initiallyExpanded) }
-    val chevron by animateFloatAsState(if (expanded) 180f else 0f, tween(260), label = "xraySectionChevron")
+    val chevron by animateFloatAsState(if (expanded) 180f else 0f, UacMotion.standard(), label = "xraySectionChevron")
+    val edge by animateColorAsState(
+        if (expanded) accent.copy(alpha = 0.35f) else UacColors.Divider.copy(alpha = 0.45f),
+        UacMotion.standard(),
+        label = "xraySectionEdge",
+    )
+    val chevronTint by animateColorAsState(
+        if (expanded) accent else UacColors.TextSecondary,
+        UacMotion.standard(),
+        label = "xraySectionChevronTint",
+    )
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(PowShape)
             .background(Color.White.copy(alpha = 0.04f))
-            .border(1.dp, if (expanded) accent.copy(alpha = 0.35f) else UacColors.Divider.copy(alpha = 0.45f), PowShape),
+            .border(1.dp, edge, PowShape),
     ) {
         Row(
             modifier = Modifier
@@ -314,15 +329,17 @@ private fun XraySection(
             Icon(
                 Icons.Outlined.ExpandMore,
                 contentDescription = null,
-                tint = if (expanded) accent else UacColors.TextSecondary,
+                tint = chevronTint,
                 modifier = Modifier.size(22.dp).rotate(chevron),
             )
         }
-        PowExpandBody(visible = expanded) { content() }
+        EngineSettingsExpand(visible = expanded) {
+            HorizontalDivider(color = UacColors.Divider.copy(alpha = 0.45f), thickness = 1.dp)
+            content()
+        }
     }
 }
 
-/** Number field that keeps what the user types and only saves a valid in-range value. */
 @Composable
 private fun XrayIntField(label: String, value: Int, range: IntRange, modifier: Modifier = Modifier, onValid: (Int) -> Unit) {
     var text by remember(value) { mutableStateOf(value.toString()) }

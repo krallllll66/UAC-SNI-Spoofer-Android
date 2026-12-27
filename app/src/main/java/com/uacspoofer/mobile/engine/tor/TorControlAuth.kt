@@ -3,7 +3,6 @@ package com.uacspoofer.mobile.engine.tor
 import java.security.MessageDigest
 import java.security.SecureRandom
 
-/** Per-start random control password + Tor's HashedControlPassword (RFC 2440 S2K, c=0x60). */
 internal object TorControlAuth {
     private const val S2K_SPECIFIER = 0x60
 

@@ -20,13 +20,13 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.InetAddress
 import java.net.URL
-import javax.net.ssl.HttpsURLConnection
 
 class DirectPsiphonService : com.uacspoofer.mobile.engine.pow.PowPsiphonService()
 
 internal class DirectCountryExit(private val service: VpnService) {
     private var client: PowPsiphonClient? = null
     @Volatile private var running = false
+    @Volatile private var exited = false
 
     fun allocatePort(): Int = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
@@ -44,6 +44,7 @@ internal class DirectCountryExit(private val service: VpnService) {
                 }
                 override fun onExiting() {
                     running = false
+                    exited = true
                     onStartFailed("Psiphon stopped on the way to $region")
                 }
                 override fun onListeningSocksProxyPort(port: Int) { portReady.complete(port) }
@@ -59,17 +60,19 @@ internal class DirectCountryExit(private val service: VpnService) {
             }
             val next = PowPsiphonClient(service, callbacks, DirectPsiphonService::class.java.name)
             client = next
+            exited = false
             val config = JSONObject(PowPsiphonProtocols.buildConfig(
                 socksPort = port, dataDirectory = dataDir, preferredRegion = region, strategy = strategy,
+                regionTimeoutSeconds = maxOf(PowPsiphonProtocols.REGION_PHASE_TIMEOUT_SECONDS, strategy.timeoutSeconds),
             )).put("UpstreamProxyURL", "socks5://127.0.0.1:$wireGuardPort")
             try {
                 next.start(config.toString())
-                val boundPort = withTimeoutOrNull(30_000) {
+                val boundPort = withTimeoutOrNull(psiphonStartLimitMs(config)) {
                     connected.await()
                     portReady.await()
                 } ?: error("Psiphon did not connect to $region")
                 check(boundPort == port) { "Psiphon bound an unexpected SOCKS port" }
-                val observed = verifyCountry(boundPort)
+                val observed = withGrowingLimits(5_000, 8_000, 12_000) { verifyCountry(boundPort, it) }
                 check(region.isEmpty() || observed == region) { "Requested exit $region, verified $observed" }
                 return observed
             } catch (cancelled: CancellationException) {
@@ -85,6 +88,8 @@ internal class DirectCountryExit(private val service: VpnService) {
 
     fun isRunning() = running
 
+    fun isAlive() = client != null && !exited
+
     suspend fun stop() {
         val stopping = client ?: return
         client = null
@@ -96,21 +101,21 @@ internal class DirectCountryExit(private val service: VpnService) {
         }
     }
 
-    private fun verifyCountry(port: Int): String {
+    private suspend fun verifyCountry(port: Int, limitMs: Int): String {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
-        val request = URL("https://www.cloudflare.com/cdn-cgi/trace").openConnection(proxy) as HttpsURLConnection
-        request.connectTimeout = 5_000
-        request.readTimeout = 5_000
-        request.instanceFollowRedirects = false
-        request.useCaches = false
-        try {
+        return withDirectHttps(URL("https://www.cloudflare.com/cdn-cgi/trace"), proxy) { request ->
+            request.connectTimeout = limitMs
+            request.readTimeout = limitMs
+            request.instanceFollowRedirects = false
+            request.useCaches = false
             check(request.responseCode == 200) { "Exit country check returned HTTP ${request.responseCode}" }
-            return request.inputStream.bufferedReader().useLines { lines ->
+            request.inputStream.bufferedReader().useLines { lines ->
                 lines.firstOrNull { it.startsWith("loc=") }?.substringAfter("=")
                     ?: error("Exit country check did not return a country")
             }
-        } finally {
-            request.disconnect()
         }
     }
 }
+
+internal fun psiphonStartLimitMs(config: JSONObject): Long =
+    maxOf(30_000L, (config.getInt("EstablishTunnelTimeoutSeconds") + 8) * 1_000L)

@@ -7,11 +7,6 @@ import android.os.Build
 import android.os.Process
 import java.io.File
 
-/**
- * One-time "Clear Data" when an older install is updated to versionCode >= [RESET_VERSION].
- * Runs from Application.attachBaseContext (before content providers and any service starts),
- * main process only. The marker is written after the wipe so it never repeats.
- */
 object UpgradeReset {
     const val RESET_VERSION = 450L
     const val MARKER_PREFS = "uac_upgrade_reset"

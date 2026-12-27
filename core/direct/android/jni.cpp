@@ -5,7 +5,6 @@
 // Third-party rights and attributions are preserved.
 
 #include <jni.h>
-#include <dlfcn.h>
 
 #include <mutex>
 
@@ -18,6 +17,7 @@ int direct_is_running();
 int direct_is_ready();
 const char* direct_last_error();
 const char* direct_last_log();
+const char* direct_take_scan();
 void direct_set_socket_protector(int (*protector)(int));
 }
 
@@ -45,7 +45,7 @@ int protect_socket(int fd) {
     if (needs_attach) vm->DetachCurrentThread();
     return allowed ? 1 : 0;
 }
-}  // namespace
+}
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* java_vm, void*) {
     vm = java_vm;
@@ -117,11 +117,7 @@ Java_com_uacspoofer_mobile_engine_direct_DirectNative_nativeLastLog(JNIEnv* env,
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_uacspoofer_mobile_engine_direct_DirectNative_nativeTakeScan(JNIEnv* env, jclass) {
-    // Looked up at run time: only the newer libDirect.so exports it (older ABIs link without it).
-    using TakeScan = const char* (*)();
-    static TakeScan fn = reinterpret_cast<TakeScan>(dlsym(RTLD_DEFAULT, "direct_take_scan"));
-    const char* scan = fn != nullptr ? fn() : nullptr;
-    return env->NewStringUTF(scan != nullptr ? scan : "");
+    return env->NewStringUTF(direct_take_scan());
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -13,12 +13,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import android.os.SystemClock
+import com.uacspoofer.mobile.mci.DomesticConnect
 import com.uacspoofer.mobile.mci.DomesticDirect
 
 internal object PowSocksConnectOnly {
     private const val CMD_CONNECT = 0x01
     private const val UPSTREAM_TIMEOUT_MS = 6_000
-    // Level C: QoS — small streams (HTML) are prioritized over bulk.
     private const val SMALL_STREAM_THRESHOLD = 32 * 1024
     private const val HIGH_PRIO_TIMEOUT_MS = 3_000
     private const val LOW_PRIO_TIMEOUT_MS = 8_000
@@ -28,6 +28,7 @@ internal object PowSocksConnectOnly {
     private val running = AtomicBoolean(false)
     private val connectTimeoutMs = AtomicInteger(UPSTREAM_TIMEOUT_MS)
     private val liveSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val directSockets = ConcurrentHashMap.newKeySet<Socket>()
     private const val PASSIVE_WINDOW = 12
     private const val ACTIVITY_UPDATE_MS = 250L
     @Volatile private var relayStats = RelayStats()
@@ -37,6 +38,7 @@ internal object PowSocksConnectOnly {
 
         val activeStreams = AtomicInteger(0)
         val payloadBytes = AtomicLong(0L)
+        val receivedBytes = AtomicLong(0L)
         val sampleEpoch = AtomicInteger(0)
         private val lastActivityMs = AtomicLong(-1L)
         private val samples = ArrayDeque<Sample>()
@@ -76,7 +78,6 @@ internal object PowSocksConnectOnly {
         }
     }
 
-    /** Observes the SOCKS framing without delaying or changing the forwarded bytes. */
     private class ConnectReply {
         private var position = 0
         private var replyLength = 4
@@ -122,7 +123,6 @@ internal object PowSocksConnectOnly {
     @Volatile
     private var upstreamPort: Int = PowCoreConfig.SOCKS_PORT
 
-    // "Two tunnels at once": SOCKS port of Psiphon tunnel 2, or 0 when it is not up.
     @Volatile
     private var secondaryPort: Int = 0
 
@@ -132,7 +132,6 @@ internal object PowSocksConnectOnly {
 
     private class Plan(val ports: IntArray, val tunnels: IntArray, val group: String)
 
-    /** Host of a SOCKS CONNECT request: the name, or the IPv4/IPv6 literal. */
     private fun requestTarget(request: ByteArray): String? = when (request[3].toInt() and 0xff) {
         0x03 -> requestDomain(request)?.first
         0x01 -> if (request.size >= 8) {
@@ -148,12 +147,6 @@ internal object PowSocksConnectOnly {
         else -> null
     }
 
-    /**
-     * Which local Psiphon SOCKS port(s) to use. With one tunnel (toggle off, or
-     * tunnel 2 never came up) this is just tunnel 1 and nothing else runs.
-     * With two, every service is pinned to one tunnel (PowStickyRoute) and the
-     * other is only a fallback when the pinned one does not answer locally.
-     */
     private fun upstreamPlan(request: ByteArray): Plan? {
         val second = secondaryPort
         if (second <= 0 && !PowStickyRoute.active) return null
@@ -174,7 +167,6 @@ internal object PowSocksConnectOnly {
         }
     }
 
-    /** Connect + SOCKS greeting to the first local tunnel that answers, in plan order. */
     private fun connectPlanned(plan: Plan, timeout: Int): Socket {
         var last: Throwable? = null
         for (index in plan.ports.indices) {
@@ -210,10 +202,6 @@ internal object PowSocksConnectOnly {
         throw last ?: IllegalStateException("no upstream")
     }
 
-    // Iranian (.ir) names leave on the phone's own network instead of going
-    // through Psiphon. This process is excluded from the VPN
-    // (AppRoutingPreferences always disallows our own package), so the socket
-    // cannot loop back into the TUN. It never goes through WARP.
     private const val DOMESTIC_CONNECT_TIMEOUT_MS = 4_000
     private val DOMESTIC_SUCCESS = byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
     @Volatile private var domesticDirect = true
@@ -227,20 +215,16 @@ internal object PowSocksConnectOnly {
     }
 
     fun setTrafficPaused(paused: Boolean) {
+        if (trafficPaused == paused) return
         trafficPaused = paused
         domesticLogged.set(false)
-        if (paused) {
-            // Kill in-flight tunnel sessions so Pause takes effect immediately.
-            val n = liveSockets.size
-            liveSockets.forEach { runCatching { it.close() } }
-            liveSockets.clear()
-            if (n > 0) {
-                AppLogRepository.info(LogSource.POW, "Pause: dropped $n live sockets (direct-only)")
-            }
+        val n = liveSockets.size
+        dropRelays()
+        if (n > 0) {
+            AppLogRepository.info(LogSource.POW, "${if (paused) "Pause" else "Resume"}: dropped $n live sockets")
         }
     }
 
-    /** Iranian / domestic host (.ir, category-ir, fallback list). */
     fun isDomesticHost(host: String): Boolean = DomesticDirect.isDomesticHost(host)
 
     private fun requestDomain(request: ByteArray): Pair<String, Int>? {
@@ -252,26 +236,8 @@ internal object PowSocksConnectOnly {
         return host to port
     }
 
-    // Small resolver cache for the .ir direct route: Android's own InetAddress
-    // cache lives ~2s, so repeat page loads re-asked the carrier DNS each time.
-    private const val DOMESTIC_DNS_TTL_MS = 120_000L
-    private const val DOMESTIC_DNS_MAX = 256
-    private class Resolved(val address: InetAddress, val at: Long)
-    private val domesticDns = ConcurrentHashMap<String, Resolved>()
+    private val domesticConnect = DomesticConnect()
 
-    private fun resolveDomestic(host: String): InetAddress {
-        val key = host.trim().trimEnd('.').lowercase()
-        val now = SystemClock.elapsedRealtime()
-        domesticDns[key]?.let { cached ->
-            if (now - cached.at < DOMESTIC_DNS_TTL_MS) return cached.address
-        }
-        val address = InetAddress.getByName(key)
-        if (domesticDns.size >= DOMESTIC_DNS_MAX) domesticDns.clear()
-        domesticDns[key] = Resolved(address, now)
-        return address
-    }
-
-    /** hev mapdns answers in 100.64.0.0/10; Tor uses 198.18.0.0/15 locally. Not real destinations. */
     private fun isHevFakeIp(ip: InetAddress): Boolean {
         val b = ip.address
         if (b.size != 4) return false
@@ -282,7 +248,6 @@ internal object PowSocksConnectOnly {
         return false
     }
 
-    /** Pause: every CONNECT leaves on the phone network (domains + literal IPs). */
     private fun connectPausedDirect(request: ByteArray): Socket? {
         val atyp = request[3].toInt() and 0xff
         val direct = Socket()
@@ -307,7 +272,6 @@ internal object PowSocksConnectOnly {
                         return null
                     }
                     val ip = InetAddress.getByAddress(request.copyOfRange(4, 8))
-                    // hev mapdns fake nets are not routable on the phone network.
                     if (isHevFakeIp(ip)) {
                         runCatching { direct.close() }
                         return null
@@ -334,32 +298,11 @@ internal object PowSocksConnectOnly {
         if (!domesticDirect) return null
         val (host, port) = requestDomain(request) ?: return null
         if (!isDomesticHost(host) || port <= 0) return null
-        val direct = Socket()
-        return try {
-            direct.tcpNoDelay = true
-            direct.keepAlive = true
-            val address = try {
-                resolveDomestic(host)
-            } catch (error: Throwable) {
-                domesticDns.remove(host.trim().trimEnd('.').lowercase())
-                throw error
-            }
-            try {
-                direct.connect(InetSocketAddress(address, port), DOMESTIC_CONNECT_TIMEOUT_MS)
-            } catch (error: Throwable) {
-                // A stale cached address must not pin the failure: forget it so
-                // the next attempt resolves again.
-                domesticDns.remove(host.trim().trimEnd('.').lowercase())
-                throw error
-            }
-            if (domesticLogged.compareAndSet(false, true)) {
-                AppLogRepository.info(LogSource.POW, "Split: $host went direct over the phone network (.ir)")
-            }
-            direct
-        } catch (_: Throwable) {
-            runCatching { direct.close() }
-            null
+        val direct = domesticConnect.open(host, port) ?: return null
+        if (domesticLogged.compareAndSet(false, true)) {
+            AppLogRepository.info(LogSource.POW, "Split: $host went direct over the phone network (.ir)")
         }
+        return direct
     }
 
     @Synchronized
@@ -389,15 +332,17 @@ internal object PowSocksConnectOnly {
                     socket.accept()
                 } catch (_: Throwable) {
                     if (!running.get()) break
+                    runCatching { Thread.sleep(50) }
                     continue
                 }
-                // Level C: prioritize accept burst with higher priority thread for first bytes
                 val prio = if (stats.activeStreams.get() < 24) Thread.NORM_PRIORITY else Thread.MIN_PRIORITY
-                Thread({ handle(client, stats) }, "uac-pow-socks-relay").apply {
-                    isDaemon = true
-                    priority = prio
-                    start()
-                }
+                runCatching {
+                    Thread({ handle(client, stats) }, "uac-pow-socks-relay").apply {
+                        isDaemon = true
+                        priority = prio
+                        start()
+                    }
+                }.onFailure { runCatching { client.close() } }
             }
         }, "uac-pow-socks-accept")
         thread.isDaemon = true
@@ -425,26 +370,23 @@ internal object PowSocksConnectOnly {
         }
     }
 
-    // Level C: ghost handover prefers draining over dropping.
     fun drainRelaysGracefully(maxWaitMs: Long = 800L) {
-        // Signal half-close to let in-flight HTTP finish, don't RST.
         liveSockets.toTypedArray().forEach { sock ->
             runCatching { sock.soTimeout = 400 }
         }
         runCatching { Thread.sleep(maxWaitMs.coerceIn(200L, 1500L)) }
     }
 
-    /** Consume fresh latency measurements once so they cannot strike again. */
     fun takeRecentLatencies(): List<Long> = relayStats.takeLatencies()
 
-    /** Elapsed ms since the last relayed byte, or Long.MAX_VALUE when never active. */
     fun msSinceLastActivity(): Long = relayStats.msSinceLastActivity()
 
     fun activeStreamCount(): Int = relayStats.activeStreams.get()
 
     fun relayedPayloadBytes(): Long = relayStats.payloadBytes.get()
 
-    /** Drops samples taken while the tunnel was busy, so they are never judged. */
+    fun receivedPayloadBytes(): Long = relayStats.receivedBytes.get()
+
     fun discardPassiveSamples() = relayStats.discardLatencies()
 
     fun activeUpstreamPort(): Int = upstreamPort
@@ -460,6 +402,8 @@ internal object PowSocksConnectOnly {
         running.set(false)
         setFailFast(false)
         dropRelays()
+        directSockets.toTypedArray().forEach { runCatching { it.close() } }
+        directSockets.clear()
         runCatching { server?.close() }
         server = null
         val thread = acceptThread
@@ -468,7 +412,7 @@ internal object PowSocksConnectOnly {
             runCatching { thread.join(500L) }
         }
         liveSockets.clear()
-        domesticDns.clear()
+        domesticConnect.forget()
         relayStats = RelayStats()
     }
 
@@ -509,7 +453,6 @@ internal object PowSocksConnectOnly {
                     )
                     return
                 }
-                // Hard stop: never fall through to Psiphon while paused.
                 val target = requestTarget(request) ?: "?"
                 AppLogRepository.warning(LogSource.POW, "Pause: direct failed for $target; refusing tunnel")
                 output.write(byteArrayOf(0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
@@ -520,7 +463,9 @@ internal object PowSocksConnectOnly {
             val domestic = connectDomestic(request)
             if (domestic != null) {
                 upstream = domestic
-                track(domestic)
+                liveSockets.remove(client)
+                directSockets.add(client)
+                directSockets.add(domestic)
                 output.write(DOMESTIC_SUCCESS)
                 output.flush()
                 client.soTimeout = 0
@@ -544,7 +489,6 @@ internal object PowSocksConnectOnly {
                 pickedOut.write(request)
                 client.soTimeout = 0
                 picked.soTimeout = 0
-                // Secondary traffic contributes to load, but quality verification measures the primary.
                 val sampleEpoch = epoch.takeIf { picked.port == upstreamPort }
                 spliceWithQos(client, picked, input, output, pickedIn, pickedOut, startedAtMs, stats, sampleEpoch)
                 return
@@ -585,7 +529,9 @@ internal object PowSocksConnectOnly {
     }
 
     private fun untrack(socket: Socket?) {
-        if (socket != null) liveSockets.remove(socket)
+        if (socket == null) return
+        liveSockets.remove(socket)
+        directSockets.remove(socket)
     }
 
     private fun readGreeting(input: InputStream) {
@@ -647,6 +593,7 @@ internal object PowSocksConnectOnly {
                     val payload = reply.payloadSize(buf, n)
                     if (payload > 0) {
                         stats.recordPayload(payload)
+                        if (epoch != null) stats.receivedBytes.addAndGet(payload.toLong())
                         if (!firstByteRecorded && epoch != null) {
                             firstByteRecorded = true
                             stats.recordLatency(startedAtMs, epoch)
@@ -656,7 +603,6 @@ internal object PowSocksConnectOnly {
             }
         }
         runCatching { client.shutdownOutput() }
-        // The caller closes both sockets next; give a half-closed upload time to finish.
         runCatching { upload.join(5_000L) }
     }
 

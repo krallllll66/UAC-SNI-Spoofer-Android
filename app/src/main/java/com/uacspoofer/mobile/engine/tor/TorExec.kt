@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.engine.tor
 
 import android.os.Build
+import com.uacspoofer.mobile.platform.TorPlatform
 import java.io.File
 
 internal object TorExec {
@@ -14,7 +15,7 @@ internal object TorExec {
             add(binary.absolutePath)
             addAll(extraArgs)
         }
-        check(command.all { it.isNotEmpty() && !it.any(Char::isWhitespace) }) {
+        check(command.all { it.isNotEmpty() && (TorPlatform.SPACES_IN_PATHS || !it.any(Char::isWhitespace)) }) {
             "Tor exec path cannot contain spaces: ${command.joinToString(" ")}"
         }
         return command

@@ -31,6 +31,12 @@ object VpnController {
         context.startService(intent)
     }
 
+    fun togglePause(context: Context) {
+        if (ConnectionStateStore.state.value != ConnectionState.CONNECTED) return
+        val intent = Intent(context, UacVpnService::class.java).setAction(UacVpnService.ACTION_PAUSE_TOGGLE)
+        context.startService(intent)
+    }
+
     fun switchProfile(context: Context) {
         val intent = Intent(context, UacVpnService::class.java).setAction(UacVpnService.ACTION_SWITCH_PROFILE)
         context.startService(intent)
@@ -64,12 +70,19 @@ object VpnController {
     fun selectDirectProvider(context: Context, provider: DirectExitProvider) =
         updateDirectExit(context) { it.copy(exitProvider = provider, wireGuardOverDirect = true) }
 
+    fun selectDirectProviderOnAutomaticCountry(context: Context, provider: DirectExitProvider) =
+        updateDirectExit(context) { it.withProviderOnAutomaticCountry(provider) }
+
     private fun updateDirectExit(context: Context, change: (com.uacspoofer.mobile.engine.direct.DirectEngineSettings) -> com.uacspoofer.mobile.engine.direct.DirectEngineSettings) {
         val store = DirectEngineStore.get(context)
         val current = store.snapshot()
         val next = change(current).validated()
         if (next == current) return
         store.save(next)
+        applyDirectExit(context)
+    }
+
+    fun applyDirectExit(context: Context) {
         val state = ConnectionStateStore.state.value
         if (state != ConnectionState.CONNECTED && state != ConnectionState.CONNECTING) return
         val intent = Intent(context, UacVpnService::class.java).setAction(UacVpnService.ACTION_APPLY_DIRECT_EXIT)
@@ -87,7 +100,6 @@ object VpnController {
         context.startService(intent)
     }
 
-    /** Rebuild routing so newly added/removed direct domains take effect without reconnect. */
     fun applyDirectWhitelist(context: Context) {
         if (ConnectionStateStore.state.value != ConnectionState.CONNECTED) return
         val intent = Intent(context, UacVpnService::class.java)

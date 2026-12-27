@@ -32,7 +32,6 @@ import com.uacspoofer.mobile.ui.theme.UacSniSpooferTheme
 import com.uacspoofer.mobile.ui.theme.colorsFor
 import com.uacspoofer.mobile.ui.theme.styleTokens
 
-/** Debug-only render fixture: exercises the real effects without starting a VPN. */
 class ThemeBenchmarkActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

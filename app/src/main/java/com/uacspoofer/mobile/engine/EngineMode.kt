@@ -41,7 +41,6 @@ enum class EngineMode(val id: String) {
     companion object {
         fun fromStored(raw: String?): EngineMode {
             val key = raw?.trim().orEmpty()
-            // Old uncommitted engine-4 id from the ACT WIP; keep the user's engine-4 selection.
             if (key.equals("act_hitch", ignoreCase = true)) return UAC_DIRECT
             return entries.firstOrNull { it.id.equals(key, ignoreCase = true) } ?: XRAY_CF
         }

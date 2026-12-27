@@ -71,6 +71,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -88,16 +89,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.R
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.profiles.RoutePreparationProgress
 import com.uacspoofer.mobile.profiles.RoutePreparationStep
 import com.uacspoofer.mobile.profiles.ProxyProfile
@@ -170,12 +174,28 @@ private fun localizedSavedRouteRole(role: String): String {
 }
 
 @Composable
+private fun routeProfileDisplayName(name: String): String =
+    ProxyProfile.displayName(name, LocalHomePersian.current)
+
+@Composable
+private fun localizedNetworkLabel(value: String): String {
+    val copy = routeNetworkLabelCopy(value) ?: return value
+    return homeText(copy.first, copy.second)
+}
+
+@Composable
 private fun localizedRouteNotice(value: String): String {
     if (!LocalHomePersian.current) return value
     val readyNotice = Regex("""^(\d+) route genomes ready for (.+)$""").matchEntire(value)?.let { match ->
         "${match.groupValues[1]} ترکیب مسیر برای ${ltr(match.groupValues[2])} آماده است"
     } ?: value
     return readyNotice
+        .replace(ProxyProfile.AUTO.name, ProxyProfile.displayName(ProxyProfile.AUTO.name, persian = true))
+        .replace("Profiles refreshed • tap START when you are ready", "کانفیگ‌ها تازه شدن • هر وقت آماده بودی «شروع تست» رو بزن")
+        .replace("selected • tap START when you are ready", "انتخاب شد • هر وقت آماده بودی «شروع تست» رو بزن")
+        .replace("Choose a profile, then tap START", "یک کانفیگ انتخاب کن، بعد «شروع تست» رو بزن")
+        .replace("Route Tournament paused after an unexpected error • tap RESUME to retry", "تست به خاطر یک خطا متوقف شد • برای تلاش دوباره «ادامه» رو بزن")
+        .replace("Pause the Tournament before loading the last saved route list", "قبل از لود آخرین مسیر، مسابقه رو متوقف کن")
         .replace("Pause the Tournament before reloading the profile and network", "قبل از بارگذاری دوباره کانفیگ و شبکه، مسابقه رو متوقف کن")
         .replace("Reloading the current configuration and network…", "در حال بارگذاری دوباره کانفیگ و شبکه فعلی…")
         .replace("Route Tournament paused • use the current best route or resume", "مسابقه متوقف شده • از بهترین مسیر فعلی استفاده کن یا ادامه بده")
@@ -261,8 +281,8 @@ internal fun RouteSpeedTestScreen(
     }
     BackHandler(onBack = onBackClick)
     LaunchedEffect(controller) { controller.loadProfileLibrary() }
-    val rows = sortRouteRows(controller.visibleRows(), sortOption)
-    val rankedOrderKey = rows.fold(1L) { hash, row -> hash * 31L + row.candidateId.hashCode() }
+    val rows by remember(controller) { derivedStateOf { sortRouteRows(controller.visibleRows(), sortOption) } }
+    val rankedOrderKey = remember(rows) { rows.fold(1L) { hash, row -> hash * 31L + row.candidateId.hashCode() } }
     val progress = if (controller.phaseTotalCount <= 0) 0f else {
         controller.phaseCompletedCount.toFloat() / controller.phaseTotalCount.toFloat()
     }
@@ -298,24 +318,24 @@ internal fun RouteSpeedTestScreen(
         }
     }
 
-    val baseTextStyle = LocalTextStyle.current
-    val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
-    CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
+    PageDirection {
     ToolPageBackground(accent = RouteAccent) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(WindowInsets.safeDrawing.asPaddingValues()),
+                .pageSafeDrawingPadding(),
         ) {
             WideSplitColumn(
                 headerPadding = 12.dp,
                 header = {
                     Spacer(Modifier.height(7.dp))
+                    PageHeaderDirection {
                     RouteSpeedHeader(
                 loading = controller.loading,
                 onBackClick = onBackClick,
                 onRefresh = controller::refresh,
             )
+                    }
                 },
             ) {
             Spacer(Modifier.height(7.dp))
@@ -334,8 +354,8 @@ internal fun RouteSpeedTestScreen(
             )
             Spacer(Modifier.height(8.dp))
             CompactRouteTestSummary(
-                profileName = controller.profileName,
-                networkLabel = controller.networkLabel,
+                profileName = routeProfileDisplayName(controller.profileName),
+                networkLabel = localizedNetworkLabel(controller.networkLabel),
                 savedChampionLabel = controller.savedChampionLabel,
                 preparation = controller.preparationProgress,
                 stage = controller.currentStage,
@@ -440,7 +460,7 @@ internal fun RouteSpeedTestScreen(
                     EmptyRouteState(onRefresh = controller::refresh)
                 } else {
                     RouteTestReadyState(
-                        profileName = controller.profileLibrary.selectedProfile.name,
+                        profileName = routeProfileDisplayName(controller.profileLibrary.selectedProfile.name),
                         onStart = { fullTestConfirmationVisible = true },
                     )
                 }
@@ -451,6 +471,14 @@ internal fun RouteSpeedTestScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     itemsIndexed(rows, key = { _, row -> row.candidateId }) { index, row ->
+                        // A row that changes its rank slides to the new place.
+                        Box(
+                            Modifier.animateItem(
+                                fadeInSpec = UacMotion.standard(),
+                                placementSpec = UacMotion.standard(),
+                                fadeOutSpec = UacMotion.quick(),
+                            ),
+                        ) {
                         RouteResultCard(
                             rank = index + 1,
                             row = row,
@@ -460,6 +488,7 @@ internal fun RouteSpeedTestScreen(
                             testing = controller.testing,
                             onSelect = { controller.selectRoute(row.candidateId) },
                         )
+                        }
                     }
                     item { Spacer(Modifier.height(8.dp)) }
                 }
@@ -472,9 +501,17 @@ internal fun RouteSpeedTestScreen(
             onDismissRequest = { fullTestConfirmationVisible = false },
             containerColor = Color(0xFF101E2B),
             title = {
-                Text(homeText("Start Route Test?", "تست مسیر شروع بشه؟"), color = Color.White, fontWeight = FontWeight.SemiBold)
+                PageDirection {
+                    Text(
+                        homeText("Start Route Test?", "تست مسیر شروع بشه؟"),
+                        color = Color.White,
+                        fontSize = routeFontSize(18f, 20f),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             },
             text = {
+                PageDirection {
                 Text(
                     homeText(
                         if (controller.hasPreparedPlan) {
@@ -494,7 +531,9 @@ internal fun RouteSpeedTestScreen(
                     ),
                     color = UacColors.TextSecondary,
                     fontSize = routeFontSize(11f, 12.5f),
+                    lineHeight = routeFontSize(15f, 19f),
                 )
+                }
             },
             confirmButton = {
                 Button(
@@ -504,11 +543,13 @@ internal fun RouteSpeedTestScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF168FD3)),
                 ) {
-                    Text(homeText("START", "شروع"), fontWeight = FontWeight.Bold)
+                    Text(homeText("START", "شروع"), fontWeight = FontWeight.Bold, fontFamily = homeLocalizedFont())
                 }
             },
             dismissButton = {
-                TextButton(onClick = { fullTestConfirmationVisible = false }) { Text(homeText("CANCEL", "لغو")) }
+                TextButton(onClick = { fullTestConfirmationVisible = false }) {
+                    Text(homeText("CANCEL", "لغو"), fontFamily = homeLocalizedFont())
+                }
             },
         )
     }
@@ -564,10 +605,11 @@ private fun RouteSpeedHeader(
                 maxLines = 1,
             )
             Text(
-                homeText("Adaptive Tournament • Champion", "مسابقه تطبیقی • انتخاب برنده"),
+                homeText("Finds the best route for your connection", "بهترین مسیر اتصال رو پیدا می‌کنه"),
                 color = UacColors.TextSecondary,
                 fontSize = routeFontSize(9.5f, 11.5f),
-                maxLines = 1,
+                maxLines = 2,
+                textAlign = TextAlign.Center,
             )
         }
         RemoteIconButton(
@@ -637,7 +679,7 @@ private fun RouteTestProfileSelector(
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        selected?.name ?: homeText("No profile", "بدون کانفیگ"),
+                        selected?.let { routeProfileDisplayName(it.name) } ?: homeText("No profile", "بدون کانفیگ"),
                         color = Color.White,
                         fontSize = routeFontSize(10.5f, 12f),
                         fontWeight = FontWeight.SemiBold,
@@ -689,7 +731,7 @@ private fun RouteTestProfileSelector(
                     text = {
                         Column {
                             Text(
-                                profile.name,
+                                routeProfileDisplayName(profile.name),
                                 color = if (isSelected) RouteGreen else Color.White,
                                 fontSize = routeFontSize(10.5f, 12f),
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
@@ -1531,6 +1573,7 @@ private fun SavedRouteProfileDialog(
             }
         },
         title = {
+            PageDirection {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(homeText("Saved route profile", "پروفایل مسیر ذخیره‌شده"), color = Color.White, fontSize = routeFontSize(18f, 20f), fontWeight = FontWeight.SemiBold)
                 Text(
@@ -1543,8 +1586,10 @@ private fun SavedRouteProfileDialog(
                     lineHeight = routeFontSize(15f, 18f),
                 )
             }
+            }
         },
         text = {
+            PageDirection {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1609,9 +1654,10 @@ private fun SavedRouteProfileDialog(
                     details.backup?.let { SavedRouteBlock(homeText("BACKUP ROUTE", "مسیر پشتیبان"), it, RouteAmber) }
                 }
             }
+            }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text(homeText("CLOSE", "بستن"), color = RouteAccent, fontWeight = FontWeight.Bold) }
+            TextButton(onClick = onDismiss) { Text(homeText("CLOSE", "بستن"), color = RouteAccent, fontWeight = FontWeight.Bold, fontFamily = homeLocalizedFont()) }
         },
         dismissButton = {
             TextButton(onClick = onLoadFinalStage, enabled = finalStageAvailable) {
@@ -1625,6 +1671,7 @@ private fun SavedRouteProfileDialog(
                     },
                     fontSize = routeFontSize(10f, 11.5f),
                     fontWeight = FontWeight.Bold,
+                    fontFamily = homeLocalizedFont(),
                 )
             }
         },
@@ -1712,7 +1759,7 @@ private fun SavedRouteBlock(title: String, route: SavedRouteDetails, accent: Col
             DialogValue("Edge", route.edge, monospace = true)
             DialogValue("DNS Resolver", route.resolver)
             DialogValue("Fragment", route.fragment, monospace = true)
-            DialogValue("TUN MTU", route.mtu.toString())
+            if (PlatformFeatures.TUN_INTERFACE) DialogValue("TUN MTU", route.mtu.toString())
             DialogValue(
                 homeText("Compatibility", "سازگاری"),
                 if (route.directCompat) homeText("Direct compatibility", "اتصال مستقیم سازگار") else homeText("Adaptive route", "مسیر تطبیقی"),
@@ -1738,12 +1785,15 @@ private fun StageDetailsDialog(stage: RouteTournamentStage, onDismiss: () -> Uni
             }
         },
         title = {
+            PageDirection {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(localizedStageTitle(stage), color = Color.White, fontSize = routeFontSize(18f, 21f), fontWeight = FontWeight.SemiBold)
                 Text(homeText("Route Tournament stage", "مرحله مسابقه مسیرها"), color = RouteAccent, fontSize = routeFontSize(11f, 13f), fontWeight = FontWeight.Medium)
             }
+            }
         },
         text = {
+            PageDirection {
             Column(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 540.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1775,9 +1825,10 @@ private fun StageDetailsDialog(stage: RouteTournamentStage, onDismiss: () -> Uni
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+            }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text(homeText("GOT IT", "متوجه شدم"), color = RouteAccent, fontWeight = FontWeight.Bold) }
+            TextButton(onClick = onDismiss) { Text(homeText("GOT IT", "متوجه شدم"), color = RouteAccent, fontWeight = FontWeight.Bold, fontFamily = homeLocalizedFont()) }
         },
     )
 }
@@ -1896,7 +1947,7 @@ private fun RouteResultCard(
         shape = shape,
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize()
+            .animateContentSize(UacMotion.size)
             .border(
                 1.dp,
                 when {
@@ -1965,7 +2016,9 @@ private fun RouteResultCard(
                     if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.ChevronRight,
                     if (expanded) homeText("Hide details", "بستن جزئیات") else homeText("Show details", "نمایش جزئیات"),
                     tint = UacColors.TextSecondary,
-                    modifier = Modifier.size(16.dp),
+                    // The arrow of a closed row points the way the page runs.
+                    modifier = Modifier.size(16.dp)
+                        .scale(scaleX = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f, scaleY = 1f),
                 )
             }
             if (!expanded) {
@@ -2091,7 +2144,7 @@ private fun ExpandedRoutePanel(
                 ExpandedMetric(homeText("Upload", "آپلود"), formatThroughput(row.uploadKbps), RouteGreen, Modifier.weight(1f))
                 ExpandedMetric(homeText("Download", "دانلود"), formatThroughput(row.downloadKbps), Color(0xFF4A91FF), Modifier.weight(1f))
                 ExpandedMetric("TX/RX", "${row.txDelta}/${row.rxDelta}", RouteGreen, Modifier.weight(1f))
-                ExpandedMetric("MTU", if (row.mtuValidated) "${row.mtu} ✓" else row.mtu.toString(), if (row.mtuValidated) RouteGreen else RouteAmber, Modifier.weight(1f))
+                if (PlatformFeatures.TUN_INTERFACE) ExpandedMetric("MTU", if (row.mtuValidated) "${row.mtu} ✓" else row.mtu.toString(), if (row.mtuValidated) RouteGreen else RouteAmber, Modifier.weight(1f))
             }
             ExpandedDivider()
             ExpandedSectionHeader(Icons.Outlined.Shield, homeText("Health Summary", "خلاصه سلامت"))
@@ -2255,6 +2308,7 @@ private fun routeDiagnostics(row: RouteSpeedRow): List<Pair<String, String>> {
         val value = match.groupValues[2].trimEnd(',', ']', ')').take(26)
         if (label !in values && value.isNotBlank()) values[label] = value
     }
+    if (!PlatformFeatures.TUN_INTERFACE) values.keys.removeAll { it.startsWith("mtu", ignoreCase = true) }
     return values.entries.take(MAX_DIAGNOSTIC_CHIPS).map { it.key to it.value }
 }
 
@@ -2376,7 +2430,7 @@ private fun RouteTestReadyState(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     homeText(
-                        "$profileName is selected. Nothing starts until you tap the button.",
+                        "$profileName is selected. Nothing starts until you press the button.",
                         "کانفیگ ${ltr(profileName)} انتخاب شده و تا وقتی دکمه رو نزنی، هیچ تستی شروع نمی‌شه.",
                     ),
                     color = UacColors.TextSecondary,
@@ -2462,7 +2516,7 @@ private fun stageCompactDescription(stage: RouteTournamentStage, total: Int): St
 }
 
 private fun routeCardTitle(row: RouteSpeedRow): String =
-    "${friendlyResolver(row.resolverKey)} • ${row.fragmentKey} • MTU ${row.mtu}"
+    "${friendlyResolver(row.resolverKey)} • ${row.fragmentKey}" + if (PlatformFeatures.TUN_INTERFACE) " • MTU ${row.mtu}" else ""
 
 private fun friendlyResolver(value: String): String = when {
     value.contains("cloudflare", ignoreCase = true) -> "Cloudflare"
@@ -2503,6 +2557,8 @@ private fun ConfidenceSignalIndicator(
     }
     val barColor = confidenceColor(confidence)
     val barHeights = listOf(5.dp, 8.dp, 11.dp)
+    // Signal bars rise to the right in every language.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
     Row(
         modifier = modifier.semantics { this.contentDescription = contentDescription },
         horizontalArrangement = Arrangement.spacedBy(1.5.dp, Alignment.End),
@@ -2518,6 +2574,7 @@ private fun ConfidenceSignalIndicator(
                 )
             }
         }
+    }
     }
 }
 

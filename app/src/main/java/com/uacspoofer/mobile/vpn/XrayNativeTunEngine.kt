@@ -109,10 +109,6 @@ class XrayNativeTunEngine(private val context: VpnService) {
     }
 
 
-    /**
-     * Rebuild Xray routing on the existing TUN fd (no new VpnService interface).
-     * Used for Pause/Resume so the session stays up.
-     */
     @Synchronized
     fun reloadKeepingTun(
         edge: MciEdge,

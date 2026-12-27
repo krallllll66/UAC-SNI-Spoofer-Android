@@ -52,7 +52,6 @@
         </FrameLayout>
     </LinearLayout>
 
-    <!-- Each weighted cell starts from its natural width. The text fits the resulting width. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="21dp"

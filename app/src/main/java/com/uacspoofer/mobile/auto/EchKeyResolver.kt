@@ -12,19 +12,17 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URL
 import kotlin.random.Random
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** DNS wire helpers for the HTTPS (type 65) record that carries the ECH config list (unit-tested). */
 object EchDns {
     const val TYPE_HTTPS = 65
     private const val SVC_ECH = 5
 
-    /** ('cloudflare-ech.com', 'udp://1.1.1.1') for the domain+server form; blank domain for raw keys. */
     fun parseEchValue(value: String): Pair<String, String> {
         val v = value.trim()
         if (v.isEmpty() || isBase64List(v)) return "" to ""
@@ -36,7 +34,6 @@ object EchDns {
     fun hintedServer(hint: String): String? =
         Regex("^(?:udp://)?(\\d{1,3}(?:\\.\\d{1,3}){3})(?::53)?$").find(hint.trim())?.groupValues?.get(1)
 
-    /** Pull base64 `ech=` from Google-style DNS JSON HTTPS answers. */
     fun echFromDnsJson(body: String): String {
         val re = Regex("""ech="?([A-Za-z0-9+/]+={0,2})"?""")
         return re.findAll(body).map { it.groupValues[1] }.firstOrNull(::isBase64List).orEmpty()
@@ -65,7 +62,6 @@ object EchDns {
         return out.toByteArray()
     }
 
-    /** Base64 ECHConfigList from the first HTTPS answer carrying an `ech` SvcParam, else blank. */
     fun echFromResponse(msg: ByteArray, expectedId: Int? = null): String {
         if (msg.size < 12) return ""
         fun u16(at: Int) = ((msg[at].toInt() and 0xff) shl 8) or (msg[at + 1].toInt() and 0xff)
@@ -112,11 +108,6 @@ object EchDns {
     }
 }
 
-/**
- * Port of the desktop ech_keys.py: fetch the ECH key ourselves (hinted UDP resolver first, then the
- * system resolver and DoH), on sockets bound to the underlying network, 3 s per stage, cache per
- * domain. Falls back to the cached key, and as a last resort hands Xray the original value.
- */
 class EchKeyResolver(
     private val store: AutoConfigStore,
     private val network: Network?,
@@ -140,9 +131,6 @@ class EchKeyResolver(
         }.distinct()
         var result = race(udpServers.map { server -> "udp $server" to suspend { queryUdp(domain, server) } })
         if (result == null) {
-            // On MCI, UDP type-65 and Cloudflare DoH are often stripped; Google DoH by bare
-            // IP (JSON /resolve and wire /dns-query) still returns the ECHConfigList without
-            // ever dialing the filtered cloudflare-ech.com SNI.
             val second = systemDns.take(3).map { addr -> "system ${addr.hostAddress}" to suspend { queryUdp(domain, addr.hostAddress.orEmpty()) } } +
                 DOH_IP_JSON.map { url -> "doh-json ${url.substringAfter("//").substringBefore('/')}" to suspend { queryDohJson(domain, url) } } +
                 DOH_IP_WIRE.map { url -> "doh ${url.substringAfter("//").substringBefore('/')}" to suspend { queryDoh(domain, url) } } +
@@ -164,25 +152,24 @@ class EchKeyResolver(
 
     private suspend fun race(fetchers: List<Pair<String, suspend () -> String>>): Pair<String, String>? {
         if (fetchers.isEmpty()) return null
-        return coroutineScope {
-            val results = Channel<Pair<String, String>>(fetchers.size)
-            val jobs = fetchers.map { (label, fetch) ->
-                launch(Dispatchers.IO) {
-                    val key = runCatching { fetch() }.getOrDefault("")
-                    results.send(key to label)
-                }
+        val lookups = CoroutineScope(Dispatchers.IO)
+        val results = Channel<Pair<String, String>>(fetchers.size)
+        fetchers.forEach { (label, fetch) ->
+            lookups.launch {
+                val key = runCatching { fetch() }.getOrDefault("")
+                results.send(key to label)
             }
-            try {
-                withTimeoutOrNull(STAGE_DEADLINE_MS) {
-                    repeat(fetchers.size) {
-                        val (key, label) = results.receive()
-                        if (EchDns.isBase64List(key)) return@withTimeoutOrNull key to label
-                    }
-                    null
+        }
+        return try {
+            withTimeoutOrNull(STAGE_DEADLINE_MS) {
+                repeat(fetchers.size) {
+                    val (key, label) = results.receive()
+                    if (EchDns.isBase64List(key)) return@withTimeoutOrNull key to label
                 }
-            } finally {
-                jobs.forEach { it.cancel() }
+                null
             }
+        } finally {
+            lookups.cancel()
         }
     }
 
@@ -219,7 +206,6 @@ class EchKeyResolver(
         }
     }
 
-    /** Google JSON DoH (`/resolve?name=&type=HTTPS`); works on MCI when hostname DoH is blocked. */
     private fun queryDohJson(domain: String, baseUrl: String): String {
         val url = URL("$baseUrl?name=${java.net.URLEncoder.encode(domain, Charsets.UTF_8.name())}&type=HTTPS")
         val connection = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
@@ -240,13 +226,10 @@ class EchKeyResolver(
 
     companion object {
         val UDP_RESOLVERS = listOf("1.1.1.1", "1.0.0.1", "8.8.8.8", "9.9.9.9")
-        /** Hostname DoH; often blocked on MCI together with cloudflare-ech.com SNI. */
         val DOH_RESOLVERS = listOf("https://1.1.1.1/dns-query", "https://dns.google/dns-query")
-        /** Google DoH by bare IP — same path the Windows build uses when MCI strips the rest. */
         val DOH_IP_JSON = listOf("https://8.8.8.8/resolve", "https://8.8.4.4/resolve")
         val DOH_IP_WIRE = listOf("https://8.8.8.8/dns-query", "https://8.8.4.4/dns-query")
         const val STAGE_DEADLINE_MS = 3_000L
-        /** Cloudflare rotates ECH keys; a key younger than this is used without a refetch. */
         const val FRESH_MS = 60L * 60 * 1000
     }
 }

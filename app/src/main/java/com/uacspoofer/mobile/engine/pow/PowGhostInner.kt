@@ -11,16 +11,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Make-before-break Psiphon for quality retunes (ghost handover).
- *
- * A second Psiphon starts in :uacpow2 on [PowGhostHandover.SHADOW_SOCKS_PORT]
- * while tunnel 1 keeps carrying traffic. Only when it connects does the relay
- * move to it; if it does not connect within the timeout it is thrown away and
- * the working tunnel is never touched. Lives for seconds, so the battery cost
- * is one extra handshake. Never used together with the tunnel pool (which owns
- * :uacpow2) and never with the screen off.
- */
 internal class PowGhostInner(
     private val vpn: VpnService,
     private val onBytes: (Long, Long) -> Unit,
@@ -31,7 +21,6 @@ internal class PowGhostInner(
 
     val active: Boolean get() = client != null
 
-    /** Returns the ghost's SOCKS port once connected, or 0 (ghost already discarded). */
     suspend fun warm(primaryConfig: String, timeoutMs: Long): Int {
         release("replaced")
         val gen = generation.incrementAndGet()
@@ -76,7 +65,6 @@ internal class PowGhostInner(
         AppLogRepository.info(LogSource.POW, "Ghost Psiphon stopped ($reason)")
     }
 
-    /** Never suspends; for hard teardown. */
     fun forceRelease() {
         generation.incrementAndGet()
         val old = client ?: return

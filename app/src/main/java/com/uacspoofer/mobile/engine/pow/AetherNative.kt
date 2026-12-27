@@ -8,7 +8,6 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
 object AetherNative {
-    // Teardown runs for inactive engines too. Only an explicit PoW operation loads its core.
     private val libraryLoad = lazy {
         runCatching {
             System.loadLibrary("aether")
@@ -31,41 +30,28 @@ object AetherNative {
 
     fun prepare(config: String): TunnelAddresses {
         checkAvailable()
-        // When the user chose OOB-only and there is no identity yet, try the
-        // Java SslSocket+OOB lane first (desktop keyfetch-net parity). BoringSSL
-        // OOB on Android often completes the TLS handshake then gets 0 HTTP bytes.
         runCatching {
-            val json = JSONObject(config)
-            if (json.optString("api_camo") == "oob") {
-                val path = json.optString("config_path")
-                if (path.isNotBlank()) {
-                    val file = java.io.File(path)
-                    if (!file.exists()) {
-                        val ok = OobKeyFetch.tryFetch(file)
-                        android.util.Log.i("UAC-POW", "Key: java-oob tryFetch returned $ok")
-                    }
-                }
+            javaKeyTarget(JSONObject(config))?.let { target ->
+                val ok = OobKeyFetch.tryFetch(target.file, forMasque = target.forMasque)
+                android.util.Log.i("UAC-POW", "Key: java-oob tryFetch returned $ok")
             }
         }.onFailure { err ->
             android.util.Log.e("UAC-POW", "Key: java-oob lane crashed: ${err.javaClass.simpleName}: ${err.message}", err)
         }
-        // Defensive: rewrite identity PEMs if an older build left blank lines in cert_pem.
-        runCatching {
-            val path = JSONObject(config).optString("config_path")
-            if (path.isNotBlank()) {
-                val file = java.io.File(path)
-                if (PemUtil.sanitizeIdentityFile(file)) {
-                    android.util.Log.i("UAC-POW", "Key: sanitized blank lines out of identity PEM")
-                }
-            }
-        }
+        sanitizeSavedIdentity(config)
         check(nativePrepare(config) == 0) { nativeLastError().ifBlank { "prepare failed" } }
         val result = JSONObject(nativeLastResult())
         when (JSONObject(config).optString("masque_transport")) {
             PowCoreConfig.NATIVE_H3_EXPERIMENTAL ->
                 check(result.optBoolean("h3_experimental")) { "This native core does not support experimental HTTP/3" }
+            PowCoreConfig.NATIVE_H3_STUN ->
+                check(result.optBoolean("h3_stun")) {
+                    "This native core does not support ${PowCoreConfig.H3_STUN_LABEL}"
+                }
             PowCoreConfig.NATIVE_H3_OVER_H2 ->
                 check(result.optBoolean("h3_over_h2")) { "This native core does not support HTTP/3 over HTTP/2" }
+            PowCoreConfig.NATIVE_XHOPE ->
+                check(result.optBoolean("xhope")) { "This native core does not support XHope" }
         }
         return TunnelAddresses(
             result.getString("ipv4"),
@@ -75,15 +61,19 @@ object AetherNative {
         )
     }
 
+    internal data class JavaKeyTarget(val file: java.io.File, val forMasque: Boolean)
+
+    internal fun javaKeyTarget(config: JSONObject): JavaKeyTarget? {
+        if (config.optString("api_camo") != PowCoreConfig.KEY_OOB) return null
+        val wireGuard = if (config.optString("protocol") == "masque") "" else config.optString("wireguard_config_path")
+        val path = wireGuard.ifBlank { config.optString("config_path") }.ifBlank { return null }
+        return JavaKeyTarget(java.io.File(path), forMasque = wireGuard.isBlank()).takeIf { !it.file.exists() }
+    }
+
     @Volatile
     private var prepareThread: Thread? = null
     private val prepareGeneration = AtomicLong(0L)
 
-    /**
-     * Runs the blocking native prepare (key race, certificate renewal) on its own
-     * thread so the caller can be cancelled. Cancelling the caller asks the native
-     * core to abort the prepare and returns immediately instead of waiting for it.
-     */
     suspend fun prepareCancellable(config: String): TunnelAddresses {
         awaitPrepareIdle(PREPARE_IDLE_WAIT_MS)
         val generation = prepareGeneration.incrementAndGet()
@@ -102,7 +92,6 @@ object AetherNative {
         }
     }
 
-    /** Non-blocking: keeps asking the native core to drop an in-flight prepare until it returns. */
     fun abortPrepare() {
         if (!loaded) return
         val worker = prepareThread ?: return
@@ -137,7 +126,32 @@ object AetherNative {
 
     fun startProxy(config: String): Int {
         checkAvailable()
+        sanitizeSavedIdentity(config)
+        idle = false
         return nativeStartProxy(config)
+    }
+
+    @Volatile private var idle = false
+    @Volatile private var idleSupported = true
+
+    @Synchronized
+    fun setIdle(value: Boolean) {
+        if (!loaded || !idleSupported || (value && idle)) return
+        try {
+            nativeSetIdle(value)
+            idle = value
+        } catch (_: UnsatisfiedLinkError) {
+            idleSupported = false
+        }
+    }
+
+    private fun sanitizeSavedIdentity(config: String) {
+        runCatching {
+            val path = JSONObject(config).optString("config_path")
+            if (path.isNotBlank() && PemUtil.sanitizeIdentityFile(java.io.File(path))) {
+                android.util.Log.i("UAC-POW", "Key: sanitized blank lines out of identity PEM")
+            }
+        }
     }
 
     internal fun lastResult(): String = nativeLastResult()
@@ -150,6 +164,12 @@ object AetherNative {
     fun isRunning(): Boolean = loaded && nativeIsRunning()
 
     fun isReady(): Boolean = loaded && nativeIsReady()
+
+    internal fun nextAutoRoute(): Boolean = loaded && nativeNextAutoRoute()
+
+    internal fun confirmAutoRoute() {
+        if (loaded) nativeConfirmAutoRoute()
+    }
 
     fun lastError(): String = if (available) nativeLastError() else unavailableReason
 
@@ -174,6 +194,9 @@ object AetherNative {
     @JvmStatic private external fun nativeLastResult(): String
     @JvmStatic private external fun nativeStartProxy(config: String): Int
     @JvmStatic private external fun nativeStop(): Int
+    @JvmStatic private external fun nativeNextAutoRoute(): Boolean
+    @JvmStatic private external fun nativeConfirmAutoRoute()
+    @JvmStatic private external fun nativeSetIdle(idle: Boolean)
     @JvmStatic private external fun nativeCancelPrepare(): Int
     @JvmStatic private external fun nativeIsRunning(): Boolean
     @JvmStatic private external fun nativeIsReady(): Boolean

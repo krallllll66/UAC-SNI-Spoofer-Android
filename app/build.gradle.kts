@@ -47,7 +47,7 @@ android {
         applicationId = "com.scdcor.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 599
+        versionCode = 664
         versionName = "2.1.8-scdcor"
 
         // CI passes -PscdBuild=<run number>; matches the release tag scd-cor-<n> used by the in-app updater.
@@ -78,9 +78,6 @@ android {
         }
         if (releaseSigningAvailable) {
             create("release") {
-                // AGP 8.7 has no lineage field. This pre-signs with the original key.
-                // signReleaseWithRotation re-signs with that key plus the new key:
-                // API 24-32 keep the original certificate, API 33+ use the new one.
                 storeFile = signingPropertiesFile.parentFile.resolve(signingProperties.getProperty("storeFile"))
                 storePassword = signingProperties.getProperty("storePassword")
                 keyAlias = signingProperties.getProperty("keyAlias")
@@ -115,7 +112,6 @@ android {
                 "proguard-rules.pro",
             )
         }
-        // Release optimization with isolated render fixtures; never shipped as release.
         create("benchmark") {
             initWith(getByName("release"))
             matchingFallbacks += listOf("release")
@@ -158,6 +154,10 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    testOptions {
+        unitTests.all { it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 4).coerceIn(1, 5) }
     }
 
     buildFeatures {

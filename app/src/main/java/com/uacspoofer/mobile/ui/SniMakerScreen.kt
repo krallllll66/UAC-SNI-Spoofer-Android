@@ -91,6 +91,8 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.uacspoofer.mobile.platform.PlatformBackArrow
+import com.uacspoofer.mobile.platform.PlatformFullHeader
 import com.uacspoofer.mobile.profiles.SniCandidateStage
 import com.uacspoofer.mobile.ui.theme.UacColors
 
@@ -122,20 +124,18 @@ internal fun SniMakerScreen(
         }
     }
 
-    val baseTextStyle = LocalTextStyle.current
-    val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
-    CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
+    PageDirection {
     ToolPageBackground(accent = accent) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(WindowInsets.safeDrawing.asPaddingValues()),
+                .pageSafeDrawingPadding(),
         ) {
             WideSplitColumn(
                 headerPadding = 14.dp,
                 header = {
                     Spacer(Modifier.height(7.dp))
-                    MakerTopBar(
+                    PageHeaderDirection { PlatformFullHeader { MakerTopBar(
                 total = controller.rows.size,
                 healthy = controller.healthyCount,
                 testing = controller.testing,
@@ -144,7 +144,7 @@ internal fun SniMakerScreen(
                 onSettingsClick = { settingsSheetVisible = true },
                 canClear = controller.rows.isNotEmpty() || controller.loading || controller.testing || controller.saving,
                 onClearClick = { clearConfirmationVisible = true },
-            )
+            ) } }
                 },
             ) {
             Spacer(Modifier.height(11.dp))
@@ -210,8 +210,9 @@ internal fun SniMakerScreen(
         AlertDialog(
             onDismissRequest = { clearConfirmationVisible = false },
             containerColor = Color(0xFF101E2B),
-            title = { Text(homeText("Clear results?", "نتیجه‌ها پاک بشن؟"), color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold) },
+            title = { PageDirection { Text(homeText("Clear results?", "نتیجه‌ها پاک بشن؟"), color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold) } },
             text = {
+                PageDirection {
                 Text(
                     if (controller.loading || controller.testing || controller.saving) {
                         homeText(
@@ -225,6 +226,7 @@ internal fun SniMakerScreen(
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
                 )
+                }
             },
             confirmButton = {
                 Button(
@@ -273,14 +275,15 @@ private fun MakerTopBar(
         ) {
             Icon(Icons.Outlined.Menu, homeText("Open navigation", "بازکردن منو"), tint = Color.White, modifier = Modifier.size(22.dp))
         }
+        PlatformBackArrow()
         Column(Modifier.weight(1f)) {
             Text(
                 homeText("Config Maker", "ساخت کانفیگ"),
                 color = Color.White,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false,
+                lineHeight = 22.sp,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
@@ -291,7 +294,8 @@ private fun MakerTopBar(
                 },
                 color = UacColors.TextSecondary,
                 fontSize = 9.8.sp,
-                maxLines = 1,
+                lineHeight = 13.sp,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
@@ -381,7 +385,8 @@ private fun MakerProgressStrip(
                     color = Color(0xFFC9D8E5),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+                    lineHeight = 16.sp,
+                    maxLines = 2,
                 )
                 Spacer(Modifier.height(6.dp))
                 LinearProgressIndicator(
@@ -479,7 +484,16 @@ private fun MakerResultsTable(
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 items(rows, key = { it.profile.id }) { row ->
-                    MakerResultCard(row = row, onToggle = { onToggle(row.profile.id) })
+                    // A card that changes its place after sorting slides there.
+                    Box(
+                        Modifier.animateItem(
+                            fadeInSpec = UacMotion.standard(),
+                            placementSpec = UacMotion.standard(),
+                            fadeOutSpec = UacMotion.quick(),
+                        ),
+                    ) {
+                        MakerResultCard(row = row, onToggle = { onToggle(row.profile.id) })
+                    }
                 }
                 item { Spacer(Modifier.height(4.dp)) }
             }
@@ -587,7 +601,7 @@ private fun MakerResultCard(row: MakerConfigRow, onToggle: () -> Unit) {
                 color = if (row.marked) statusColor.copy(alpha = 0.78f) else Color(0xFF1A405A),
                 shape = shape,
             )
-            .animateContentSize()
+            .animateContentSize(UacMotion.size)
             .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
         Row(
@@ -836,7 +850,7 @@ private fun MakerResultRowFull(row: MakerConfigRow, onToggle: () -> Unit) {
                     .padding(start = 37.dp, end = 8.dp, bottom = 8.dp)
                     .background(candidateColor.copy(alpha = 0.075f), RoundedCornerShape(9.dp))
                     .border(0.5.dp, candidateColor.copy(alpha = 0.24f), RoundedCornerShape(9.dp))
-                    .animateContentSize()
+                    .animateContentSize(UacMotion.size)
                     .clickable { detailsExpanded = !detailsExpanded }
                     .padding(horizontal = 9.dp, vertical = 7.dp),
             ) {
@@ -1066,6 +1080,7 @@ private fun ImportSourceSheet(
             )
         },
     ) {
+        PageDirection {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1201,6 +1216,7 @@ private fun ImportSourceSheet(
                 )
             }
         }
+        }
     }
     }
 }
@@ -1266,6 +1282,7 @@ private fun TestSettingsSheet(
             )
         },
     ) {
+        PageDirection {
         Column(
             modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 18.dp, end = 18.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(13.dp),
@@ -1341,6 +1358,7 @@ private fun TestSettingsSheet(
                     Text(homeText("DONE", "انجام شد"), fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
+        }
         }
     }
     }

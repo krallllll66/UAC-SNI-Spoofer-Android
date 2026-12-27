@@ -8,29 +8,21 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 
-/**
- * Behaviour probe from the desktop first-run wizard: real HTTPS `/cdn-cgi/trace` to Cloudflare edges
- * with SNI cloudflare-ech.com, then the same with a filtered SNI (chatgpt.com) and the ClientHello
- * cut into 8-byte TCP segments. Survives fragmentation -> IP-type DPI; killed -> SNI-type DPI.
- * Sockets are bound to the underlying network, outside the VPN.
- */
 class DpiProbe(private val network: Network?) {
     data class Counts(val reachable: Int, val fragOk: Int)
 
     suspend fun run(ips: List<String> = PROBE_IPS): Counts = coroutineScope {
-        val plain = ips.map { ip -> async(Dispatchers.IO) { ip to tlsHttpProbe(ip, OUTER_SNI, 0) } }.awaitAll()
+        val plain = ips.map { ip -> async { ip to withoutWaiting { tlsHttpProbe(ip, OUTER_SNI, 0) } } }.awaitAll()
         val good = plain.filter { it.second }.map { it.first }.take(WANT)
         if (good.isEmpty()) return@coroutineScope Counts(0, 0)
-        val frag = good.map { ip -> async(Dispatchers.IO) { tlsHttpProbe(ip, FILTERED_SNI, 8) } }.awaitAll()
+        val frag = good.map { ip -> async { withoutWaiting { tlsHttpProbe(ip, FILTERED_SNI, 8) } } }.awaitAll()
         Counts(good.size, frag.count { it })
     }
 
-    /** Never throws. [chunk] > 0 splits the first TLS flight into [chunk]-byte segments. */
     internal fun tlsHttpProbe(ip: String, sni: String, chunk: Int, timeoutMs: Int = TIMEOUT_MS): Boolean = runCatching {
         val socket = network?.socketFactory?.createSocket() ?: Socket()
         socket.use { s ->

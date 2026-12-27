@@ -6,6 +6,7 @@ import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
 import com.uacspoofer.mobile.logging.AppLogRepository
+import java.util.Locale
 import kotlin.math.abs
 
 internal data class RuntimeSnapshot(
@@ -153,7 +154,7 @@ internal class RuntimeDiagnosticsSampler(context: Context) {
 
         fun bytesToMb(bytes: Long): Float = bytes / (1024f * 1024f)
 
-        fun formatMb(bytes: Long): String = "%.1f MB".format(bytesToMb(bytes))
+        fun formatMb(bytes: Long): String = homeLtr(String.format(Locale.US, "%.1f MB", bytesToMb(bytes)))
 
         internal fun slopeMbPerMin(history: Collection<Long>): Float {
             val values = history.map { bytesToMb(it) }

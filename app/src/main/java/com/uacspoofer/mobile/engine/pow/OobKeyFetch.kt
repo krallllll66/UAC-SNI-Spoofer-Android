@@ -10,8 +10,8 @@ import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.math.ec.rfc7748.X25519
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
-import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.ByteArrayOutputStream
@@ -41,6 +41,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -49,12 +50,6 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509ExtendedTrustManager
 
-/**
- * Android SslSocket + TCP urgent-byte OOB lane, mirroring desktop keyfetch-net.ps1
- * (the .NET/SChannel path that got KEY=YES). Used when api_camo=oob and no
- * identity is on disk yet: BoringSSL OOB on bionic often handshakes then hangs
- * on POST /reg with 0 response bytes.
- */
 internal object OobKeyFetch {
     private const val TAG = "UAC-POW"
     private const val HOST = "api.cloudflareclient.com"
@@ -64,7 +59,6 @@ internal object OobKeyFetch {
     private data class Method(val name: String, val mode: String, val sniRel: Int)
 
     private val METHODS = listOf(
-        // Match native Android auto order (account.rs / oob.rs): nottl + plain/andr/split first.
         Method("oob-byte0-nottl", "oob", -1),
         Method("disoob-byte0-ttl1-plain", "disoobplain", -1),
         Method("disoob-byte0-ttl1-andr", "disoobandr", -1),
@@ -73,7 +67,13 @@ internal object OobKeyFetch {
         Method("oob-insni+5-ttl1", "oobttl", 5),
     )
 
-    private val fetchLock = Any()
+    private val fetchLock = ReentrantLock()
+
+    @Volatile private var open: Socket? = null
+
+    fun abort() {
+        runCatching { open?.close() }
+    }
 
     @Volatile
     private var vpnService: VpnService? = null
@@ -89,28 +89,39 @@ internal object OobKeyFetch {
         }
     }
 
-    fun tryFetch(identityFile: File, directService: VpnService? = null): Boolean = synchronized(fetchLock) {
+    fun tryFetch(identityFile: File, directService: VpnService? = null, forMasque: Boolean = true): Boolean {
+        fetchLock.lockInterruptibly()
+        try {
+            return fetch(identityFile, directService, forMasque)
+        } finally {
+            open = null
+            fetchLock.unlock()
+        }
+    }
+
+    private fun fetch(identityFile: File, directService: VpnService?, forMasque: Boolean): Boolean {
         note("Key: java-oob lane starting (SslSocket + MSG_OOB, desktop keyfetch-net parity)")
         val ips = resolveIps()
         note("Key: java-oob target IPs ${ips.joinToString(", ")}")
-        val masque = try {
+        val masque = if (!forMasque) null else try {
             MasqueCred.generate()
         } catch (e: Exception) {
             note("Key: java-oob MASQUE cred generate failed: ${e.javaClass.simpleName}: ${e.message}")
             throw e
         }
-        note("Key: java-oob MASQUE cred ready")
-        var fails = 0
+        if (masque != null) note("Key: java-oob MASQUE cred ready")
+        val misses = OobKeyFile.Misses()
+        val incomplete = OobKeyFile.Misses()
         for (method in METHODS) {
             if (Thread.currentThread().isInterrupted) return false
-            // Skip separate probe handshake — register on first OOB connection.
             var ip = ips.first()
             note("Key: java-oob ${method.name} registering via $ip (no separate probe)")
             val wg = makeWgKey()
+            val wgPublic = Base64.encodeToString(wgPublicKey(wg), Base64.NO_WRAP)
             val tos = utcNow()
             val serial = UUID.randomUUID().toString().replace("-", "").take(16)
             val regBody =
-                """{"key":"$wg","install_id":"","fcm_token":"","tos":"$tos","model":"PC","serial_number":"$serial","os_version":"","key_type":"curve25519","tunnel_type":"wireguard","locale":"en_US"}"""
+                """{"key":"$wgPublic","install_id":"","fcm_token":"","tos":"$tos","model":"PC","serial_number":"$serial","os_version":"","key_type":"curve25519","tunnel_type":"wireguard","locale":"en_US"}"""
             val r1 = http(ip, method, "POST", API, regBody, null, directService)
             val c1 = r1.code
             if (c1 == 429) {
@@ -119,79 +130,57 @@ internal object OobKeyFetch {
             }
             if (c1 != 200) {
                 note("Key: java-oob ${method.name} register=$c1 KEY=NO detail=${r1.body.take(160)}")
-                fails += 1
-                // Cap Java burn so native connect_protected OOB can start (phone users have no desktop key).
-                if (fails >= 3) {
-                    note("Key: java-oob stopping after $fails KEY=NO; handing off to native OOB")
+                if (misses.endsFetch(pauseMs = 400)) {
+                    note("Key: java-oob stopping after ${misses.count} KEY=NO; handing off to native OOB")
                     return false
                 }
-                Thread.sleep(400)
                 continue
             }
-            val j0 = runCatching { JSONObject(r1.body) }.getOrNull()
-            val id = j0?.optString("id").orEmpty()
-            val token = j0?.optString("token").orEmpty()
-            if (j0 == null || id.isBlank() || token.isBlank()) {
+            val account = OobKeyFile.account(r1.body)
+            if (account == null) {
                 note("Key: java-oob ${method.name} register ok but no id/token")
                 Thread.sleep(900)
                 continue
             }
-            val j = j0
-            val patchBody =
-                """{"key":"${masque.spkiB64}","key_type":"secp256r1","tunnel_type":"masque"}"""
-            val r2 = http(ip, method, "PATCH", "$API/$id", patchBody, token, directService)
-            if (r2.code != 200) {
+            val (id, token) = account
+            val fault = OobKeyFile.fault(r1.body)
+            if (fault != null) {
+                note("Key: java-oob ${method.name} register=200 KEY=NO: $fault; no key file written")
+                runCatching { http(ip, method, "DELETE", "$API/$id", null, token, directService) }
+                if (incomplete.endsFetch(pauseMs = 900)) {
+                    note("Key: java-oob stopping after ${incomplete.count} KEY=NO: the server gives no complete key now")
+                    return false
+                }
+                continue
+            }
+            val r2 = masque?.let {
+                val patchBody = """{"key":"${it.spkiB64}","key_type":"secp256r1","tunnel_type":"masque"}"""
+                http(ip, method, "PATCH", "$API/$id", patchBody, token, directService)
+            }
+            if (r2 != null && r2.code != 200) {
                 note("Key: java-oob ${method.name} register=200 MASQUE=${r2.code} KEY=NO; cleaning up")
                 runCatching { http(ip, method, "DELETE", "$API/$id", null, token, directService) }
                 Thread.sleep(900)
                 continue
             }
-            val peerPub = j.optJSONObject("config")
-                ?.optJSONArray("peers")
-                ?.optJSONObject(0)
-                ?.optString("public_key")
-                .orEmpty()
-            if (peerPub.isBlank()) {
-                note("Key: java-oob ${method.name} missing peer public key")
+            val unwritten = OobKeyFile.write(
+                identityFile,
+                registered = r1.body,
+                enrolled = r2?.body,
+                wgPrivate = Base64.encodeToString(wg, Base64.NO_WRAP),
+                certPem = masque?.certPem.orEmpty(),
+                keyPem = masque?.keyPem.orEmpty(),
+            )
+            if (unwritten != null) {
+                note("Key: java-oob ${method.name} register=200 KEY=NO: $unwritten; no key file written")
                 runCatching { http(ip, method, "DELETE", "$API/$id", null, token, directService) }
+                if (incomplete.endsFetch(pauseMs = 900)) {
+                    note("Key: java-oob stopping after ${incomplete.count} KEY=NO: the server gives no complete key now")
+                    return false
+                }
                 continue
             }
-            val ipv4 = j.optJSONObject("config")?.optJSONObject("interface")
-                ?.optJSONObject("addresses")?.optString("v4").orEmpty()
-            val ipv6 = j.optJSONObject("config")?.optJSONObject("interface")
-                ?.optJSONObject("addresses")?.optString("v6").orEmpty()
-            var assigned = endpointHost(
-                j.optJSONObject("config")?.optJSONArray("peers")
-                    ?.optJSONObject(0)?.optJSONObject("endpoint")?.optString("v4"),
-            )
-            runCatching {
-                val j2 = JSONObject(r2.body)
-                val ep2 = endpointHost(
-                    j2.optJSONObject("config")?.optJSONArray("peers")
-                        ?.optJSONObject(0)?.optJSONObject("endpoint")?.optString("v4"),
-                )
-                if (ep2.isNotBlank()) assigned = ep2
-            }
-            val clientId = j.optJSONObject("config")?.optString("client_id").orEmpty().ifBlank { "AAAA" }
-            val org = j.optJSONObject("account")?.optString("organization").orEmpty()
-            val gw = j.optJSONObject("config")?.optJSONObject("services")
-                ?.optString("http_proxy").orEmpty()
-            writeToml(
-                identityFile,
-                id = id,
-                token = token,
-                certPem = masque.certPem,
-                keyPem = masque.keyPem,
-                ipv4 = ipv4,
-                ipv6 = ipv6,
-                wgPrivate = wg,
-                peerPub = peerPub,
-                clientId = clientId,
-                org = org,
-                gw = gw,
-                assigned = assigned,
-            )
-            note("Key: java-oob ${method.name} register=200 MASQUE=200 KEY=YES via $ip; wrote ${identityFile.name}")
+            note("Key: java-oob ${method.name} register=200 MASQUE=${r2?.code ?: "no"} KEY=YES via $ip; wrote ${identityFile.name}")
             return true
         }
         note("Key: java-oob: no method produced a key")
@@ -199,7 +188,6 @@ internal object OobKeyFetch {
     }
 
     private fun resolveIps(): List<String> {
-        // Keep the two proven anycast edges; DNS may be filtered on MCI.
         return DEFAULT_IPS
     }
 
@@ -250,7 +238,6 @@ internal object OobKeyFetch {
             val rbody = if (hdrEnd >= 0) raw.substring(hdrEnd + 4) else raw
             HttpResult(code, rbody)
         }
-        // Single attempt per method: second try on same filtered path just burns ~20s.
         return runCatching { once() }.getOrElse { HttpResult(0, it.javaClass.simpleName + ":" + it.message) }
     }
 
@@ -263,7 +250,6 @@ internal object OobKeyFetch {
         val deadline = System.currentTimeMillis() + 8_000
         while (System.currentTimeMillis() < deadline) {
             if (bis.available() == 0) {
-                // Still try a blocking read with socket timeout already set.
             }
             val n = try {
                 bis.read(buf)
@@ -291,12 +277,9 @@ internal object OobKeyFetch {
     }
 
     private fun openSsl(ip: String, method: Method, directService: VpnService? = null): OobSession {
-        // Conscrypt writes ClientHello to the FD and bypasses getOutputStream().
-        // Local bridge forces the hello through our pump so MSG_OOB can run
-        // (desktop keyfetch-net / SslStream-over-socket parity).
-        // Protect BEFORE connect (native connect_protected parity). Connecting
-        // first can bind the socket into the VPN routing table on some ROMs.
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("key fetch was stopped")
         val remote = Socket()
+        open = remote
         remote.tcpNoDelay = true
         remote.soTimeout = 8_000
         val vpn = directService ?: vpnService
@@ -324,7 +307,6 @@ internal object OobKeyFetch {
         val params = ssl.sslParameters
         if (directService != null) params.endpointIdentificationAlgorithm = "HTTPS"
         params.serverNames = listOf(SNIHostName(HOST))
-        // Match C#: no ALPN. Do NOT call setApplicationProtocols - API 29+ only.
         ssl.sslParameters = params
         ssl.soTimeout = 8_000
         return OobSession(ssl, bridge)
@@ -350,10 +332,6 @@ internal object OobKeyFetch {
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
-    /**
-     * Accepts one local SSLSocket peer and pumps bytes to [remote], applying
-     * TCP urgent-byte desync on the first complete TLS record (type 0x16).
-     */
     private class OobBridge(
         private val remote: Socket,
         private val mode: String,
@@ -386,7 +364,6 @@ internal object OobKeyFetch {
         fun connectLocal(): Socket {
             val s = Socket()
             s.tcpNoDelay = true
-            // Wait briefly for accept thread.
             var last: Exception? = null
             for (i in 0 until 50) {
                 try {
@@ -416,7 +393,6 @@ internal object OobKeyFetch {
                     }
                     pending.write(buf, 0, n)
                     val all = pending.toByteArray()
-                    // Wait for a complete TLS record before desync.
                     if (all.size < 5) continue
                     val recLen = ((all[3].toInt() and 0xff) shl 8) or (all[4].toInt() and 0xff)
                     val need = 5 + recLen
@@ -469,7 +445,6 @@ internal object OobKeyFetch {
                 off = (if (so < 0) 0 else so) + sniRel
                 if (off < 0 || off >= ch.size) off = 0
             }
-            // C# / aether: restore TTL right after urgent/prefix; pause BEFORE normal hello.
             when (mode) {
                 "plain" -> out.write(ch)
                 "disoob", "disoobandr" -> {
@@ -552,8 +527,6 @@ internal object OobKeyFetch {
                 val now = System.currentTimeMillis()
                 val notBefore = Date(now - 86_400_000L)
                 val notAfter = Date(now + 365L * 86_400_000L)
-                // Android P+: BC must not supply Signature.SHA256withECDSA (platform does).
-                // Keep BC for ASN.1 cert builder only; sign + convert via platform JCA.
                 val dn = X500Name("CN=Cloudflare")
                 val builder = JcaX509v3CertificateBuilder(
                     dn,
@@ -567,8 +540,6 @@ internal object OobKeyFetch {
                 val cert = JcaX509CertificateConverter().getCertificate(builder.build(signer))
                 return MasqueCred(
                     spkiB64 = spki,
-                    // NO_WRAP + PemUtil: Base64.DEFAULT inserts 76-col newlines that
-                    // become blank PEM lines when re-chunked to 64 -> BoringSSL NOT_PROC_TYPE.
                     certPem = PemUtil.fromDer("CERTIFICATE", cert.encoded),
                     keyPem = PemUtil.fromDer("PRIVATE KEY", kp.private.encoded),
                 )
@@ -576,58 +547,16 @@ internal object OobKeyFetch {
         }
     }
 
-    private fun makeWgKey(): String {
-        val kb = ByteArray(32)
-        SecureRandom().nextBytes(kb)
-        return Base64.encodeToString(kb, Base64.NO_WRAP)
-    }
+    private fun makeWgKey(): ByteArray =
+        ByteArray(X25519.SCALAR_SIZE).also { X25519.generatePrivateKey(SecureRandom(), it) }
+
+    internal fun wgPublicKey(private: ByteArray): ByteArray =
+        ByteArray(X25519.POINT_SIZE).also { X25519.scalarMultBase(private, 0, it, 0) }
 
     private fun utcNow(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         fmt.timeZone = TimeZone.getTimeZone("UTC")
         return fmt.format(Date())
-    }
-
-    private fun endpointHost(raw: String?): String {
-        if (raw.isNullOrBlank()) return ""
-        val i = raw.lastIndexOf(':')
-        return if (i > 0) raw.substring(0, i) else raw
-    }
-
-    private fun writeToml(
-        file: File,
-        id: String,
-        token: String,
-        certPem: String,
-        keyPem: String,
-        ipv4: String,
-        ipv6: String,
-        wgPrivate: String,
-        peerPub: String,
-        clientId: String,
-        org: String,
-        gw: String,
-        assigned: String,
-    ) {
-        fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
-        val issued = System.currentTimeMillis() / 1000
-        val text = buildString {
-            append("device_id = \"").append(esc(id)).append("\"\n")
-            append("access_token = \"").append(esc(token)).append("\"\n")
-            append("cert_pem = \"").append(esc(PemUtil.normalizePem(certPem))).append("\"\n")
-            append("key_pem = \"").append(esc(PemUtil.normalizePem(keyPem))).append("\"\n")
-            append("cert_issued_at = ").append(issued).append('\n')
-            append("ipv4 = \"").append(esc(ipv4)).append("\"\n")
-            append("ipv6 = \"").append(esc(ipv6)).append("\"\n")
-            append("wg_private_key = \"").append(esc(wgPrivate)).append("\"\n")
-            append("wg_peer_public_key = \"").append(esc(peerPub)).append("\"\n")
-            append("client_id = \"").append(esc(clientId)).append("\"\n")
-            append("organization = \"").append(esc(org)).append("\"\n")
-            append("gateway_proxy = \"").append(esc(gw)).append("\"\n")
-            append("assigned_endpoint = \"").append(esc(assigned)).append("\"\n")
-        }
-        file.parentFile?.mkdirs()
-        file.writeText(text, StandardCharsets.UTF_8)
     }
 
     private fun note(msg: String) {

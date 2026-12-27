@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" UpgradeCode="7C1F5B0E-3D53-4C0B-9C57-1E0B6E5D2A84" Name="UAC SNI Spoofer" Version="$(var.Version)"
+           Manufacturer="Floxu1 (behroozuac)" Language="1033" Codepage="65001">
+    <Package InstallScope="perUser" InstallerVersion="500" Compressed="yes" Platform="x64"
+             Description="UAC SNI Spoofer $(var.VersionName)" SummaryCodepage="1252" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="نسخهٔ جدیدتری از برنامه روی این کامپیوتر نصب است. نیازی به نصب این فایل نیست.&#10;&#10;A newer version of UAC SNI Spoofer is already installed." />
+
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Floxu1/UAC-SNI-Spoofer-Android" />
+    <Icon Id="app.ico" SourceFile="$(var.Icon)" />
+
+    <Property Id="WINDOWSBUILD" Secure="yes">
+      <RegistrySearch Id="WindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="این برنامه به ویندوز ۱۰ نسخهٔ 1903 یا جدیدتر نیاز دارد. اول ویندوز را به‌روز کنید.&#10;&#10;UAC SNI Spoofer needs Windows 10 version 1903 or newer. Please update Windows first.">Installed OR WINDOWSBUILD &gt;= $(var.MinimumBuild)</Condition>
+
+    <!-- An update goes where the app already is. -->
+    <Property Id="PREVIOUSDIR" Secure="yes">
+      <RegistrySearch Id="PreviousDir" Root="HKCU" Key="Software\UacSniSpoofer" Name="InstallDir" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="INSTALLDIR" Value="[PREVIOUSDIR]" After="AppSearch" Sequence="both">PREVIOUSDIR AND NOT INSTALLDIR</SetProperty>
+
+    <SetProperty Id="REINSTALL" Value="ALL" Before="CostInitialize" Sequence="execute">Installed AND NOT REINSTALL AND NOT REMOVE</SetProperty>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="Programs" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="UacSniSpoofer" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="0C0E4B8B-6C1C-4B7E-8B5C-6B0D3E1F7A11" Win64="yes">
+      <RemoveFile Id="TunnelTestResult" Directory="INSTALLDIR" Name="tunnel-test.txt" On="uninstall" />
+      <Shortcut Id="StartMenuLink" Name="UAC SNI Spoofer" Target="[INSTALLDIR]UacSniSpoofer.exe" WorkingDirectory="INSTALLDIR" />
+      <RegistryValue Root="HKCU" Key="Software\UacSniSpoofer" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+    </Component>
+    <Feature Id="App" Absent="disallow">
+      <ComponentGroupRef Id="ProgramFolder" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+
+    <Binary Id="SetupHelper" SourceFile="$(var.Helper)" />
+    <CustomAction Id="CloseApp" BinaryKey="SetupHelper" DllEntry="CloseApp" Execute="immediate" Return="check" />
+    <CustomAction Id="AddDesktopLink" BinaryKey="SetupHelper" DllEntry="AddDesktopLink" Execute="immediate" Return="ignore" />
+    <CustomAction Id="RemoveDesktopLink" BinaryKey="SetupHelper" DllEntry="RemoveDesktopLink" Execute="immediate" Return="ignore" />
+    <CustomAction Id="OpenApp" Directory="INSTALLDIR" ExeCommand="&quot;[INSTALLDIR]UacSniSpoofer.exe&quot;" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseApp" Before="InstallValidate" />
+      <Custom Action="RemoveDesktopLink" After="CloseApp">REMOVE ~= "ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="AddDesktopLink" After="InstallFinalize">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="OpenApp" After="AddDesktopLink">UILevel &gt;= 4 AND NOT (REMOVE ~= "ALL")</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

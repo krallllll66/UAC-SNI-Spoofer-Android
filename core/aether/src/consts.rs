@@ -49,12 +49,6 @@ pub const CDN_ANYCAST_POOL: &[&str] = &[
 
 pub const QUIC_PORT: u16 = 443;
 
-/// SHA-256 SPKI hashes of Cloudflare MASQUE edge certificates.
-/// Used for certificate pinning to prevent MITM attacks while allowing
-/// SslVerifyMode::NONE at the library level (required because Cloudflare
-/// edges serve different certs per SNI and some are self-signed).
-///
-/// Format: raw 32-byte hex (no base64, no colons).
 pub const MASQUE_PINS: &[&[u8]] = &[
     // masque.cloudflareclient.com — self-signed by Cloudflare (2024-02-27 Self-Signed Root)
     // Returned when SNI is empty or unrecognized

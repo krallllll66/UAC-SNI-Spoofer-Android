@@ -1,6 +1,3 @@
-//! tun2socks bridge: reads raw IPv4 packets from a TUN fd,
-//! parses TCP/UDP, and forwards through an upstream SOCKS5 proxy.
-//! Includes proper TCP/UDP/IP checksums, bidirectional forwarding, DNS-over-TCP.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -89,15 +86,7 @@ struct TcpConn {
     /// Shared ACK value — next byte we expect FROM the app.
     /// Written by handle_tcp (in-order data only), read by tun_response_reader.
     ack_shared: Arc<AtomicU32>,
-    /// Our sequence number for packets sent to TUN.
-    /// SHARED so handle_tcp's ACKs use the same seq the response reader advanced to.
-    /// Bug before: this was a plain u32 copied by value into the reader, so every
-    /// byte received from the server desynchronised the two — the app dropped our
-    /// ACKs as out-of-window and retransmitted forever.
     seq_shared: Arc<AtomicU32>,
-    /// The initial sequence number we advertised in the SYN-ACK.
-    /// Needed to answer a retransmitted SYN correctly — a SYN-ACK must always
-    /// carry the ISN, never the current (advanced) sequence number.
     isn: u32,
     connecting: bool,
 }
@@ -149,11 +138,6 @@ async fn socks5_connect(stream: &mut TcpStream, target: SocketAddr) -> Result<()
 }
 
 async fn connect_through_socks(upstream: SocketAddr, target: SocketAddr) -> Result<TcpStream> {
-    // Silent retry across a Psiphon rotation, but bounded by a WALL-CLOCK
-    // deadline rather than an attempt count. The previous version allowed
-    // 20 attempts x 3s timeout = up to 60s; a SYN-ACK that arrives 22s late is
-    // useless because the app has already sent RST (seen in build #50 logs for
-    // 20.33.33.16:5222 — "recovered after 9 retries", then immediate RST).
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut last_err = None;
     let mut attempt: u32 = 0;
@@ -190,9 +174,6 @@ async fn connect_through_socks(upstream: SocketAddr, target: SocketAddr) -> Resu
             Ok(Err(e)) => {
                 let err_str = e.to_string();
                 last_err = Some(err_str.clone());
-                // Transient during rotation: listener gone (refused), or Psiphon
-                // answering with general failure (reply 1) / host-unreachable
-                // style codes (reply 4/5) because no tunnel is up yet.
                 let transient = err_str.contains("Connection refused")
                     || err_str.contains("reset")
                     || err_str.contains("reply: 1")
@@ -387,13 +368,6 @@ fn dns_cache_key(dns_server: Ipv4Addr, query: &[u8]) -> Vec<u8> {
     k
 }
 
-/// Handle a UDP packet from the TUN.
-///
-/// Only DNS (port 53) is supported. The lookup is **spawned**, never awaited
-/// inline: the previous version awaited a full SOCKS5 connect + TCP DNS
-/// round-trip inside the single TUN read loop, so one slow lookup stalled every
-/// TCP connection on the device. That is what made Telegram die the moment
-/// Chrome fired a burst of DNS queries.
 fn handle_udp_spawn(
     packet: &[u8], ihl: usize,
     src_ip: Ipv4Addr, dst_ip: Ipv4Addr,
@@ -574,8 +548,6 @@ async fn handle_tcp(
     let payload_len = if tcp.len() > tcp_hdr_len { tcp.len() - tcp_hdr_len } else { 0 };
     let payload = &tcp[tcp_hdr_len..tcp.len()];
 
-    // DIAGNOSTIC: log EVERY TCP packet — this closes the blind spot where
-    // data arrives but conn lookup fails silently (return 0, no log).
     let is_rst = is_rst_flag(tcp);
     ffi::record_log(format!(
         "[tun2socks] TCP-IN {src_ip}:{sport}->{dst_ip}:{dport} flags[syn={} ack={} fin={} rst={}] seq={} ack_n={} plen={}",
@@ -589,7 +561,6 @@ async fn handle_tcp(
         return 0;
     }
 
-    // SYN → connect through upstream SOCKS5 (ASYNC — don't block main loop!)
     if is_syn {
         // Skip private IPs — they can't be routed through SOCKS5
         if dst_ip.is_private() {
@@ -608,9 +579,6 @@ async fn handle_tcp(
         {
             let conns_guard = conns.lock().await;
             if let Some(conn) = conns_guard.get(&sport) {
-                // Only resend SYN-ACK if already connected (not during connecting phase).
-                // A SYN-ACK must carry the ISN — using the advanced seq would make the
-                // app reject the segment.
                 if !conn.connecting {
                     let _ = send_tcp_ex(
                         tun, dst_ip, src_ip,
@@ -625,10 +593,6 @@ async fn handle_tcp(
             }
         }
 
-        // Pre-generate ISN before creating connecting entry (fixes seq mismatch).
-        // The SYN-ACK carries `isn`; everything sent after it starts at isn+1.
-        // Both the reader and handle_tcp share this ONE atomic so their view of
-        // our sequence number can never drift apart.
         let isn = rand_u32();
         let ack_shared = Arc::new(AtomicU32::new(seq_num.wrapping_add(1)));
         let seq_shared = Arc::new(AtomicU32::new(isn));
@@ -655,10 +619,6 @@ async fn handle_tcp(
 
             match connect_through_socks(upstream, dst).await {
                 Ok(stream) => {
-                    // The app may have given up while we were retrying through a
-                    // Psiphon rotation. handle_tcp removes the entry on RST/FIN, so
-                    // its absence means this SYN is dead — completing the handshake
-                    // now would make the app answer with RST (build #50, port 38132).
                     {
                         let guard = conns_clone.lock().await;
                         match guard.get(&sport) {
@@ -678,9 +638,6 @@ async fn handle_tcp(
                     // Create channel for app→SOCKS5 data
                     let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(128);
 
-                    // Everything after the SYN-ACK starts at isn+1.
-                    // Set this BEFORE spawning the reader so it can never send
-                    // a segment stamped with the SYN's own sequence number.
                     seq_shared.store(isn.wrapping_add(1), Ordering::Relaxed);
 
                     // Store connection state BEFORE sending SYN-ACK (fixes race condition)
@@ -742,11 +699,6 @@ async fn handle_tcp(
 
     // Established connection with data → forward to SOCKS
     if is_ack && payload_len > 0 {
-        // Decide what (if anything) is genuinely new, under a short lock.
-        // Before: every arriving segment was forwarded blindly and ack_shared was
-        // overwritten with seq+len, so a retransmit both re-injected duplicate bytes
-        // into the TLS stream (corrupting it server-side) and dragged our ACK
-        // backwards. Now we only forward the bytes past what we already have.
         enum Action {
             Forward(usize, Option<mpsc::Sender<Vec<u8>>>), // offset into payload
             AckOnly,

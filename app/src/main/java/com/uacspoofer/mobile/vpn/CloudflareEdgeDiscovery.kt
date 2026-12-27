@@ -26,6 +26,7 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import com.uacspoofer.mobile.auto.withoutWaiting
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -170,6 +171,12 @@ internal fun interface CloudflareEdgePreflight {
         candidate: CloudflareEdgeCandidate,
         tls: CloudflareTlsProbeSpec?,
     ): CloudflareEdgePreflightResult
+
+    suspend fun probePatiently(
+        network: Network?,
+        candidate: CloudflareEdgeCandidate,
+        tls: CloudflareTlsProbeSpec?,
+    ): CloudflareEdgePreflightResult = probe(network, candidate, tls)
 }
 
 internal fun interface CloudflareEdgeHistorySource {
@@ -253,7 +260,7 @@ internal class CloudflareEdgeHistoryStore(context: Context) : CloudflareEdgeHist
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
                 val savedAt = item.optLong("lastSuccess", 0L)
-                if (savedAt <= 0L || now - savedAt > HISTORY_TTL_MS) continue
+                if (!isSavedTimeFresh(savedAt, now, HISTORY_TTL_MS)) continue
                 val address = item.optString("address")
                 val port = item.optInt("port")
                 if (address.isBlank() || port !in 1..65_535) continue
@@ -330,7 +337,10 @@ internal class CloudflareEdgeDiscovery(
         suspend fun resolveHost(host: String): List<IpAddress> {
             val normalized = normalizeDiscoveryHostname(host) ?: return emptyList()
             return resolvedCache.getOrPut(normalized) {
-                runCatching { resolver.resolve(network, normalized) }.getOrDefault(emptyList())
+                runCatching { resolver.resolve(network, normalized) }.getOrElse { error ->
+                    if (error is CancellationException) throw error
+                    emptyList()
+                }
             }
         }
 
@@ -466,13 +476,30 @@ internal class CloudflareEdgeDiscovery(
         )
     }
 
-    private suspend fun preflightCandidates(
+    internal suspend fun preflightCandidates(
         network: Network?,
         candidates: List<CloudflareEdgeCandidate>,
         tls: CloudflareTlsProbeSpec?,
         onProgress: suspend (CloudflareDiscoveryProgress) -> Unit,
+    ): List<CloudflareEdgeCandidate> {
+        val quick = preflightPass(network, candidates, tls, preflightWorkers, patient = false, onProgress)
+        if (quick.any { it.preflight?.tcpSucceeded == true }) return quick
+        val again = quick.filter { it.ip != null }.take(PATIENT_CANDIDATES)
+        if (again.isEmpty()) return quick
+        val patient = preflightPass(network, again, tls, PATIENT_WORKERS, patient = true, onProgress)
+            .associateBy(CloudflareEdgeCandidate::key)
+        return quick.map { patient[it.key] ?: it }
+    }
+
+    private suspend fun preflightPass(
+        network: Network?,
+        candidates: List<CloudflareEdgeCandidate>,
+        tls: CloudflareTlsProbeSpec?,
+        wantedWorkers: Int,
+        patient: Boolean,
+        onProgress: suspend (CloudflareDiscoveryProgress) -> Unit,
     ): List<CloudflareEdgeCandidate> = coroutineScope {
-        val workers = preflightWorkers.coerceIn(1, MAX_PREFLIGHT_WORKERS)
+        val workers = wantedWorkers.coerceIn(1, MAX_PREFLIGHT_WORKERS)
         val slots = Semaphore(workers)
         val completed = AtomicInteger(0)
         val healthy = AtomicInteger(0)
@@ -480,7 +507,7 @@ internal class CloudflareEdgeDiscovery(
             CloudflareDiscoveryProgress(
                 phase = CloudflareDiscoveryPhase.PREFLIGHT,
                 total = candidates.size,
-                detail = "Starting TCP/TLS edge preflight",
+                detail = if (patient) "No edge answered; asking again with long limits" else "Starting TCP/TLS edge preflight",
             ),
         )
         candidates.mapIndexed { index, candidate ->
@@ -490,8 +517,12 @@ internal class CloudflareEdgeDiscovery(
                     val result = if (candidate.ip == null) {
                         CloudflareEdgePreflightResult.unresolved("hostname could not be resolved on the selected network")
                     } else {
-                        runCatching { preflight.probe(network, candidate, tls) }
+                        runCatching {
+                            if (patient) preflight.probePatiently(network, candidate, tls)
+                            else preflight.probe(network, candidate, tls)
+                        }
                             .getOrElse { error ->
+                                if (error is CancellationException) throw error
                                 CloudflareEdgePreflightResult.unresolved(
                                     "${error.javaClass.simpleName}: ${error.message.orEmpty()}".take(MAX_DETAIL),
                                 )
@@ -521,6 +552,8 @@ internal class CloudflareEdgeDiscovery(
         const val MAX_CANDIDATES = 60
         const val PREFLIGHT_WORKERS = 28
         private const val MAX_PREFLIGHT_WORKERS = 48
+        private const val PATIENT_WORKERS = 8
+        private const val PATIENT_CANDIDATES = 24
         private const val PREFLIGHT_STAGGER_MS = 15L
         private const val MAX_HISTORY_EDGES = 16
         private const val MAX_DETAIL = 240
@@ -778,7 +811,7 @@ internal fun normalizeDiscoveryHostname(raw: String): String? {
 
 private object AndroidCloudflareHostResolver : CloudflareHostResolver {
     override suspend fun resolve(network: Network?, hostname: String): List<IpAddress> =
-        runInterruptible(Dispatchers.IO) {
+        withoutWaiting {
             val addresses = network?.getAllByName(hostname) ?: InetAddress.getAllByName(hostname)
             addresses.mapNotNull(IpAddress::from).distinct()
         }
@@ -789,21 +822,35 @@ private object AndroidCloudflareEdgePreflight : CloudflareEdgePreflight {
         network: Network?,
         candidate: CloudflareEdgeCandidate,
         tls: CloudflareTlsProbeSpec?,
-    ): CloudflareEdgePreflightResult = withTimeoutOrNull(PREFLIGHT_TOTAL_TIMEOUT_MS) {
-        runInterruptible(Dispatchers.IO) { probeBlocking(network, candidate, tls) }
-    } ?: CloudflareEdgePreflightResult.unresolved("preflight timed out after ${PREFLIGHT_TOTAL_TIMEOUT_MS}ms")
+    ): CloudflareEdgePreflightResult = probeWithin(network, candidate, tls, QUICK)
+
+    override suspend fun probePatiently(
+        network: Network?,
+        candidate: CloudflareEdgeCandidate,
+        tls: CloudflareTlsProbeSpec?,
+    ): CloudflareEdgePreflightResult = probeWithin(network, candidate, tls, PATIENT)
+
+    private suspend fun probeWithin(
+        network: Network?,
+        candidate: CloudflareEdgeCandidate,
+        tls: CloudflareTlsProbeSpec?,
+        limits: Limits,
+    ): CloudflareEdgePreflightResult = withTimeoutOrNull(limits.totalMs) {
+        withoutWaiting { probeBlocking(network, candidate, tls, limits) }
+    } ?: CloudflareEdgePreflightResult.unresolved("preflight timed out after ${limits.totalMs}ms")
 
     private fun probeBlocking(
         network: Network?,
         candidate: CloudflareEdgeCandidate,
         tls: CloudflareTlsProbeSpec?,
+        limits: Limits,
     ): CloudflareEdgePreflightResult {
         val address = candidate.ip ?: return CloudflareEdgePreflightResult.unresolved("numeric address required")
         val raw = network?.socketFactory?.createSocket() ?: Socket()
         return try {
-            raw.soTimeout = TLS_TIMEOUT_MS
+            raw.soTimeout = limits.tlsMs
             val tcpStarted = System.nanoTime()
-            raw.connect(InetSocketAddress(InetAddress.getByAddress(address.bytes()), candidate.port), TCP_TIMEOUT_MS)
+            raw.connect(InetSocketAddress(InetAddress.getByAddress(address.bytes()), candidate.port), limits.tcpMs)
             val tcpMs = elapsedMs(tcpStarted)
             if (tls == null) {
                 CloudflareEdgePreflightResult(
@@ -820,7 +867,7 @@ private object AndroidCloudflareEdgePreflight : CloudflareEdgePreflight {
                         .createSocket(raw, tls.serverName, candidate.port, true) as SSLSocket
                     socket.use { ssl ->
                         ssl.useClientMode = true
-                        ssl.soTimeout = TLS_TIMEOUT_MS
+                        ssl.soTimeout = limits.tlsMs
                         val parameters = ssl.sslParameters
                         parameters.serverNames = listOf(SNIHostName(tls.serverName))
                         if (tls.strictCertificate) parameters.endpointIdentificationAlgorithm = "HTTPS"
@@ -869,9 +916,11 @@ private object AndroidCloudflareEdgePreflight : CloudflareEdgePreflight {
 
     private fun elapsedMs(startedNs: Long): Long = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
 
-    private const val TCP_TIMEOUT_MS = 1_500
-    private const val TLS_TIMEOUT_MS = 2_500
-    private const val PREFLIGHT_TOTAL_TIMEOUT_MS = 4_250L
+    private class Limits(val tcpMs: Int, val tlsMs: Int, val totalMs: Long)
+
+    private val QUICK = Limits(tcpMs = 1_500, tlsMs = 2_500, totalMs = 4_250L)
+
+    private val PATIENT = Limits(tcpMs = 4_000, tlsMs = 6_000, totalMs = 10_000L)
 }
 
 private class AndroidCloudflareRangeSource(

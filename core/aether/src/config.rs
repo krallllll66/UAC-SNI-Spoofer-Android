@@ -334,11 +334,6 @@ mod tests {
         }
     }
 
-    /// A refused identity is never written back to disk.
-    ///
-    /// `config::save` persists no `refused` field, and `TryFrom<PersistedIdentity>`
-    /// always loads it false — so even if a refused identity were saved, the flag
-    /// could not survive a restart and force a needless re-registration.
     #[test]
     fn refusal_is_never_persisted() {
         let dir = scratch("refusal");

@@ -31,7 +31,10 @@ pub struct AetherNoizeConfig {
     pub junk_interval: Duration,
     pub handshake_delay: Duration,
     pub allow_zero_size: bool,
+    pub session_form: bool,
 }
+
+pub const SESSION_PROFILE: &str = "stun-c0";
 
 impl AetherNoizeConfig {
     pub fn off() -> Self {
@@ -50,6 +53,7 @@ impl AetherNoizeConfig {
             junk_interval: Duration::ZERO,
             handshake_delay: Duration::ZERO,
             allow_zero_size: false,
+            session_form: false,
         }
     }
 
@@ -69,6 +73,7 @@ impl AetherNoizeConfig {
             junk_interval: Duration::from_millis(3),
             handshake_delay: Duration::from_millis(5),
             allow_zero_size: false,
+            session_form: false,
         }
     }
 
@@ -88,6 +93,7 @@ impl AetherNoizeConfig {
             junk_interval: Duration::from_millis(2),
             handshake_delay: Duration::from_millis(8),
             allow_zero_size: false,
+            session_form: false,
         }
     }
 
@@ -107,7 +113,12 @@ impl AetherNoizeConfig {
             junk_interval: Duration::from_millis(1),
             handshake_delay: Duration::from_millis(12),
             allow_zero_size: false,
+            session_form: false,
         }
+    }
+
+    pub fn session() -> Self {
+        Self { session_form: true, ..Self::off() }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -119,6 +130,7 @@ pub fn from_profile(name: &str) -> AetherNoizeConfig {
     match name {
         "off" | "none" => AetherNoizeConfig::off(),
         "light" => AetherNoizeConfig::light(),
+        SESSION_PROFILE => AetherNoizeConfig::session(),
         "aggressive" | "heavy" => AetherNoizeConfig::aggressive(),
         _ => AetherNoizeConfig::balanced(),
     }
@@ -180,9 +192,6 @@ fn parse_range(data: &str) -> usize {
 pub fn parse_cps(spec: &str) -> Vec<u8> {
     let mut out = Vec::new();
 
-    // Compiled once for the life of the process. This runs on every junk packet
-    // we build, and recompiling a regex per call is pure CPU (and therefore
-    // battery) for a pattern that never changes.
     static TAG_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let tag_regex = TAG_REGEX
         .get_or_init(|| Regex::new(r"<([a-z]+)\s*([^>]*)>").expect("static tag pattern compiles"));
@@ -328,7 +337,11 @@ async fn send_connected(sock: &UdpSocket, pkt: &[u8]) {
     let _ = sock.send(pkt).await;
 }
 
-pub async fn apply_obfuscation(sock: &UdpSocket, _peer: SocketAddr, cfg: &AetherNoizeConfig) {
+pub async fn apply_obfuscation(sock: &UdpSocket, peer: SocketAddr, cfg: &AetherNoizeConfig) {
+    if cfg.session_form {
+        crate::opener::send_stun(sock, peer).await;
+        return;
+    }
     if !cfg.is_enabled() {
         return;
     }

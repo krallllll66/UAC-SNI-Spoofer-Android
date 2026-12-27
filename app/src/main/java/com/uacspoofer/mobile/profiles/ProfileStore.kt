@@ -140,7 +140,6 @@ class ProfileStore(context: Context) {
     @Synchronized
     fun backupSelectedId(): String = snapshot().selectedId
 
-    /** Returns applied keys and skipped profile rows or a bad selection. */
     @Synchronized
     fun replaceFromBackup(rawJson: String?, selectedId: String?): Pair<Int, Int> {
         var applied = 0

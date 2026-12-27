@@ -4,13 +4,12 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 
-/** One small HTTP download through Tor SOCKS; returns KB/s or 0. */
 internal object TorThroughputProbe {
     const val BYTES = 262_144
     private const val HOST = "speed.cloudflare.com"
     private const val TIMEOUT_MS = 20_000
 
-    fun measureKbps(socksPort: Int): Int {
+    fun measureKbps(socksPort: Int, maxMs: Long = 8_000): Int {
         Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort))).use { socket ->
             socket.soTimeout = TIMEOUT_MS
             socket.connect(InetSocketAddress.createUnresolved(HOST, 80), TIMEOUT_MS)
@@ -23,8 +22,9 @@ internal object TorThroughputProbe {
             val first = input.read(buffer)
             if (first <= 0) return 0
             val started = System.nanoTime()
+            val deadline = started + maxMs * 1_000_000L
             var total = 0L
-            while (true) {
+            while (System.nanoTime() < deadline) {
                 val n = input.read(buffer)
                 if (n < 0) break
                 total += n
@@ -33,7 +33,6 @@ internal object TorThroughputProbe {
         }
     }
 
-    /** Bigger, time-capped download test: up to [bytes] or [maxMs] of body. */
     fun measureCappedKbps(socksPort: Int, bytes: Int = 2_000_000, maxMs: Long = 3_500): Int {
         Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort))).use { socket ->
             socket.soTimeout = TIMEOUT_MS

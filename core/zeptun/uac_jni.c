@@ -106,7 +106,6 @@ static jlongArray stats(JNIEnv *env, jobject self, jlong handle) {
 static void stop(JNIEnv *env, jobject self, jlong handle) {
     (void)self;
     Context *ctx = (Context *)(uintptr_t)handle;
-    /* Stop may arrive before the new thread has entered zeptun_run. */
     const struct timespec pause = { .tv_nsec = 1000000 };
     while (atomic_load(&ctx->exit_code) == 0 &&
            zeptun_stop(ctx->tun) == ZEPTUN_ERR_NOT_RUNNING) nanosleep(&pause, NULL);

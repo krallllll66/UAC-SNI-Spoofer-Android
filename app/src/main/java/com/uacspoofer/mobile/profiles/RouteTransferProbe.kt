@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.profiles
 
 import android.net.Network
+import com.uacspoofer.mobile.auto.withoutWaiting
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
@@ -11,7 +12,6 @@ import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
@@ -118,17 +118,17 @@ class RouteTransferProbe(
         try {
             repeat(config.latencySamples) {
                 coroutineContext.ensureActive()
-                latencySamples += runInterruptible {
+                latencySamples += withoutWaiting {
                     measureLatency(proxy, network, config)
                 }
             }
             coroutineContext.ensureActive()
             val payload = ByteArray(config.uploadBytes).also(secureRandom::nextBytes)
-            upload = runInterruptible {
+            upload = withoutWaiting {
                 measureUpload(proxy, network, config, payload)
             }
             coroutineContext.ensureActive()
-            download = runInterruptible {
+            download = withoutWaiting {
                 measureDownload(proxy, network, config)
             }
             val byteValidation = transferredExactly(config.uploadBytes, upload.bytes) &&

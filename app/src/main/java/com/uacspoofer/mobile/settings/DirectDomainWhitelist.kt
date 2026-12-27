@@ -5,10 +5,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * User domains that always leave the phone directly (all engines), independent of
- * the Iran-direct toggle. Shared prefs; normalized hostnames only.
- */
 class DirectDomainWhitelist private constructor(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(read())
@@ -24,7 +20,6 @@ class DirectDomainWhitelist private constructor(context: Context) {
         return addHosts(listOf(host)) > 0
     }
 
-    /** Merge validated hosts against the current list in a single update. */
     @Synchronized
     internal fun addHosts(hosts: List<String>): Int {
         val current = mutable.value
@@ -85,10 +80,8 @@ class DirectDomainWhitelist private constructor(context: Context) {
                 instance ?: DirectDomainWhitelist(context.applicationContext).also { instance = it }
             }
 
-        /** Empty until [get] has been called once (UI / VPN start). */
         fun snapshotOrEmpty(): List<String> = instance?.snapshot().orEmpty()
 
-        /** Strip scheme/path/port; reject junk. Returns null if not a usable hostname. */
         fun normalize(raw: String): String? {
             var s = raw.trim().lowercase()
             if (s.isEmpty()) return null
@@ -105,11 +98,6 @@ class DirectDomainWhitelist private constructor(context: Context) {
             return s
         }
 
-        /**
-         * Xray domain rule entries per host.
-         * domain: covers the bare host and all subdomains (www.adliran.ir etc.).
-         * full: covers the exact host when sniffing yields a bare name.
-         */
         fun xrayDomainEntries(hosts: List<String>): List<String> {
             val out = ArrayList<String>(hosts.size * 2)
             for (host in hosts) {

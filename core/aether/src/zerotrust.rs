@@ -384,6 +384,8 @@ async fn sign_in(settings: &TeamSettings) -> Result<String> {
 }
 
 fn access_client() -> Result<reqwest::Client> {
+    #[cfg(windows)]
+    use crate::underlay::reqwest;
     reqwest::Client::builder()
         .user_agent(crate::consts::UA_REGISTER)
         .timeout(AUTH_TIMEOUT)
@@ -694,6 +696,8 @@ async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<Strin
         settings.team_domain()
     );
 
+    #[cfg(windows)]
+    use crate::underlay::reqwest;
     let client = reqwest::Client::builder()
         .user_agent(crate::consts::UA_REGISTER)
         .timeout(AUTH_TIMEOUT)

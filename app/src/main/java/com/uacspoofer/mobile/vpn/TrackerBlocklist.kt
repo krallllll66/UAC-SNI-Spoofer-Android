@@ -1,10 +1,5 @@
 package com.uacspoofer.mobile.vpn
 
-/**
- * Compact tracker/ad suffix set used by the DNS sinkhole.
- * Matching is suffix-based (`ads.example.com` matches `example.com`).
- * Loaded once; the TUN loop never rebuilds this set.
- */
 internal object TrackerBlocklist {
     val domains: Set<String> = hashSetOf(
         "2mdn.net",

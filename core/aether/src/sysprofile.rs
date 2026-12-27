@@ -15,7 +15,6 @@ pub struct Tuning {
     pub scan_concurrency_cap: usize,
     pub udp_socket_buf: usize,
     pub netstack_tcp_buf: usize,
-    /// Per-connection outbound TCP buffers, matching Freeport's RX-heavy policy.
     pub netstack_tcp_rx_buf: usize,
     pub netstack_tcp_tx_buf: usize,
     pub netstack_udp_buf: usize,
@@ -170,9 +169,6 @@ fn build_tuning() -> Tuning {
         ),
     };
 
-    // Every outbound connection gets the tier's receive window; concurrent
-    // Psiphon/SOCKS dials must not fall back after the first six sockets.
-    // Keep TX smaller because downloads benefit primarily from RX capacity.
     let (netstack_tcp_rx_buf, netstack_tcp_tx_buf) = match tier {
         Tier::Low => (256 * 1024, 128 * 1024),
         Tier::Medium => (1024 * 1024, 256 * 1024),
@@ -235,7 +231,6 @@ pub fn netstack_tcp_buf_bytes() -> usize {
     tuning().netstack_tcp_buf
 }
 
-/// (receive, transmit) capacity for every outbound TCP connection.
 pub fn netstack_tcp_outbound_buffers() -> (usize, usize) {
     let t = tuning();
     (t.netstack_tcp_rx_buf, t.netstack_tcp_tx_buf)

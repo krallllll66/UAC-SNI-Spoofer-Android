@@ -1,56 +1,46 @@
 package com.uacspoofer.mobile.engine.tor
 
+import com.uacspoofer.mobile.platform.TorPlatform
+
 data class TorEngineSettings(
     val bridgeLines: String = "",
+    val transportMode: String = TRANSPORT_AUTO,
     val socksPort: Int = SOCKS_PORT,
     val controlPort: Int = CONTROL_PORT,
-    /** auto | on | off. Auto = split the WebTunnel ClientHello unless the PT refuses the local proxy. */
     val fragmentMode: String = FRAGMENT_AUTO,
     val fragmentPacket: String = "tlshello",
     val fragmentLength: Int = 5,
     val fragmentDelayMs: Int = 0,
     val exitCountryCode: String = TorExitCountry.AUTOMATIC,
     val exitStrict: Boolean = false,
-    /** Automatic exit narrowed to nearby fast countries (de/nl/fr), not strict. */
     val fastExit: Boolean = false,
-    /** Drop UDP sessions fast in the TUN (Tor SOCKS cannot carry UDP). */
     val blockUdp: Boolean = true,
-    /** ReducedConnectionPadding 1: fewer padding cells, less radio wake-ups. */
     val reducedPadding: Boolean = true,
-    /** One Tor process; later bridge batches are swapped over the control port. */
     val singleProcess: Boolean = true,
-    /** Stage-specific bootstrap deadlines (handshake / directory). */
     val stageTimeouts: Boolean = true,
-    /** 60 s SOCKS check while the screen is on, SIGNAL ACTIVE on network change. */
     val watchdog: Boolean = true,
-    /** Once a day, fetch fresh WebTunnel bridges through Tor itself. */
-    val bridgeRefresh: Boolean = false,
-    /** Optional plain-text URL with webtunnel lines; empty = Tor Project Moat. */
+    val bridgeRefresh: Boolean = true,
     val bridgeRefreshUrl: String = "",
-    /** Mirror Tor log lines to logcat (tag UAC-TOR). */
     val logcatMirror: Boolean = true,
-    /** Two primary bridge guards + conflux throughput UX. */
     val dualGuards: Boolean = true,
-    /** One small download per session (screen on) to rank bridges by speed. */
     val throughputScoring: Boolean = true,
-    /** 256 KB tun2socks TCP buffers and socket buffers on the fragment proxy. */
+    val riseupExit: Boolean = false,
     val bigBuffers: Boolean = true,
-    /** Pin middle hops to the highest-bandwidth Fast+Stable relays from the consensus. */
     val fastRelays: Boolean = true,
-    /** SocksPort IsolateDestAddr: parallel destinations get separate circuits. */
     val multiCircuit: Boolean = true,
-    /** NEWNYM when sustained throughput under load stays below the threshold (max once / 2 min). */
     val slowCircuitSwap: Boolean = true,
-    /** Tor TUN MTU; 0 = app default. */
     val tunMtu: Int = 0,
 ) {
-    /** Public SOCKS (hev / apps). Tor daemon listens on [daemonSocksPort]; DomesticSocksSplit bridges them. */
     fun effectiveMtu(appMtu: Int): Int = if (tunMtu in MTU_CHOICES) tunMtu else appMtu
-    val daemonSocksPort: Int get() = (socksPort + SOCKS_SPLIT_OFFSET).coerceAtMost(65_535)
+    internal val preferredDaemonSocksPort: Int get() = (socksPort + SOCKS_SPLIT_OFFSET).coerceAtMost(65_535)
+    val daemonSocksPort: Int get() = TorPlatform.daemonSocksPort(preferredDaemonSocksPort)
     val fragmentEnabled: Boolean get() = fragmentMode != FRAGMENT_OFF
+
+    fun uses(kind: TorTransport): Boolean = kind != TorTransport.SNOWFLAKE && (transportMode !in TRANSPORT_MODES || transportMode == TRANSPORT_AUTO || transportMode == kind.id)
 
     fun validated(): TorEngineSettings = copy(
         bridgeLines = bridgeLines.trim(),
+        transportMode = transportMode.trim().lowercase().takeIf { it in TRANSPORT_MODES } ?: TRANSPORT_AUTO,
         socksPort = socksPort.coerceIn(1024, 65_535),
         controlPort = controlPort.coerceIn(1024, 65_535).let { port ->
             if (port == socksPort) (socksPort + 1).coerceAtMost(65_535) else port
@@ -72,6 +62,8 @@ data class TorEngineSettings(
         const val FRAGMENT_ON = "on"
         const val FRAGMENT_OFF = "off"
         val FRAGMENT_MODES = setOf(FRAGMENT_AUTO, FRAGMENT_ON, FRAGMENT_OFF)
+        const val TRANSPORT_AUTO = "auto"
+        val TRANSPORT_MODES = setOf(TRANSPORT_AUTO) + TorTransport.entries.filter { it != TorTransport.SNOWFLAKE }.map { it.id }
         val DEFAULT = TorEngineSettings()
         val MTU_CHOICES = setOf(1280, 1350, 1400)
     }

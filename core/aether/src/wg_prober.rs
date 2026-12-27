@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,11 +12,18 @@ use crate::error::{AetherError, Result};
 use crate::prober::IpScan;
 use crate::wireguard;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum WgSeen {
+    Planned(usize),
+    Trying(SocketAddr),
+    Checked(SocketAddr, Option<&'static str>, Duration),
+}
+
 pub struct WgProbeResult {
     pub ip: IpAddr,
     pub port: u16,
     pub rtt: Duration,
+    pub session: Option<wireguard::EstablishedSession>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,11 +148,23 @@ pub struct WgProbe {
     pub ports: Vec<u16>,
     pub ip: IpScan,
     pub excluded: HashSet<SocketAddr>,
+    pub keepalive: u16,
+    pub cut_off: Option<Arc<AtomicUsize>>,
+    pub seen: Option<tokio::sync::mpsc::UnboundedSender<WgSeen>>,
+}
+
+impl WgProbe {
+    fn tell(&self, seen: WgSeen) {
+        if let Some(race) = &self.seen {
+            let _ = race.send(seen);
+        }
+    }
 }
 
 pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<WgProbeResult> {
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
+    st.early_exit_first |= probe.seen.is_some();
     let timeout = st.per_probe_timeout;
     let mut effective_ip = probe.ip;
     if probe.ip.want_v6() && !crate::prober::host_has_ipv6().await {
@@ -168,6 +188,8 @@ pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<
         st.per_probe_timeout,
         st.overall_deadline,
     );
+
+    probe.tell(WgSeen::Planned(candidates.len()));
 
     let ironclad = mode == WgScanMode::Ironclad;
 
@@ -209,7 +231,8 @@ pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<
                     None => break,
                     Some(None) => continue,
                     Some(Some(pr)) => {
-                        log::info!("[+] wg candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
+                        let rtt = pr.rtt;
+                        log::info!("[+] wg candidate ok {}:{} rtt={rtt:?}", pr.ip, pr.port);
                         if st.early_exit_first {
                             return Ok(pr);
                         }
@@ -221,8 +244,7 @@ pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<
                         if quiet_until.is_none() && !st.quiet_after_first.is_zero() {
                             quiet_until = Some(Instant::now() + st.quiet_after_first);
                             log::info!(
-                                "[+] first wg endpoint in {:?}; ranking for {:?}",
-                                pr.rtt,
+                                "[+] first wg endpoint in {rtt:?}; ranking for {:?}",
                                 st.quiet_after_first
                             );
                         }
@@ -251,6 +273,10 @@ pub async fn hunt_best_wg_endpoint(probe: &WgProbe, mode: WgScanMode) -> Result<
         }
     }
 
+    if let Some(count) = probe.cut_off.as_ref().map(|count| count.load(Ordering::Relaxed)).filter(|count| *count > 0) {
+        log::warn!("[-] {count} WireGuard servers answered, but the line dropped everything after the first packets");
+    }
+
     match best {
         Some(pr) => {
             log::info!(
@@ -273,6 +299,8 @@ async fn verify_one_wg(
     ironclad: bool,
 ) -> Option<WgProbeResult> {
     let peer = SocketAddr::new(ip, port);
+    let started = Instant::now();
+    probe.tell(WgSeen::Trying(peer));
 
     let (rtt, session) = match wireguard::verify_endpoint_keep_session(
         peer,
@@ -283,19 +311,29 @@ async fn verify_one_wg(
         &probe.aethernoize,
         probe.data_check,
         timeout,
-        None,
+        Some(probe.keepalive),
     )
     .await
     {
         Ok(v) => v,
         Err(e) => {
             log::trace!("wg probe {ip}:{port} -> {e}");
+            probe.tell(WgSeen::Checked(peer, Some(e.short_reason()), started.elapsed()));
             return None;
         }
     };
 
+    if let Some(cut_off) = &probe.cut_off {
+        if probe.data_check && !wireguard::session_endures(&session, probe.local_ipv4).await {
+            cut_off.fetch_add(1, Ordering::Relaxed);
+            probe.tell(WgSeen::Checked(peer, Some("no_data"), started.elapsed()));
+            return None;
+        }
+    }
+    probe.tell(WgSeen::Checked(peer, None, started.elapsed()));
+
     if !ironclad {
-        return Some(WgProbeResult { ip, port, rtt });
+        return Some(WgProbeResult { ip, port, rtt, session: Some(session) });
     }
 
     let params = crate::tunnelping::WgPingParams {
@@ -315,6 +353,7 @@ async fn verify_one_wg(
                 ip,
                 port,
                 rtt: http_rtt,
+                session: None,
             })
         }
         Err(e) => {
@@ -593,6 +632,80 @@ mod tests {
             ports_per_ip.values().any(|ports| ports.len() >= 3),
             "sampled IPs should be tried across multiple port waves"
         );
+    }
+
+    #[tokio::test]
+    async fn the_scan_hands_over_the_session_that_proved_the_server() {
+        let (peer, public) = wireguard::tests::warp_server(0, Duration::ZERO).await;
+        let probe = WgProbe {
+            private_key: Arc::new([7u8; 32]),
+            peer_public_key: Arc::new(public),
+            client_id: [1, 2, 3],
+            local_ipv4: "172.16.0.2".parse().unwrap(),
+            aethernoize: crate::aethernoize::from_profile("off"),
+            data_check: true,
+            ports: vec![peer.port()],
+            ip: IpScan::V4,
+            excluded: HashSet::new(),
+            keepalive: 5,
+            cut_off: None,
+            seen: None,
+        };
+        let found = verify_one_wg(&probe, peer.ip(), peer.port(), Duration::from_secs(5), false).await.unwrap();
+        let session = found.session.expect("the session of the probe");
+        assert!(wireguard::session_answers(&session, probe.local_ipv4, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_session_is_cut_off_is_no_result_of_the_scan() {
+        let (peer, public) = wireguard::tests::warp_server_behind(0, Duration::ZERO, false, 35).await;
+        let cut_off = Arc::new(AtomicUsize::new(0));
+        let mut probe = WgProbe {
+            private_key: Arc::new([7u8; 32]),
+            peer_public_key: Arc::new(public),
+            client_id: [1, 2, 3],
+            local_ipv4: "172.16.0.2".parse().unwrap(),
+            aethernoize: crate::aethernoize::from_profile("off"),
+            data_check: true,
+            ports: vec![peer.port()],
+            ip: IpScan::V4,
+            excluded: HashSet::new(),
+            keepalive: 5,
+            cut_off: Some(cut_off.clone()),
+            seen: None,
+        };
+        assert!(verify_one_wg(&probe, peer.ip(), peer.port(), Duration::from_secs(5), false).await.is_none());
+        assert_eq!(cut_off.load(Ordering::Relaxed), 1);
+        probe.cut_off = None;
+        assert!(verify_one_wg(&probe, peer.ip(), peer.port(), Duration::from_secs(5), false).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_race_hears_of_every_server_and_why_it_failed() {
+        let (good, public) = wireguard::tests::warp_server_behind(0, Duration::ZERO, true, usize::MAX).await;
+        let (cut, _) = wireguard::tests::warp_server_behind(0, Duration::ZERO, true, 35).await;
+        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let probe = WgProbe {
+            private_key: Arc::new([7u8; 32]),
+            peer_public_key: Arc::new(public),
+            client_id: [1, 2, 3],
+            local_ipv4: "172.16.0.2".parse().unwrap(),
+            aethernoize: crate::aethernoize::AetherNoizeConfig::session(),
+            data_check: true,
+            ports: vec![good.port()],
+            ip: IpScan::V4,
+            excluded: HashSet::new(),
+            keepalive: 5,
+            cut_off: Some(Default::default()),
+            seen: Some(seen),
+        };
+        assert!(verify_one_wg(&probe, cut.ip(), cut.port(), Duration::from_secs(5), false).await.is_none());
+        assert!(verify_one_wg(&probe, good.ip(), good.port(), Duration::from_secs(5), false).await.is_some());
+        assert_eq!(events.try_recv().unwrap(), WgSeen::Trying(cut));
+        assert!(matches!(events.try_recv().unwrap(), WgSeen::Checked(peer, Some("no_data"), _) if peer == cut));
+        assert_eq!(events.try_recv().unwrap(), WgSeen::Trying(good));
+        assert!(matches!(events.try_recv().unwrap(), WgSeen::Checked(peer, None, _) if peer == good));
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

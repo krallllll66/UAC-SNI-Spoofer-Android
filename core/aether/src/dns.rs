@@ -9,8 +9,6 @@ use crate::error::{AetherError, Result};
 pub const BOOTSTRAP_DNS: &[&str] = &["1.1.1.1:53", "1.0.0.1:53", "8.8.8.8:53"];
 pub const ECH_HOSTS: &[&str] = &["cloudflare-ech.com", "crypto.cloudflare.com"];
 
-/// ECHConfigList of cloudflare-ech.com captured 2026-10-09. Used when the
-/// network answers the HTTPS lookup with bytes BoringSSL will not accept.
 pub const ECH_CONFIG_FALLBACK: &[u8] = &[
     0x00, 0x45, 0xfe, 0x0d, 0x00, 0x41, 0x79, 0x00, 0x20, 0x00, 0x20, 0x88, 0x16, 0xf6, 0xbe, 0x48,
     0xf2, 0x70, 0xf7, 0x5a, 0x51, 0xab, 0xe4, 0x69, 0xa8, 0x32, 0x56, 0xa2, 0xaf, 0x43, 0xc1, 0xc2,
@@ -61,6 +59,8 @@ async fn query_ech(server: SocketAddr, host: &str) -> Result<Vec<u8>> {
     };
     let sock = UdpSocket::bind(bind).await?;
     crate::platform::protect_socket(&sock).map_err(AetherError::Io)?;
+    #[cfg(windows)]
+    crate::underlay::bind(&sock, server.ip())?;
     sock.connect(server).await?;
 
     let (query, id) = build_query(host, RR_HTTPS);
@@ -227,15 +227,9 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-/// DoH JSON endpoints addressed by IP (no hostname to filter). On MCI these
-/// returned the ech param while plain UDP to public resolvers had it stripped.
 pub const DOH_JSON_IPS: &[&str] = &["8.8.8.8", "8.8.4.4"];
-/// Extra UDP resolvers for the parallel bootstrap (Shecan answers on MCI).
 pub const EXTRA_BOOTSTRAP_DNS: &[&str] = &["178.22.122.100:53", "185.51.200.2:53"];
 
-/// ECHConfigList the host app fetched for the key request (AETHER_API_ECH,
-/// base64). The MASQUE transport keeps using AETHER_ECH; this one only feeds
-/// the `doh` key route, so an unset variable changes nothing.
 pub fn supplied_api_ech() -> Option<Vec<u8>> {
     use base64::Engine as _;
     let raw = std::env::var("AETHER_API_ECH").ok()?;
@@ -259,8 +253,6 @@ pub fn supplied_api_ech() -> Option<Vec<u8>> {
     }
 }
 
-/// Race DoH-by-IP and several UDP resolvers for the ECHConfigList and keep the
-/// first plausible answer. Returns the list and a label naming its source.
 pub async fn fetch_ech_config_parallel(budget: Duration) -> Result<(Vec<u8>, String)> {
     let mut set: tokio::task::JoinSet<Option<(Vec<u8>, String)>> = tokio::task::JoinSet::new();
     for host in ECH_HOSTS.iter().copied() {
@@ -314,6 +306,8 @@ pub async fn fetch_ech_config_parallel(budget: Duration) -> Result<(Vec<u8>, Str
 
 async fn query_doh_json(ip: &str, host: &str) -> Result<Vec<u8>> {
     use base64::Engine as _;
+    #[cfg(windows)]
+    use crate::underlay::reqwest;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -348,9 +342,6 @@ async fn query_doh_json(ip: &str, host: &str) -> Result<Vec<u8>> {
     Err(AetherError::Ech("doh answer carried no ech param".into()))
 }
 
-/// Cloudflare's published IPv4/IPv6 ranges. A relay host is always proxied by
-/// Cloudflare (workers.dev or a custom domain on a Worker route), so an answer
-/// outside these ranges is a resolver bending the name (e.g. a proxy-DNS pool).
 const CLOUDFLARE_RANGES: &[&str] = &[
     "173.245.48.0/20",
     "103.21.244.0/22",
@@ -392,13 +383,14 @@ async fn query_doh_json_a(ip: &str, host: &str) -> Result<Vec<std::net::IpAddr>>
 
 const RR_AAAA: u16 = 28;
 
-/// System resolver (A and AAAA together), capped at `budget`.
-///
-/// `resolve_a_parallel` stops at the first source with a Cloudflare answer,
-/// and DoH-by-IP only asks for A records, so on a network where IPv4 TLS to
-/// Cloudflare stalls but IPv6 works (an MCI phone hotspot, 2026-10-22) the
-/// relay could end up with IPv4 candidates only. The relay races this too.
 pub async fn system_lookup(host: &str, budget: Duration) -> Vec<std::net::IpAddr> {
+    #[cfg(windows)]
+    if crate::underlay::is_bound() {
+        return match tokio::time::timeout(budget, crate::underlay::lookup(host, 443)).await {
+            Ok(Ok(found)) => found.iter().map(|addr| addr.ip()).collect(),
+            _ => Vec::new(),
+        };
+    }
     let mut out: Vec<std::net::IpAddr> = Vec::new();
     if let Ok(Ok(addrs)) = tokio::time::timeout(budget, tokio::net::lookup_host((host, 443))).await {
         for addr in addrs {
@@ -410,7 +402,6 @@ pub async fn system_lookup(host: &str, budget: Duration) -> Vec<std::net::IpAddr
     out
 }
 
-/// AAAA over DoH-by-IP (8.8.8.8 / 8.8.4.4); the first non-empty answer wins.
 pub async fn resolve_aaaa_doh(host: &str) -> Vec<std::net::IpAddr> {
     let mut set: tokio::task::JoinSet<Vec<std::net::IpAddr>> = tokio::task::JoinSet::new();
     for ip in DOH_JSON_IPS.iter().copied() {
@@ -430,6 +421,8 @@ pub async fn resolve_aaaa_doh(host: &str) -> Vec<std::net::IpAddr> {
 
 async fn query_doh_json_addrs(ip: &str, host: &str, rtype: u16) -> Result<Vec<std::net::IpAddr>> {
     let kind = if rtype == RR_AAAA { "AAAA" } else { "A" };
+    #[cfg(windows)]
+    use crate::underlay::reqwest;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -512,6 +505,8 @@ fn parse_a_answers(msg: &[u8]) -> Vec<std::net::IpAddr> {
 async fn query_a_udp(server: SocketAddr, host: &str) -> Result<Vec<std::net::IpAddr>> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     crate::platform::protect_socket(&sock).map_err(AetherError::Io)?;
+    #[cfg(windows)]
+    crate::underlay::bind(&sock, server.ip())?;
     sock.connect(server).await?;
     let (query, id) = build_query(host, RR_A);
     sock.send(&query).await?;
@@ -532,14 +527,6 @@ async fn query_a_udp(server: SocketAddr, host: &str) -> Result<Vec<std::net::IpA
     }
 }
 
-/// Resolve `host` to addresses by racing DoH-by-IP (8.8.8.8 / 8.8.4.4),
-/// Shecan / extra UDP resolvers and the system resolver.
-///
-/// The system resolver is not trusted alone: a proxy DNS can hand back a pool
-/// address for a Cloudflare-proxied name. Answers inside Cloudflare's ranges
-/// win; the race returns as soon as one source yields such an answer. If no
-/// source does within `budget`, whatever arrived is returned (Cloudflare first).
-/// The second element names the source(s) for the log.
 pub async fn resolve_a_parallel(
     host: &str,
     budget: Duration,
@@ -569,6 +556,10 @@ pub async fn resolve_a_parallel(
     {
         let host = host.to_string();
         set.spawn(async move {
+            #[cfg(windows)]
+            if crate::underlay::is_bound() {
+                return ("DNS of the adapter".to_string(), system_lookup(&host, Duration::from_secs(3)).await);
+            }
             let found = match tokio::time::timeout(
                 Duration::from_secs(3),
                 tokio::net::lookup_host((host.as_str(), 443)),
@@ -620,7 +611,6 @@ pub async fn resolve_a_parallel(
             }
         }
     }
-    // IPv4 first: many Iranian SIMs break AAAA paths.
     cloudflare.sort_by_key(|ip| if ip.is_ipv4() { 0u8 } else { 1u8 });
     if !cloudflare.is_empty() {
         return (cloudflare, sources.join(", "));
@@ -628,7 +618,6 @@ pub async fn resolve_a_parallel(
     (other, "non-Cloudflare answers only".to_string())
 }
 
-/// Pull the base64 `ech=` value out of an HTTPS record in presentation form.
 fn ech_from_presentation(data: &str) -> Option<String> {
     let start = data.find("ech=")? + 4;
     let value: String = data[start..]

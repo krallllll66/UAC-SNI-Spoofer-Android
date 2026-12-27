@@ -1,5 +1,6 @@
 package com.uacspoofer.mobile.core
 
+import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -11,12 +12,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 object ConnectionStateStore {
-    private val machine = ConnectionStateMachine()
+    private val machine = ConnectionStateMachine(clock = ::elapsedMs)
     private val mutableRouteProgress = MutableStateFlow(ConnectRouteProgress.Idle)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pendingError: Job? = null
     val state = machine.state
+
+    val connectedSince = machine.connectedSince
     val routeProgress: StateFlow<ConnectRouteProgress> = mutableRouteProgress.asStateFlow()
+    private val mutableReconnectWait = MutableStateFlow<ReconnectWait?>(null)
+
+    val reconnectWait: StateFlow<ReconnectWait?> = mutableReconnectWait.asStateFlow()
+
+    fun reconnectWaits(wait: ReconnectWait?) {
+        mutableReconnectWait.value = wait
+    }
 
     fun tryBeginConnect(): Boolean {
         cancelPendingError()
@@ -51,10 +61,6 @@ object ConnectionStateStore {
         machine.markDisconnected()
     }
 
-    /**
-     * A connect often reports a miss about a second before the winning path comes up.
-     * Hold that error while the attempt is still in progress, and drop it if we connect.
-     */
     fun markError() {
         clearRouteProgress()
         if (machine.state.value != ConnectionState.CONNECTING) {
@@ -72,6 +78,13 @@ object ConnectionStateStore {
         }
     }
 
+    fun settlePendingError(): Boolean {
+        if (pendingError?.isActive != true) return false
+        cancelPendingError()
+        machine.markError()
+        return machine.state.value == ConnectionState.ERROR
+    }
+
     private fun cancelPendingError() {
         pendingError?.cancel()
         pendingError = null
@@ -87,7 +100,11 @@ object ConnectionStateStore {
 
     private fun clearRouteProgress() {
         mutableRouteProgress.value = ConnectRouteProgress.Idle
+        mutableReconnectWait.value = null
     }
+
+    private fun elapsedMs(): Long =
+        runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000 }
 
     private const val ERROR_HOLD_MS = 1_600L
 }

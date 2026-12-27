@@ -2,7 +2,6 @@ package com.uacspoofer.mobile.engine.tor
 
 import java.util.Base64
 
-/** Picks the highest-bandwidth Fast+Stable relays from a `GETINFO ns/all` body. */
 internal object TorFastRelays {
     const val MIDDLE_COUNT = 60
     const val MIN_USABLE = 10

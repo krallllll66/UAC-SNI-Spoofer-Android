@@ -31,7 +31,6 @@ internal data class OpenRungNetworkStats(
             val array = envelope.getJSONArray("relays")
             val rows = (0 until array.length()).map(array::getJSONObject)
             val codes = rows.map { it.optString("country_code").uppercase(Locale.ROOT) }
-            // A partial total would look like the whole directory's capacity.
             fun total(field: String): Long? {
                 if (rows.isEmpty()) return null
                 var sum = 0L
@@ -51,7 +50,6 @@ internal data class OpenRungNetworkStats(
     }
 }
 
-/** Refreshes on user interaction only. Cached bodies retain their broker signature. */
 internal object OpenRungDirectory {
     val countries = MutableStateFlow<List<String>>(emptyList())
     val stats = MutableStateFlow<OpenRungNetworkStats?>(null)

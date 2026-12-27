@@ -74,6 +74,7 @@ internal fun TrafficStatsRow(
     accent: Color,
     compact: Boolean,
     modifier: Modifier = Modifier,
+    short: Boolean = false,
 ) {
     Row(
         modifier = modifier,
@@ -85,6 +86,7 @@ internal fun TrafficStatsRow(
             icon = Icons.Rounded.ArrowDownward,
             accent = accent,
             compact = compact,
+            short = short,
             modifier = Modifier.weight(1f),
         )
         TrafficStatCard(
@@ -93,6 +95,7 @@ internal fun TrafficStatsRow(
             icon = Icons.Rounded.ArrowUpward,
             accent = accent,
             compact = compact,
+            short = short,
             modifier = Modifier.weight(1f),
         )
     }
@@ -105,6 +108,7 @@ private fun TrafficStatCard(
     icon: ImageVector,
     accent: Color,
     compact: Boolean,
+    short: Boolean,
     modifier: Modifier,
 ) {
     val statsState = TrafficStatsStore.stats.collectAsState()
@@ -168,15 +172,7 @@ private fun TrafficStatCard(
     }
     Box(
         modifier
-            .height(
-                if (tuned != null) {
-                    neonDp(compact, 104f, 92f, tuned.cardHeight)
-                } else if (compact) {
-                    76.dp
-                } else {
-                    88.dp
-                },
-            )
+            .height(HomeFit.trafficCard(compact, short, tuned))
             .graphicsLayer { clip = false },
     ) {
         if (tuned != null && barConnected && tuned.cardGlowAlpha > 0.004f && tuned.cardGlowSpread > 0.05f) {
@@ -295,7 +291,7 @@ private fun TrafficStatCard(
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    "${total.amount} ${total.unit}",
+                    homeLtr("${total.amount} ${total.unit}"),
                     color = tuned.cardTotalColor,
                     fontSize = neonSp(compact, 10f, 9f, tuned.cardTotalSize),
                     maxLines = 1,
@@ -324,7 +320,7 @@ private fun TrafficStatCard(
                 )
             }
             Text(
-                "${rate.amount} ${rate.unit}/s",
+                homeLtr("${rate.amount} ${rate.unit}/s"),
                 color = UacColors.TextSecondary.copy(alpha = 0.82f),
                 fontSize = if (compact) 8.5.sp else 9.5.sp,
                 maxLines = 1,

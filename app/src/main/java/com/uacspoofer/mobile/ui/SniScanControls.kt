@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.engine.sni.ScanStatus
 import com.uacspoofer.mobile.engine.sni.SniRow
 import com.uacspoofer.mobile.engine.sni.SniScanState
+import com.uacspoofer.mobile.platform.PlatformBackArrow
 import com.uacspoofer.mobile.settings.SniCatalog
 import com.uacspoofer.mobile.ui.theme.UacColors
 import java.util.Locale
@@ -89,6 +90,7 @@ internal fun ScannerTopBar(
         IconButton(onClick = onMenuClick, modifier = Modifier.openDrawerOnDpadLeft(onMenuClick)) {
             Icon(Icons.Outlined.Menu, homeText("Open menu", "باز کردن منو"), tint = UacColors.TextPrimary)
         }
+        PlatformBackArrow(Modifier.padding(end = 10.dp))
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 homeText("SNI scanner", "اسکنر SNI"),

@@ -1,4 +1,4 @@
-// SCD-COR Direct Core
+// UAC Direct Core
 // Copyright (c) 2026 Floxu1 (behroozuac) - UAC-authored contributions only.
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
@@ -18,7 +18,7 @@ internal object DirectNative {
 
     @Synchronized
     fun attach(service: VpnService) {
-        check(loadError == null) { "SCD-COR Direct native core failed to load: ${loadError?.message}" }
+        check(loadError == null) { "UAC Direct native core failed to load: ${loadError?.message}" }
         nativeAttach(service)
         nativeSetIdle(false)
         idle = false
@@ -41,7 +41,7 @@ internal object DirectNative {
     fun isReady(): Boolean = nativeIsReady()
     fun lastError(): String = nativeLastError()
     fun lastLog(): String = nativeLastLog()
-    fun takeScan(): String = runCatching { nativeTakeScan() }.getOrDefault("")
+    fun takeScan(): String = nativeTakeScan()
 
     @JvmStatic private external fun nativeAttach(service: VpnService)
     @JvmStatic private external fun nativeDetach()

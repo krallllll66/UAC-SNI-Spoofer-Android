@@ -37,7 +37,6 @@ internal object PowServerCatalog {
     private fun file(c: Context) = File(c.noBackupFilesDir, "pow-psiphon-catalog-v1")
     private fun seed(c: Context) = c.assets.open(PowPsiphonIpc.ASSET_SERVER_ENTRIES).bufferedReader().use { it.readText().trim() }
 
-    // One inode contains both the receipt and payload. Readers never observe a half-updated pair.
     private fun DataInputStream.stats() = CatalogStats(readLong(), readInt(), readInt(), readInt(), readInt())
     internal fun read(file: File): String = file.inputStream().buffered().let { DataInputStream(it) }.use {
         it.stats()

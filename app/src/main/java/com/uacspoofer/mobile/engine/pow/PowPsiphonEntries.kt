@@ -15,7 +15,7 @@ internal object PowPsiphonEntries {
         }
         if (allowed.isEmpty() || allowed.any { !it.startsWith("FRONTED-MEEK") }) return raw
 
-        if (config.optString("UpstreamProxyURL") == "socks5://127.0.0.1:${PowCoreConfig.CHAIN_SOCKS_PORT}" &&
+        if (config.optString("UpstreamProxyURL").startsWith("socks5://127.0.0.1:") &&
             !config.has("MeekSNIServerName")
         ) {
             val tcpCapabilities = allowed.filter(PowPsiphonProtocols.CHAINABLE::contains)
@@ -23,7 +23,6 @@ internal object PowPsiphonEntries {
             return raw.lineSequence().filter { supportsAny(it, tcpCapabilities) }.joinToString("\n")
         }
 
-        // Preserve the existing bootstrap policy on direct carrier connections.
         return directFronts(raw)
     }
 
@@ -33,7 +32,6 @@ internal object PowPsiphonEntries {
             .joinToString("\n").ifBlank { raw }
     }
 
-    /** Public front domains for the short diagnostic IDs emitted by ActiveTunnel. */
     @OptIn(ExperimentalStdlibApi::class)
     fun frontDomains(entries: String): Map<String, String> = buildMap {
         for (line in entries.lineSequence()) {
@@ -52,8 +50,6 @@ internal object PowPsiphonEntries {
 
     @OptIn(ExperimentalStdlibApi::class)
     private fun supportsAny(line: String, allowed: Set<String>): Boolean {
-        // Legacy server entries contain four space-delimited fields before the signed JSON.
-        // Decode only for selection. Always pass the original entry verbatim to Psiphon.
         return try {
             val decoded = line.hexToByteArray().decodeToString()
             val json = decoded.split(' ', limit = 5).getOrNull(4) ?: return false

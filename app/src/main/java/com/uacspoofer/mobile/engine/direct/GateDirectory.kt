@@ -8,18 +8,40 @@ package com.uacspoofer.mobile.engine.direct
 
 import android.content.Context
 import android.util.AtomicFile
+import com.uacspoofer.mobile.logging.AppLogRepository
+import com.uacspoofer.mobile.logging.LogSource
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import java.util.zip.GZIPInputStream
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 internal data class GateRelay(val ip: String, val port: Int, val country: String, val score: Long, val config: String, val serverName: String = "opengw.net") {
     val id get() = "$ip:$port"
+    override fun toString() = "$id/$country"
+}
+
+internal class GateList(val relays: List<GateRelay>, val old: Boolean)
+
+internal class BackgroundRefresh {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile var job: Job? = null
+        private set
+
+    @Synchronized fun start(work: suspend () -> Unit) {
+        if (job?.isActive == true) return
+        job = scope.launch { work() }
+    }
 }
 
 internal object GateDirectory {
@@ -28,79 +50,114 @@ internal object GateDirectory {
     val countries = MutableStateFlow<List<String>>(emptyList())
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("direct_gate_directory", Context.MODE_PRIVATE)
     fun loadCountries(ctx: Context) {
-        val p = prefs(ctx)
-        val age = System.currentTimeMillis() - p.getLong("updated", 0)
-        countries.value = if (age in 0..WEEK) p.getStringSet("countries", emptySet()).orEmpty().sorted()
-        else if (System.currentTimeMillis() - SEED_AT in 0..WEEK) SEED_COUNTRIES else emptyList()
+        countries.value = prefs(ctx).getStringSet("countries", null)?.takeIf { it.isNotEmpty() }?.sorted() ?: SEED_COUNTRIES
     }
 
-    suspend fun candidates(ctx: Context, basePort: Int, country: String, hours: Int): List<GateRelay> = withContext(Dispatchers.IO) {
+    internal val refresh = BackgroundRefresh()
+
+    suspend fun candidates(
+        ctx: Context, basePort: Int, country: String, hours: Int, now: Long = System.currentTimeMillis(),
+        download: suspend (limitMs: Int) -> ByteArray = { fetch(basePort, it) },
+    ): GateList = withContext(Dispatchers.IO) {
         val directory = AtomicFile(File(ctx.noBackupFilesDir, "direct-gate.csv"))
         val p = prefs(ctx)
-        val now = System.currentTimeMillis()
         val age = now - p.getLong("updated", 0)
         fun cached() = runCatching { directory.openRead().use { parse(it.readBytes()) } }.getOrDefault(emptyList())
-        var rows = if (age in 0..hours * 3_600_000L) cached() else emptyList()
-        if (rows.isEmpty()) {
-            try {
-                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", basePort))
-                val bytes = withDirectHttps(URL("https://www.vpngate.net/api/iphone/"), proxy) { conn ->
-                    conn.connectTimeout = 6_000
-                    conn.readTimeout = 10_000
-                    conn.instanceFollowRedirects = false
-                    check(conn.responseCode == 200) { "VPN Gate directory HTTP " + conn.responseCode }
-                    conn.inputStream.use { input ->
-                        val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(16_384)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            check(out.size() + n <= MAX_BYTES) { "VPN Gate directory too large" }
-                            out.write(buf, 0, n)
-                        }
-                        out.toByteArray()
+        fun inCountry(rows: List<GateRelay>) = rows.filter { country.isBlank() || it.country.equals(country, true) }
+        val saved = cached()
+        val current = saved.isNotEmpty() && age in 0..hours * 3_600_000L
+        if (current) inCountry(saved).takeIf { it.isNotEmpty() }?.let { return@withContext GateList(ranked(it, p, now), old = false) }
+        val here = inCountry(saved)
+        val builtIn = if (here.isEmpty()) inCountry(seed(ctx)) else emptyList()
+        val known = here.ifEmpty { builtIn }
+        var failure: Exception? = null
+        var old = known
+        if (!current) {
+            val knownAge = if (here.isNotEmpty()) age else now - seedTime
+            if (known.isNotEmpty() && knownAge in 0..AT_ONCE_MS) {
+                refresh.start {
+                    try {
+                        load(directory, p, now, download)
+                    } catch (e: Exception) {
+                        AppLogRepository.warning(LogSource.XRAY, "VPN Gate directory was not refreshed: ${e.message}")
                     }
                 }
-                rows = parse(bytes)
-                check(rows.isNotEmpty()) { "VPN Gate directory contained no supported TCP relays" }
-                val file = directory.startWrite()
-                try { file.write(bytes); directory.finishWrite(file) } catch (e: Exception) { directory.failWrite(file); throw e }
-                val codes = rows.map { it.country }.toSet()
-                p.edit().putLong("updated", now).putStringSet("countries", codes).apply()
-                countries.value = codes.sorted()
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                rows = if (age in 0..WEEK) cached() else emptyList()
-                if (rows.isEmpty() && now - SEED_AT in 0..WEEK) {
-                    rows = ctx.assets.open("direct/gate-seed.csv.gz").use { src -> GZIPInputStream(src).use { parse(it.readBytes()) } }
-                }
-                if (rows.isEmpty()) throw IllegalStateException("VPN Gate directory unavailable: " + e.message, e)
+                return@withContext GateList(ranked(known, p, now), old = true)
+            }
+            try {
+                val rows = inCountry(load(directory, p, now, download))
+                if (rows.isNotEmpty()) return@withContext GateList(ranked(rows, p, now), old = false)
+                old = builtIn.ifEmpty { inCountry(seed(ctx)) }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                AppLogRepository.warning(LogSource.XRAY, "VPN Gate directory was not refreshed: ${e.message}")
+                failure = e
             }
         }
-        val candidates = rows.filter { country.isBlank() || it.country.equals(country, true) }
-        check(candidates.isNotEmpty()) { "No current VPN Gate TCP relay for $country" }
-        ranked(candidates, p, now)
+        if (old.isEmpty()) throw IllegalStateException("No VPN Gate TCP relay for $country" + failure?.let { ": " + it.message }.orEmpty(), failure)
+        GateList(ranked(old, p, now), old = true)
     }
 
+    private const val AT_ONCE_MS = 24 * 3_600_000L
+    private val seedTime: Long by lazy {
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }.parse(SEED_DAY)!!.time
+    }
+
+    private suspend fun load(directory: AtomicFile, p: android.content.SharedPreferences, now: Long, download: suspend (limitMs: Int) -> ByteArray): List<GateRelay> {
+        val (bytes, rows) = withTimeout(DOWNLOAD_LIMIT_MS) {
+            withGrowingLimits(6_000, 12_000) { limit ->
+                val bytes = download(limit)
+                bytes to parse(bytes).also { check(it.isNotEmpty()) { "VPN Gate directory contained no supported TCP relays" } }
+            }
+        }
+        val file = directory.startWrite()
+        try { file.write(bytes); directory.finishWrite(file) } catch (e: Exception) { directory.failWrite(file); throw e }
+        val codes = rows.map { it.country }.toSet()
+        p.edit().putLong("updated", now).putStringSet("countries", codes).apply()
+        countries.value = codes.sorted()
+        return rows
+    }
+
+    private suspend fun fetch(basePort: Int, limitMs: Int): ByteArray =
+        withDirectHttps(URL("https://www.vpngate.net/api/iphone/"), Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", basePort))) { conn ->
+            conn.connectTimeout = limitMs
+            conn.readTimeout = limitMs + 4_000
+            conn.instanceFollowRedirects = false
+            check(conn.responseCode == 200) { "VPN Gate directory HTTP " + conn.responseCode }
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16_384)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    check(out.size() + n <= MAX_BYTES) { "VPN Gate directory too large" }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        }
+
+    internal fun seed(ctx: Context): List<GateRelay> =
+        ctx.assets.open("direct/gate-seed.csv.gz").use { src -> GZIPInputStream(src).use { parse(it.readBytes()) } }
     internal fun ranked(candidates: List<GateRelay>, p: android.content.SharedPreferences, now: Long) =
-        candidates.sortedWith(compareBy<GateRelay> { p.getLong("failed/" + it.id, 0) > now - 900_000 }
-            .thenByDescending { p.getLong("good/" + it.id, 0) > now - WEEK }
+        candidates.sortedWith(compareBy<GateRelay> { now - p.getLong("failed/" + it.id, 0) in 0..900_000L }
+            .thenByDescending { now - p.getLong("good/" + it.id, 0) in 0..WEEK }
             .thenByDescending { p.getLong("rate/" + it.id, 0) }.thenByDescending { it.score })
 
     fun record(ctx: Context, provider: DirectExitProvider, relay: GateRelay, rate: Long?) {
         val p = if (provider == DirectExitProvider.RISEUP) RiseupDirectory.prefs(ctx) else prefs(ctx)
         val edit = p.edit()
         val now = System.currentTimeMillis()
+        for ((key, timestamp) in p.all) {
+            if ((key.startsWith("failed/") || key.startsWith("good/")) && timestamp is Long && now - timestamp !in 0..WEEK) {
+                edit.remove(key)
+                if (key.startsWith("good/")) edit.remove("rate/" + key.substringAfter('/'))
+            }
+        }
         if (rate == null) edit.putLong("failed/" + relay.id, now)
         else {
             val old = p.getLong("rate/" + relay.id, rate)
             edit.putLong("good/" + relay.id, now).putLong("rate/" + relay.id, (old + rate) / 2).remove("failed/" + relay.id)
-        }
-        for ((key, timestamp) in p.all) {
-            if ((key.startsWith("failed/") || key.startsWith("good/")) && timestamp is Long && now - timestamp > WEEK) {
-                edit.remove(key)
-                if (key.startsWith("good/")) edit.remove("rate/" + key.substringAfter('/'))
-            }
         }
         edit.apply()
     }
@@ -141,6 +198,7 @@ internal object GateDirectory {
         }.distinctBy { it.id }.take(256).toList()
     }
 
-    private const val SEED_AT = 1795877922809L
-    private val SEED_COUNTRIES = listOf("in", "jp", "kr", "ro", "ru", "th", "us", "vn")
+    private const val DOWNLOAD_LIMIT_MS = 75_000L
+    internal const val SEED_DAY = "2026-12-22"
+    internal val SEED_COUNTRIES = listOf("hr", "hu", "id", "ir", "jp", "kr", "lt", "ru", "th", "us", "vn")
 }

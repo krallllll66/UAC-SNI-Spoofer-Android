@@ -29,6 +29,14 @@ object TorStatusStore {
     private val mutableStatus = MutableStateFlow(TorUiStatus.Idle)
     val status: StateFlow<TorUiStatus> = mutableStatus.asStateFlow()
 
+    private val mutableExitFallback = MutableStateFlow("")
+
+    val exitFallback: StateFlow<String> = mutableExitFallback.asStateFlow()
+
+    fun setExitFallback(countryCode: String) {
+        mutableExitFallback.value = countryCode
+    }
+
     fun update(phase: TorPhase, bootstrapPercent: Int = 0, detail: String = "") {
         mutableStatus.value = TorUiStatus(
             phase = phase,

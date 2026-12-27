@@ -7,7 +7,6 @@ import com.uacspoofer.mobile.settings.LanShareMode
 import java.net.BindException
 import java.net.Socket
 
-/** LAN-only frontend; engine SOCKS listeners remain on loopback. */
 object LanShareProxy {
     @Volatile private var server: LanShareServer? = null
     val isRunning: Boolean get() = server?.isRunning == true

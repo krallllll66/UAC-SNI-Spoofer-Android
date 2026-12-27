@@ -101,7 +101,6 @@ export CMAKE="$CMAKE"
 export CMAKE_GENERATOR="Ninja"
 export CARGO_TARGET_DIR="$TARGET"
 export PATH="$(dirname "$CMAKE"):$PATH"
-# bindgen needs libclang's C API; the NDK's libclang-cpp shim does not export it.
 if [[ -z "${LIBCLANG_PATH:-}" ]]; then
   if compgen -G "/usr/lib/libclang.so*" >/dev/null; then
     export LIBCLANG_PATH="/usr/lib"
@@ -110,7 +109,6 @@ if [[ -z "${LIBCLANG_PATH:-}" ]]; then
   fi
 fi
 
-# boring-sys builds BoringSSL before its known second-configure failure.
 set +e
 (
   cd "$CRATE"

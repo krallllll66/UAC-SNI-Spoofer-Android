@@ -1,9 +1,5 @@
 package org.torproject.jni;
 
-/**
- * JNI host for Guardian Project {@code libtor.so}. Native symbols are bound to
- * this exact class name; keep the two pointer fields so {@code GetFieldID} succeeds.
- */
 public final class TorService {
     static {
         System.loadLibrary("tor");

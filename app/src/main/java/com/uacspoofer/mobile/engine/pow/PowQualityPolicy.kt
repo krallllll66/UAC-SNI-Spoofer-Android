@@ -4,9 +4,7 @@ import java.io.File
 
 internal object PowQualityPolicy {
     const val CACHE_TTL_MS = 12L * 60_000L
-    // Level A: faster settle so baseline is ready in ~5s instead of 12s
     const val SETTLE_MS = 5_000L
-    // Adaptive intervals: active browsing vs idle/background
     const val SAMPLE_INTERVAL_MS = 7_000L
     const val SAMPLE_INTERVAL_IDLE_MS = 25_000L
     const val SAMPLE_INTERVAL_SCREEN_OFF_MS = 30_000L
@@ -19,29 +17,37 @@ internal object PowQualityPolicy {
     const val JITTER_THRESHOLD_MS = 120L
     const val FAIL_FAST_MS = 1_200
     const val INNER_RETUNE_TIMEOUT_MS = 20_000L
+    val PSIPHON_REBUILD_LIMITS_MS = listOf(INNER_RETUNE_TIMEOUT_MS, 45_000L, 90_000L, 188_000L)
+    val PAYLOAD_LIMITS_MS = listOf(5_000L, 8_000L, 12_000L)
+    val PATH_LIMITS_MS = listOf(2_000L, 4_000L, 6_000L)
+    const val RELAY_ALIVE_BYTES = 8L * 1024L
+    const val TUN_ALIVE_BYTES = 64L * 1024L
+    const val MAX_BYTES_ONLY_STAYS = 2
+    const val RETUNES_FORGOTTEN_MS = 10L * 60_000L
     const val GHOST_HANDOVER_TIMEOUT_MS = 38_000L
     const val PROBE_TIMEOUT_MS = 1_800
+    const val QUALITY_PROBE_TIMEOUT_MS = 6_000
     const val DNS_WARM_TIMEOUT_MS = 1_200
 
-    // --- Battery-friendly passive quality watch (optimized mode) ---
-    // Samples from independent traffic windows drive passive checks.
     const val PASSIVE_INTERVAL_MS = 15_000L
     const val PASSIVE_INTERVAL_IDLE_MS = 60_000L
     const val PASSIVE_SAMPLE_MAX_AGE_MS = 30_000L
     const val RECENT_ACTIVITY_MS = 45_000L
     const val PASSIVE_MAX_RETUNES = 3
-    // Four bad checks in a row (about a minute of screen-on use) before the
-    // path is judged; one slow page load or a brief stall is not enough.
     const val PASSIVE_BAD_STREAK = 4
 
-    // Busy gate. Latency measured while the tunnel is moving bulk data is
-    // queueing delay behind that data, not a slow path, so the passive watch
-    // does not judge the path at those times.
-    // Stalled / zero-byte streams must not be mistaken for a busy tunnel.
     const val BUSY_BYTES_PER_SEC = 200L * 1024L
     const val BUSY_ACTIVE_STREAMS = 16
     const val BUSY_ACTIVE_STREAMS_MIN_BYTES = 32L * 1024L
     const val BUSY_SPOT_WINDOW_MS = 2_000L
+
+    fun slowPathStays(sign: PowPathSign, bytesOnlyBefore: Int, coreRenews: Boolean = false): Boolean = when (sign) {
+        PowPathSign.ANSWERS -> true
+        PowPathSign.RECEIVES -> bytesOnlyBefore < MAX_BYTES_ONLY_STAYS
+        PowPathSign.SILENT -> coreRenews && bytesOnlyBefore == 0
+    }
+
+    fun countedRetunes(count: Int, sinceLastMs: Long): Int = if (sinceLastMs > RETUNES_FORGOTTEN_MS) 0 else count
 
     fun bytesPerSecond(deltaBytes: Long, elapsedMs: Long): Long =
         if (deltaBytes <= 0L || elapsedMs <= 0L) 0L else deltaBytes * 1000L / elapsedMs
@@ -58,7 +64,6 @@ internal object PowQualityPolicy {
         activeStreams: Int,
     ): Boolean = screenOn && !powerSave && recentlyActive && !isBusy(bytesPerSec, activeStreams)
 
-    /** Nearest-rank percentile of the positive samples; 0 when there are none. */
     fun percentile(samples: List<Long>, pct: Int): Long {
         val clean = samples.filter { it > 0L }.sorted()
         if (clean.isEmpty()) return 0L
@@ -67,13 +72,11 @@ internal object PowQualityPolicy {
         return clean[rank - 1]
     }
 
-    /** Low quartile: what the path can do, without the slow outliers that queueing adds. */
     fun p25(samples: List<Long>): Long = percentile(samples, 25)
 
     fun isDegraded(baselineMs: Long, sampleMs: Long): Boolean {
         if (sampleMs <= 0L) return true
         if (baselineMs <= 0L) return false
-        // 1.55x + 160ms — slightly tighter for edge TTFB, looser for very low baselines
         val scaled = (baselineMs * 155L) / 100L
         val padded = baselineMs + 160L
         return sampleMs >= maxOf(scaled, padded)

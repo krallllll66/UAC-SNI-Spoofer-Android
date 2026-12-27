@@ -77,7 +77,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun directDomainsCount(count: Int): String =
-    homeText(if (count == 1) "1 domain" else "$count domains", "$count دامنه")
+    homeText(if (count == 1) "1 domain" else "$count domains", "${faDigits(count)} دامنه")
 
 @Composable
 internal fun DirectDomainsScreen(onBack: () -> Unit) {
@@ -145,7 +145,7 @@ internal fun DirectDomainsScreen(onBack: () -> Unit) {
         if (removed.isEmpty()) return
         VpnController.applyDirectWhitelist(context)
         val count = removed.size
-        val message = if (isPersian) localizePersian("$count دامنه حذف شد.")
+        val message = if (isPersian) localizePersian("${faDigits(count)} دامنه حذف شد.")
             else if (count == 1) "1 domain removed." else "$count domains removed."
         scope.launch {
             val result = snackbar.showSnackbar(
@@ -254,7 +254,7 @@ internal fun DirectDomainsScreen(onBack: () -> Unit) {
                                     modifier = Modifier.weight(1f),
                                     singleLine = true,
                                     shape = RoundedCornerShape(14.dp),
-                                    placeholder = { Text(homeText("Find a domain", "جست‌وجوی دامنه")) },
+                                    placeholder = { Text(homeText("Find a domain", "جست‌وجوی دامنه"), fontFamily = homeLocalizedFont()) },
                                     textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
                                     leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                                     trailingIcon = if (query.isEmpty()) null else {
@@ -376,7 +376,7 @@ internal fun DirectDomainsScreen(onBack: () -> Unit) {
                     showMessage(when (count) {
                         0 -> noNewDomains
                         1 -> addedOne
-                        else -> if (isPersian) localizePersian("$count دامنه اضافه شد.") else "$count domains added."
+                        else -> if (isPersian) localizePersian("${faDigits(count)} دامنه اضافه شد.") else "$count domains added."
                     })
                 },
             )

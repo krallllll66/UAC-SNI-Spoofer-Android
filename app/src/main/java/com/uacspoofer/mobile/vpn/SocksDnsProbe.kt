@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.vpn
 
 import android.net.Network
+import com.uacspoofer.mobile.auto.withoutWaiting
 import com.uacspoofer.mobile.settings.AdvancedSettingsData
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -11,8 +12,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
 
 data class DnsProbeResult(
@@ -33,7 +32,7 @@ class SocksDnsProbe {
         withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(500L)) {
             val started = System.nanoTime()
             try {
-                val response = runInterruptible(Dispatchers.IO) {
+                val response = withoutWaiting {
                     query(settings, socketTimeoutMs.coerceAtLeast(250))
                 }
                 response.copy(
@@ -64,7 +63,7 @@ class SocksDnsProbe {
         withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(500L)) {
             val started = System.nanoTime()
             try {
-                val response = runInterruptible(Dispatchers.IO) {
+                val response = withoutWaiting {
                     queryOnNetwork(settings, network, socketTimeoutMs.coerceAtLeast(250))
                 }
                 response.copy(

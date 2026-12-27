@@ -1,6 +1,5 @@
 package com.uacspoofer.mobile.profiles
 
-import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import org.json.JSONObject
@@ -38,7 +37,7 @@ object DirectCompatProfileParser {
     }
 
     private fun parseUri(raw: String): DirectCompatProfile {
-        val uri = URI(raw.trim().replace("&amp;", "&", ignoreCase = true))
+        val uri = ProfileLink.parse(raw.trim().replace("&amp;", "&", ignoreCase = true)).uri
         val protocol = when (uri.scheme?.lowercase()) {
             "vless" -> ProxyProtocol.VLESS
             "trojan" -> ProxyProtocol.TROJAN
@@ -50,7 +49,7 @@ object DirectCompatProfileParser {
         val query = parseQuery(uri.rawQuery)
         ProfileUriParser.rejectRemovedTransport(query["type"] ?: query["network"])
         val network = ProfileNetworks.requireSupported(query["type"] ?: query["network"] ?: "tcp", "Direct transport")
-        val security = ProfileUriParser.normalizeSecurity(query["security"])
+        val security = ProfileUriParser.linkSecurity(protocol, query, port)
         val extras = ProfileUriParser.extractExtras(query, security)
         val headerType = query["headertype"].orEmpty()
         val tcpHeaderType = ProfileUriParser.normalizeHeaderType(headerType, network)
@@ -117,7 +116,7 @@ object DirectCompatProfileParser {
         require(address.isNotBlank()) { "Direct VMess address is missing" }
         val port = json.optString("port", "443").toIntOrNull() ?: json.optInt("port", 443)
         val network = ProfileNetworks.requireSupported(json.optString("net", "tcp"), "Direct VMess transport")
-        val security = ProfileUriParser.normalizeSecurity(json.optString("tls"))
+        val security = ProfileUriParser.vmessSecurity(json)
         val headerType = json.optString("type")
         val tcpHeaderType = ProfileUriParser.normalizeHeaderType(headerType, network)
         val serviceName = if (network == "grpc") {

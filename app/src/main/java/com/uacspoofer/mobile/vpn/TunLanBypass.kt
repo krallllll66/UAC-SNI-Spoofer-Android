@@ -1,9 +1,5 @@
 package com.uacspoofer.mobile.vpn
 
-/**
- * Full-tunnel routes with LAN and loopback left on the physical network.
- * 0.0.0.0/0 would capture these; the list is every other public IPv4 block.
- */
 internal object TunLanBypass {
     val PRIVATE_CIDRS = listOf(
         "10.0.0.0/8",
@@ -12,7 +8,6 @@ internal object TunLanBypass {
         "127.0.0.0/8",
     )
 
-    /** Complement of 0.0.0.0/0 minus [PRIVATE_CIDRS]. */
     val PUBLIC_ROUTES: List<Pair<String, Int>> = listOf(
         "0.0.0.0" to 5,
         "8.0.0.0" to 7,
@@ -49,7 +44,6 @@ internal object TunLanBypass {
         "196.0.0.0" to 6,
         "200.0.0.0" to 5,
         "208.0.0.0" to 4,
-        "224.0.0.0" to 3,
     )
 
     fun privateIpsJson(): String = PRIVATE_CIDRS.joinToString(",") { "\"$it\"" }

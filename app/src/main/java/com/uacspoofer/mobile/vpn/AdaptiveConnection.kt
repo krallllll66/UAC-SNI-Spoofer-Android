@@ -9,8 +9,11 @@ import android.os.Build
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import com.uacspoofer.mobile.BuildConfig
+import com.uacspoofer.mobile.auto.withoutWaiting
+import com.uacspoofer.mobile.mci.MciConfig
 import com.uacspoofer.mobile.mci.MciEdge
 import com.uacspoofer.mobile.mci.MciXrayRuntimeOptions
+import com.uacspoofer.mobile.platform.OwnSockets
 import com.uacspoofer.mobile.profiles.DirectCompatProfileParser
 import com.uacspoofer.mobile.profiles.DirectCompatProfile
 import com.uacspoofer.mobile.profiles.LocalForwardProfile
@@ -21,8 +24,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
@@ -79,6 +81,8 @@ data class NetworkFingerprint(
     fun exactStorageKey(): String = sha256(
         "offline-network-v1|$transport|$key",
     ).take(20)
+
+    fun learningKeys(): List<String> = listOf(learningKey(), exactStorageKey()).distinct()
 }
 
 data class UnderlyingNetworkSnapshot(
@@ -93,7 +97,6 @@ class NetworkFingerprintResolver(context: Context) {
         .getSystemService(TelephonyManager::class.java)
     @Volatile private var preferredNetworkHandle = -1L
     @Volatile private var identityCache: IdentityCache? = null
-    // Failed lookups (e.g. blocked identity sites) back off instead of retrying every network-watch tick.
     @Volatile private var identityFailure: Pair<Long, Long>? = null
     @Volatile private var fingerprintKeyCache: FingerprintKeyCache? = null
 
@@ -107,7 +110,8 @@ class NetworkFingerprintResolver(context: Context) {
         val dataSubscriptionId = when {
             !cellular -> -1
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                capabilities?.subscriptionIds?.singleOrNull()?.takeIf { it >= 0 } ?: resolveActiveDataSubscriptionId()
+                runCatching { capabilities?.subscriptionIds?.singleOrNull()?.takeIf { it >= 0 } }.getOrNull()
+                    ?: resolveActiveDataSubscriptionId()
             }
             else -> resolveActiveDataSubscriptionId()
         }
@@ -156,7 +160,7 @@ class NetworkFingerprintResolver(context: Context) {
             roaming = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false,
             validated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
             captivePortal = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true,
-            mtu = links?.mtu ?: 0,
+            mtu = links.mtuOrZero(),
             hasIpv4 = links?.linkAddresses?.any { it.address.address.size == 4 } == true,
             hasIpv6 = links?.linkAddresses?.any { it.address.address.size == 16 } == true,
             dnsCount = links?.dnsServers?.size ?: 0,
@@ -283,9 +287,13 @@ class NetworkFingerprintResolver(context: Context) {
             val network = connectivity.allNetworks.firstOrNull { it.networkHandle == networkHandle }
                 ?: return@withTimeoutOrNull null
             for (endpoint in IDENTITY_ENDPOINTS) {
-                val identity = runCatching {
-                    runInterruptible(Dispatchers.IO) { fetchNetworkIdentity(network, endpoint) }
-                }.getOrNull()
+                val identity = try {
+                    withoutWaiting { fetchNetworkIdentity(network, endpoint) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
                 if (identity != null && (identity.asn.isNotBlank() || identity.provider.isNotBlank())) {
                     identityCache = IdentityCache(networkHandle, identity, System.currentTimeMillis())
                     return@withTimeoutOrNull identity
@@ -352,13 +360,16 @@ class NetworkFingerprintResolver(context: Context) {
             transport,
             operatorCode,
             carrierClass,
-            links?.mtu ?: 0,
+            links.mtuOrZero(),
             families,
             dns,
             capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true,
             capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == true,
         ).joinToString("|")
     }
+
+    private fun LinkProperties?.mtuOrZero(): Int =
+        runCatching { this@mtuOrZero?.mtu }.getOrNull() ?: 0
 
     private data class NetworkIdentity(val asn: String, val provider: String)
     private data class IdentityCache(
@@ -386,6 +397,7 @@ data class AdaptiveCandidate(
     val settings: AdvancedSettingsData,
     val runtimeOptions: MciXrayRuntimeOptions = MciXrayRuntimeOptions.DEFAULT,
     val learned: Boolean = false,
+    val patient: Boolean = true,
 ) {
     fun summary(): String {
         val fragment = if (runtimeOptions.finalmaskEnabled) {
@@ -397,7 +409,7 @@ data class AdaptiveCandidate(
             "fragment=$fragment directCompat=${runtimeOptions.identityOverride != null} " +
             "mtu=${settings.tunMtu} dnsTrap=${settings.nativeDns} " +
             "resolver=${AdaptiveDnsResolvers.idFor(settings.dnsResolverUrl)} " +
-            "udp443Blocked=${settings.blockUdp443} learned=$learned"
+            "udp443Blocked=${settings.blockUdp443} learned=$learned patient=$patient"
     }
 }
 
@@ -424,7 +436,37 @@ class AdaptiveConnectionProbe(
     private val dnsProbe: SocksDnsProbe,
 ) {
     suspend fun verify(candidate: AdaptiveCandidate): AdaptiveProbeReport {
-        return verifyInternal(candidate)
+        val started = System.nanoTime()
+        val limits = if (candidate.patient) ProbeLimits.PATIENT else ProbeLimits.QUICK
+        val check = connectivityProbe.verifyConnect(candidate.settings, limits) {
+            dnsProbe.verify(candidate.settings, limits.totalMs, limits.answerMs)
+        }
+        val dns = check.dns ?: noDnsAnswer(candidate.settings)
+        val tun = if (runsTunLeg(candidate.settings.connectionMode == "tunnel", check.http.success)) {
+            tunConnectivityProbe.verifyConnectTun()
+        } else {
+            null
+        }
+        return report(check.http, dns, tun, started)
+    }
+
+    internal suspend fun verifyRuntimeControl(
+        settings: AdvancedSettingsData,
+        socksPort: Int,
+        proxyMode: Boolean,
+        failures: Int,
+    ): RuntimeControl {
+        val limits = if (failures == 0) ProbeLimits.QUICK else ProbeLimits.PATIENT
+        val check = connectivityProbe.verifyRuntime(MciConfig.LOCAL_SOCKS_ADDRESS, socksPort, limits) {
+            dnsProbe.verify(settings, limits.totalMs, limits.answerMs)
+        }
+        val tun = if (runsTunLeg(!proxyMode, check.http.success)) tunConnectivityProbe.verifyTunRuntime() else null
+        return RuntimeControl(
+            healthy = isRouteAlive(proxyMode, check.http, check.dns, tun),
+            latencyMs = tun?.latencyMs ?: check.http.latencyMs,
+            detail = "http=[${check.http.detail}] dns=[${check.dns?.detail ?: "no answer"}] " +
+                "tun=[${tun?.detail ?: if (proxyMode) "proxy-mode" else "skipped"}]",
+        )
     }
 
     suspend fun verifyForSniMaker(
@@ -470,17 +512,23 @@ class AdaptiveConnectionProbe(
                 dnsProbe.verify(candidate.settings)
             }
         } else {
-            DnsProbeResult(
-                success = false,
-                server = candidate.settings.nativeDns,
-                detail = "skipped because HTTPS egress failed",
-            )
+            noDnsAnswer(candidate.settings)
         }
-        val tun = if (candidate.settings.connectionMode == "tunnel" && http.success) {
+        val tun = if (runsTunLeg(candidate.settings.connectionMode == "tunnel", http.success)) {
             tunConnectivityProbe.verifyTunCandidate()
         } else {
             null
         }
+        return report(http, dns, tun, started)
+    }
+
+    private fun noDnsAnswer(settings: AdvancedSettingsData) = DnsProbeResult(
+        success = false,
+        server = settings.nativeDns,
+        detail = "no answer before the check ended",
+    )
+
+    private fun report(http: ProbeResult, dns: DnsProbeResult, tun: ProbeResult?, started: Long): AdaptiveProbeReport {
         val score = score(http, dns, tun)
         val gate = decideAdaptiveGate(http, dns, tun, score)
         return AdaptiveProbeReport(
@@ -526,6 +574,45 @@ class AdaptiveConnectionProbe(
         private const val ROUTE_SPEED_DNS_SOCKET_TIMEOUT_MS = 2_200
         private const val ROUTE_SPEED_READ_BYTES_PER_TARGET = 64 * 1_024
     }
+}
+
+internal data class RuntimeControl(val healthy: Boolean, val latencyMs: Long?, val detail: String)
+
+internal fun isRouteAlive(
+    proxyMode: Boolean,
+    http: ProbeResult,
+    dns: DnsProbeResult?,
+    tun: ProbeResult?,
+    ownSocketsOutsideTunnel: Boolean = OwnSockets.OUTSIDE_TUNNEL,
+): Boolean {
+    if (!http.success) return false
+    if (proxyMode || ownSocketsOutsideTunnel) return dns?.success == true || http.succeededTargets >= 2
+    return tun != null && (tun.success || tun.hasSuccessfulPayload())
+}
+
+internal fun runsTunLeg(
+    tunnelMode: Boolean,
+    httpSucceeded: Boolean,
+    ownSocketsOutsideTunnel: Boolean = OwnSockets.OUTSIDE_TUNNEL,
+): Boolean = tunnelMode && httpSucceeded && !ownSocketsOutsideTunnel
+
+internal fun withPatientRepeats(
+    routes: List<AdaptiveCandidate>,
+    repeats: List<AdaptiveCandidate>,
+    ownId: String? = null,
+): List<AdaptiveCandidate> {
+    val quick = routes.map { it.copy(patient = false) }
+    val (own, others) = repeats.map { it.copy(patient = true) }.partition { it.id == ownId }
+    val at = maxOf(ROUTES_BEFORE_OWN_AGAIN, quick.indexOfFirst { it.id == ownId } + 1)
+    return quick.take(at) + own + quick.drop(at) + others
+}
+
+private const val ROUTES_BEFORE_OWN_AGAIN = 3
+
+internal class FailedRoutes {
+    private val seen = HashSet<Pair<String, String>>()
+
+    fun isNew(profileId: String, routeId: String): Boolean = seen.add(profileId to routeId)
 }
 
 internal fun prioritizeAdaptiveCandidates(
@@ -631,7 +718,7 @@ class AdaptiveProfileStore(context: Context) {
     fun winner(network: NetworkFingerprint, profile: ProxyProfile, signature: String): String? {
         val key = key("winner", network.exactStorageKey(), profile.id, signature)
         val updated = prefs.getLong("$key:updated", 0L)
-        if (updated <= 0L || System.currentTimeMillis() - updated > WINNER_TTL_MS) return null
+        if (!isSavedTimeFresh(updated, System.currentTimeMillis(), WINNER_TTL_MS)) return null
         return prefs.getString("$key:id", null)
     }
 
@@ -660,7 +747,7 @@ class AdaptiveProfileStore(context: Context) {
     ): AdaptiveSavedRoute? {
         val key = key("route", network.exactStorageKey(), profile.id, signature)
         val updated = prefs.getLong("$key:updated", 0L)
-        if (updated <= 0L || System.currentTimeMillis() - updated > WINNER_TTL_MS) return null
+        if (!isSavedTimeFresh(updated, System.currentTimeMillis(), WINNER_TTL_MS)) return null
         val id = prefs.getString("$key:id", null).orEmpty()
         val address = prefs.getString("$key:address", null).orEmpty()
         val port = prefs.getInt("$key:port", 0)
@@ -701,7 +788,7 @@ class AdaptiveProfileStore(context: Context) {
     ): AdaptiveSavedRoute? {
         val key = key("route-backup", network.exactStorageKey(), profile.id, signature)
         val updated = prefs.getLong("$key:updated", 0L)
-        if (updated <= 0L || System.currentTimeMillis() - updated > WINNER_TTL_MS) return null
+        if (!isSavedTimeFresh(updated, System.currentTimeMillis(), WINNER_TTL_MS)) return null
         val id = prefs.getString("$key:id", null).orEmpty()
         val address = prefs.getString("$key:address", null).orEmpty()
         val port = prefs.getInt("$key:port", 0)
@@ -908,7 +995,7 @@ class AdaptiveCandidatePlanner(
         profile = profile,
         poolOverride = poolOverride,
         includeSavedRoutes = includeSavedRoutes,
-    ).candidates
+    ).candidates.distinctBy(AdaptiveCandidate::id)
 
     fun connectPlan(
         base: AdvancedSettingsData,
@@ -916,6 +1003,7 @@ class AdaptiveCandidatePlanner(
         profile: ProxyProfile,
         poolOverride: List<MciEdge>? = null,
         includeSavedRoutes: Boolean = true,
+        patient: Boolean = false,
     ): AdaptiveConnectPlan {
         val settings = base.validated()
         val signature = signature(settings, profile)
@@ -956,12 +1044,14 @@ class AdaptiveCandidatePlanner(
                 ),
             )
         }
-        // ECH/REALITY links must dial their own address: clean-IP or edge swaps break them.
-        // Auto already raced clean IPs in its batch test, so its pick dials exactly what won.
         val autoPick = profile.id.startsWith(ProxyProfile.AUTO_RUN_PREFIX)
         if (directCandidate != null && (directCompat.identity.pinnedToOwnAddress || autoPick)) {
             return AdaptiveConnectPlan(
-                candidates = listOf(directCandidate),
+                candidates = if (autoPick) {
+                    listOf(directCandidate.copy(patient = patient))
+                } else {
+                    withPatientRepeats(listOf(directCandidate), listOf(directCandidate, directCandidate))
+                },
                 pool = ConnectPoolSelection(
                     edges = listOf(directCandidate.edge),
                     source = ConnectPoolSelection.SOURCE_DEFAULT,
@@ -1059,8 +1149,12 @@ class AdaptiveCandidatePlanner(
         val (ready, coolingDown) = ordered.partition {
             !store.isCoolingDown(network, profile, signature, it.id)
         }
+        val routes = (ready + coolingDown).distinctBy(AdaptiveCandidate::id)
+        val again = (listOfNotNull(directCandidate).filter { poolOverride == null } + routes)
+            .distinctBy(AdaptiveCandidate::id)
+            .take(PATIENT_ROUTES)
         return AdaptiveConnectPlan(
-            candidates = (ready + coolingDown).distinctBy(AdaptiveCandidate::id),
+            candidates = withPatientRepeats(routes, again, directCandidate?.id.takeIf { poolOverride == null }),
             pool = pool,
         )
     }
@@ -1253,7 +1347,6 @@ class AdaptiveCandidatePlanner(
             label = label,
             edge = MciEdge(address, port, role, maxSplit),
             settings = base.copy(
-                // A DNS server / MTU the user picked by hand beats the learned value.
                 dnsResolverUrl = if (base.dnsResolverUrl != AdvancedSettingsData.DEFAULT.dnsResolverUrl) base.dnsResolverUrl else resolverUrl.ifBlank { base.dnsResolverUrl },
                 finalmaskPacket = finalmaskPacket,
                 finalmaskLength = finalmaskLength,
@@ -1275,6 +1368,7 @@ class AdaptiveCandidatePlanner(
 
     companion object {
         const val MAX_CANDIDATES = 11
+        private const val PATIENT_ROUTES = 2
         private const val STRATEGY_VERSION = "adaptive-v10-iran-hello-split"
         const val MCI_DIRECT_COMPAT_ID = "uac-direct-compat"
         const val CONNECT_LAST_GOOD_ID = "connect-last-good"

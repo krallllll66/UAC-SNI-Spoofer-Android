@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -45,12 +47,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,11 +66,17 @@ import com.uacspoofer.mobile.engine.tor.TorFlowStage
 import com.uacspoofer.mobile.engine.tor.TorFlowStageId
 import com.uacspoofer.mobile.engine.tor.TorFlowState
 import com.uacspoofer.mobile.engine.tor.TorLiveFlow
+import com.uacspoofer.mobile.platform.PlatformFeatures
+import com.uacspoofer.mobile.platform.platformText
 import kotlinx.coroutines.delay
 import com.uacspoofer.mobile.ui.theme.UacColors
 
 private val FlowRunning = Color(0xFFFFB547)
 private val FlowPending = Color(0xFF5B6B80)
+
+private val FlowPendingText = Color(0xFFA3B3C8)
+
+private fun tech(text: String): androidx.compose.ui.text.AnnotatedString = flowTechText(text)
 
 private fun TorFlowState.color(): Color = when (this) {
     TorFlowState.DONE -> UacColors.ConnectedGreen
@@ -89,9 +100,9 @@ private fun TorFlowStageId.title(): String = when (this) {
     TorFlowStageId.ARCH -> homeText("Architecture check", "بررسی معماری")
     TorFlowStageId.POOL -> homeText("Bridge pool", "ساخت مخزن پل‌ها")
     TorFlowStageId.SCAN -> homeText("Pre-scan", "پیش‌اسکن پل‌ها")
-    TorFlowStageId.BATCH -> homeText("Bridge batch", "دسته پل")
-    TorFlowStageId.FRAGMENT -> homeText("Fragment proxy", "پروکسی فرگمنت")
-    TorFlowStageId.PT -> homeText("PT launch", "اجرای WebTunnel")
+    TorFlowStageId.BATCH -> homeText("Bridge wave", "موج پل‌ها")
+    TorFlowStageId.FRAGMENT -> homeText("ClientHello split", "تکه‌کردن ClientHello")
+    TorFlowStageId.PT -> homeText("PT launch", "اجرای افزونهٔ پل")
     TorFlowStageId.HANDSHAKE -> homeText("TLS / handshake", "دست‌دهی TLS")
     TorFlowStageId.DIRECTORY -> homeText("Directory / consensus", "دایرکتوری و کانسنسوس")
     TorFlowStageId.BOOTSTRAP -> homeText("Bootstrap", "بوت‌استرپ")
@@ -106,9 +117,9 @@ private fun TorFlowStageId.hint(): String = when (this) {
     TorFlowStageId.ARCH -> homeText("Native PT matches CPU", "سازگاری libwebtunnel با پردازنده")
     TorFlowStageId.POOL -> homeText("last-good, scored, pasted, bundled", "آخرین پل موفق، امتیازدار، دستی، داخلی")
     TorFlowStageId.SCAN -> homeText("Which bridges answer TLS", "کدام پل‌ها جواب TLS می‌دهند")
-    TorFlowStageId.BATCH -> homeText("Up to 3 batches", "تا ۳ دسته")
+    TorFlowStageId.BATCH -> homeText("All transports at once, up to 4 waves", "همهٔ پروتکل‌ها هم‌زمان، تا ۴ موج")
     TorFlowStageId.FRAGMENT -> homeText("Splits ClientHello for DPI", "تکه‌کردن ClientHello برای DPI")
-    TorFlowStageId.PT -> homeText("Pluggable transport process", "پروسه انتقال WebTunnel")
+    TorFlowStageId.PT -> homeText("Pluggable transport process", "پروسهٔ WebTunnel / Snowflake / obfs4")
     TorFlowStageId.HANDSHAKE -> homeText("10–15%", "۱۰ تا ۱۵٪")
     TorFlowStageId.DIRECTORY -> homeText("15–75%", "۱۵ تا ۷۵٪")
     TorFlowStageId.BOOTSTRAP -> homeText("Tor bootstrap progress", "پیشرفت راه‌اندازی Tor")
@@ -143,6 +154,7 @@ internal fun TorLiveFlowButton(accent: Color, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(shape)
             .background(Brush.linearGradient(listOf(Color(0xE6142231), Color(0xD90B1724))), shape)
             .border(1.dp, accent.copy(alpha = 0.28f), shape)
             .clickable(onClick = onClick)
@@ -164,9 +176,13 @@ internal fun TorLiveFlowButton(accent: Color, onClick: () -> Unit) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
-        Box(Modifier.size(8.dp).background(dot, CircleShape))
+        val dotColor by animateColorAsState(dot, UacMotion.standard(), label = "torFlowDot")
+        Box(Modifier.size(8.dp).background(dotColor, CircleShape))
         Spacer(Modifier.width(8.dp))
-        Icon(Icons.Outlined.ChevronLeft, null, tint = UacColors.TextSecondary, modifier = Modifier.size(18.dp))
+        Icon(
+            if (LocalLayoutDirection.current == LayoutDirection.Rtl) Icons.Outlined.ChevronLeft else Icons.Outlined.ChevronRight,
+            null, tint = UacColors.TextSecondary, modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -190,7 +206,6 @@ private fun TorLiveFlowContent() {
     val snap by TorLiveFlow.snapshot.collectAsStateWithLifecycle()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val ticking = snap.stages.values.any { it.state == TorFlowState.RUNNING }
-    // Composed only while the overlay is shown, so this 1 s clock never runs in background.
     LaunchedEffect(ticking) {
         while (ticking) {
             now = System.currentTimeMillis()
@@ -219,7 +234,12 @@ private fun TorLiveFlowContent() {
                 modifier = Modifier.padding(8.dp),
             )
         }
-        val order = TorFlowStageId.entries
+        val lanes by com.uacspoofer.mobile.engine.tor.TorLanes.lanes.collectAsStateWithLifecycle()
+        if (lanes.isNotEmpty()) {
+            TorLaneBoard(lanes, step = "", font = homeLocalizedFont())
+            Spacer(Modifier.height(12.dp))
+        }
+        val order = if (PlatformFeatures.TUN_INTERFACE) TorFlowStageId.entries else TorFlowStageId.entries - TorFlowStageId.TUN
         order.forEachIndexed { index, id ->
             val stage = snap.stage(id)
             FlowNode(
@@ -280,7 +300,7 @@ private fun FlowHeader(startedAt: Long, endedAt: Long, now: Long, percent: Int, 
         }
         if (phase.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
-            Text(phase, color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(tech(phase), color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -291,7 +311,7 @@ private fun HeaderStat(label: String, value: String, modifier: Modifier) {
     Column(modifier) {
         Text(label, color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font)
         Text(
-            value, color = UacColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, fontFamily = font,
+            tech(value), color = UacColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, fontFamily = font,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -308,14 +328,16 @@ private fun FlowNode(
     onClick: () -> Unit,
 ) {
     val font = homeLocalizedFont()
-    val color = stage.state.color()
+    val color by animateColorAsState(stage.state.color(), UacMotion.standard(), label = "torFlowState")
     val shape = RoundedCornerShape(12.dp)
     val skipped = stage.state == TorFlowState.SKIPPED
     val pending = stage.state == TorFlowState.PENDING
+    val dim by animateFloatAsState(if (pending) 0.88f else 1f, UacMotion.standard(), label = "torFlowDim")
     Column(
         Modifier
             .fillMaxWidth()
-            .alpha(if (pending) 0.6f else 1f)
+            .alpha(dim)
+            .clip(shape)
             .background(Color(0xCC0F1E30), shape)
             .then(
                 if (skipped) {
@@ -338,14 +360,16 @@ private fun FlowNode(
                 val suffix = if (stage.id == TorFlowStageId.BATCH && stage.detail.isNotBlank()) " ${stage.detail}" else ""
                 Text(stage.id.title() + suffix, color = UacColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, fontFamily = font)
                 Text(
-                    stage.detail.takeIf { it.isNotBlank() && stage.id != TorFlowStageId.BATCH } ?: stage.id.hint(),
-                    color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    tech(stage.detail.takeIf { it.isNotBlank() && stage.id != TorFlowStageId.BATCH }?.let(::platformText) ?: stage.id.hint()),
+                    color = UacColors.TextSecondary, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = font,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }
+            Spacer(Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
-                Text(stage.state.label(), color = color, fontSize = 10.5.sp, fontFamily = font)
+                Text(stage.state.label(), color = if (pending || skipped) FlowPendingText else color, fontSize = 10.5.sp, fontFamily = font)
                 val elapsed = formatMs(stage.elapsedMs(now))
-                if (elapsed.isNotEmpty()) Text(elapsed, color = UacColors.TextPrimary, fontSize = 11.sp, fontFamily = font)
+                if (elapsed.isNotEmpty()) Text(tech(elapsed), color = UacColors.TextPrimary, fontSize = 11.sp, fontFamily = font)
             }
         }
         if (stage.id == TorFlowStageId.BOOTSTRAP && stage.state != TorFlowState.PENDING) {
@@ -354,15 +378,15 @@ private fun FlowNode(
             Box(Modifier.fillMaxWidth().height(5.dp).background(Color(0x33FFFFFF), CircleShape)) {
                 Box(Modifier.fillMaxWidth(p.coerceIn(0f, 1f)).height(5.dp).background(color, CircleShape))
             }
-            Text("$percent% · $phase", color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(tech("$percent% · $phase"), color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+        AnimatedVisibility(visible = expanded, enter = UacMotion.expandIn, exit = UacMotion.collapseOut) {
             Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 DetailRow(homeText("Status", "وضعیت"), stage.state.label())
                 if (stage.startedAt > 0L) DetailRow(homeText("Started", "شروع"), clock(stage.startedAt))
                 if (stage.endedAt > 0L) DetailRow(homeText("Ended", "پایان"), clock(stage.endedAt))
-                if (stage.detail.isNotBlank()) DetailRow(homeText("Detail", "جزئیات"), stage.detail)
-                stage.facts.forEach { DetailRow(it.first, it.second) }
+                if (stage.detail.isNotBlank()) DetailRow(homeText("Detail", "جزئیات"), platformText(stage.detail))
+                stage.facts.forEach { DetailRow(it.first, platformText(it.second)) }
                 if (stage.facts.isEmpty() && stage.detail.isBlank()) {
                     Text(homeText("No data yet", "هنوز داده‌ای نیست"), color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font)
                 }
@@ -376,7 +400,7 @@ private fun DetailRow(key: String, value: String) {
     val font = homeLocalizedFont()
     Row(Modifier.fillMaxWidth().background(Color(0x22FFFFFF), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp)) {
         Text(key, color = UacColors.TextSecondary, fontSize = 11.sp, fontFamily = font, modifier = Modifier.weight(0.4f))
-        Text(value, color = UacColors.TextPrimary, fontSize = 11.sp, fontFamily = font, modifier = Modifier.weight(0.6f))
+        Text(tech(value), color = UacColors.TextPrimary, fontSize = 11.sp, fontFamily = font, modifier = Modifier.weight(0.6f))
     }
 }
 
@@ -393,11 +417,11 @@ private fun FlowBranchCard(branch: TorFlowBranch) {
                 .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {
             Text(
-                "${branch.title} ✕  ·  ${clock(branch.at)}",
+                tech("${branch.title} ✕  ·  ${clock(branch.at)}"),
                 color = UacColors.ErrorRed, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, fontFamily = font,
             )
-            Text(branch.reason, color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text("↻ " + homeText("retry: ", "تلاش بعدی: ") + branch.retry, color = FlowRunning, fontSize = 10.5.sp, fontFamily = font)
+            Text(tech(branch.reason), color = UacColors.TextSecondary, fontSize = 10.5.sp, fontFamily = font, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(tech("↻ " + homeText("retry: ", "تلاش بعدی: ") + branch.retry), color = FlowRunning, fontSize = 10.5.sp, fontFamily = font)
         }
     }
 }

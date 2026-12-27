@@ -7,6 +7,11 @@
 package com.uacspoofer.mobile.engine.direct
 
 import android.content.Context
+import android.util.AtomicFile
+import com.uacspoofer.mobile.logging.AppLogRepository
+import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.vpn.ClockFault
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
@@ -16,23 +21,20 @@ import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 
 internal object RiseupDirectory {
     private const val ORIGIN = "https://api.black.riseup.net"
     private const val DAY = 86_400_000L
-    // Initial country choices from Riseup's EIP directory. Every connection reconciles with the directory.
     private val initialCountries = listOf("ca", "fr", "nl", "us")
     val countries = MutableStateFlow(initialCountries)
     internal fun prefs(ctx: Context) = ctx.getSharedPreferences("direct_riseup", Context.MODE_PRIVATE)
 
     fun loadCountries(ctx: Context) {
-        val p = prefs(ctx)
-        if (System.currentTimeMillis() - p.getLong("updated", 0) in 0..7 * DAY)
-            countries.value = p.getStringSet("countries", null)?.sorted() ?: initialCountries
-        else countries.value = initialCountries
+        countries.value = prefs(ctx).getStringSet("countries", null)?.takeIf { it.isNotEmpty() }?.sorted() ?: initialCountries
     }
 
     private val hostname = Regex("""([a-z0-9][a-z0-9-]{0,62})\.riseup\.net""")
@@ -80,11 +82,11 @@ internal object RiseupDirectory {
         }.distinctBy { it.id }.also { check(it.isNotEmpty()) { "Riseup published no compatible TCP gateways" } }
     }
 
-    private suspend fun fetch(url: String, proxy: Proxy, limit: Int, sockets: SSLSocketFactory? = null): String =
+    private suspend fun fetch(url: String, proxy: Proxy, limit: Int, timeoutMs: Int, sockets: SSLSocketFactory? = null): String =
         withDirectHttps(URL(url), proxy) { c ->
             sockets?.let { c.sslSocketFactory = it }
-            c.connectTimeout = 7000
-            c.readTimeout = 8000
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs + 1_000
             c.instanceFollowRedirects = false
             c.useCaches = false
             check(c.responseCode == 200) { "Riseup API returned HTTP " + c.responseCode }
@@ -115,58 +117,137 @@ internal object RiseupDirectory {
     private val keyBlock = Regex("""-----BEGIN ((?:RSA |EC )?PRIVATE KEY)-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END \1-----""")
     private val certBlock = Regex("""-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----""")
 
-    suspend fun candidates(ctx: Context, base: Int, country: String, previous: String?, preferred: String?): List<GateRelay> {
-        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", base))
+    suspend fun candidates(
+        ctx: Context, base: Int, country: String, previous: String?, preferred: String?,
+        download: suspend (limitMs: Int) -> String = { fetch("$ORIGIN/3/config/eip-service.json", loopback(base), 256 * 1024, it) },
+    ): List<GateRelay> {
         val p = prefs(ctx)
         val now = System.currentTimeMillis()
-        val age = now - p.getLong("updated", 0)
-        val cached = p.getString("directory", null)?.takeIf { age in 0..7 * DAY }
-            ?.let { runCatching { parse(it) }.getOrNull() }
-        val rows = if (cached != null && age <= 6 * 3_600_000L) cached else try {
-            val json = fetch("$ORIGIN/3/config/eip-service.json", proxy, 256 * 1024)
-            parse(json).also { relays ->
-                val codes = relays.map { it.country }.toSet()
-                p.edit().putString("directory", json).putLong("updated", now).putStringSet("countries", codes).apply()
-                countries.value = codes.sorted()
+        fun cached() = p.getString("directory", null)?.let { runCatching { parse(it) }.getOrNull() }.orEmpty()
+        fun inCountry(rows: List<GateRelay>) = rows.filter { country.isEmpty() || it.country.equals(country, true) }
+        suspend fun load(): List<GateRelay> = try {
+            withGrowingLimits(7_000, 14_000) { limit ->
+                val json = download(limit)
+                parse(json).also { relays ->
+                    val codes = relays.map { it.country }.toSet()
+                    p.edit().putString("directory", json).putLong("updated", System.currentTimeMillis()).putStringSet("countries", codes).apply()
+                    countries.value = codes.sorted()
+                }
             }
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { cached ?: throw e }
-
-        val selected = GateDirectory.ranked(rows.filter { country.isEmpty() || it.country.equals(country, true) }, p, now)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            AppLogRepository.warning(LogSource.XRAY, "Riseup directory was not refreshed: ${e.message}")
+            emptyList()
+        }
+        val saved = cached()
+        val current = saved.isNotEmpty() && now - p.getLong("updated", 0) in 0..6 * 3_600_000L
+        var selected = inCountry(saved).ifEmpty { inCountry(builtIn(ctx)) }
+        if (!current) {
+            if (selected.isNotEmpty()) listRefresh.start { load() } else selected = inCountry(load())
+        }
         check(selected.isNotEmpty()) { "No Riseup TCP gateway for $country" }
-        val ca = ctx.assets.open("direct/riseup-ca.pem").bufferedReader().use { it.readText() }.trim()
-        // LEAP serves anonymous credentials on its own CA-authenticated TLS listener.
-        val bundle = fetch("$ORIGIN:4430/3/cert", proxy, 32 * 1024, apiTrust(ca))
+        return orderExitRelays(GateDirectory.ranked(selected, p, now), previous, preferred)
+    }
+
+    internal val listRefresh = BackgroundRefresh()
+    internal val certificateRefresh = BackgroundRefresh()
+
+    internal fun builtIn(ctx: Context): List<GateRelay> =
+        parse(ctx.assets.open("direct/riseup-eip.json").bufferedReader().use { it.readText() })
+
+    private fun loopback(port: Int) = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+
+    private fun authority(ctx: Context) = ctx.assets.open("direct/riseup-ca.pem").bufferedReader().use { it.readText() }.trim()
+
+    internal class Certificate(bundle: String, val saved: Boolean) {
         val key = keyBlock.find(bundle)?.value ?: error("Invalid Riseup private key")
         val cert = certBlock.find(bundle)?.value ?: error("Invalid Riseup certificate")
-        (CertificateFactory.getInstance("X.509").generateCertificate(cert.byteInputStream()) as X509Certificate).checkValidity()
-        return orderExitRelays(selected, previous, preferred).take(3).map { r ->
-            val profile = """client
-                |dev tun
-                |proto tcp-client
-                |remote ${r.ip} ${r.port}
-                |remote-cert-tls server
-                |tls-version-min 1.2
-                |tls-cipher TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384
-                |data-ciphers AES-256-GCM
-                |auth SHA512
-                |nobind
-                |persist-key
-                |auth-nocache
-                |connect-retry-max 1
-                |connect-timeout 7
-                |verb 3
-                |<ca>
-                |$ca
-                |</ca>
-                |<cert>
-                |$cert
-                |</cert>
-                |<key>
-                |$key
-                |</key>
-                |""".trimMargin()
-            r.copy(config = profile)
+        private val dates = CertificateFactory.getInstance("X.509").generateCertificate(cert.byteInputStream()) as X509Certificate
+        private val lifetime = dates.notAfter.time - dates.notBefore.time
+
+        fun check(now: Long) = dates.checkValidity(java.util.Date(now))
+        fun isValid(now: Long) = runCatching { check(now) }.isSuccess
+        fun isFresh(now: Long) = isValid(now) && now < dates.notAfter.time - minOf(DAY, lifetime / 10)
+    }
+
+    internal suspend fun certificate(
+        ctx: Context, base: Int, renew: Boolean = false, now: Long = System.currentTimeMillis(),
+        download: suspend (limitMs: Int) -> String = {
+            fetch("$ORIGIN:4430/3/cert", loopback(base), 32 * 1024, it, apiTrust(authority(ctx)))
+        },
+    ): Certificate {
+        val file = AtomicFile(File(ctx.noBackupFilesDir, "direct-riseup.pem"))
+        val saved = if (renew) null
+            else runCatching { Certificate(file.openRead().use { it.readBytes() }.toString(Charsets.US_ASCII), saved = true) }.getOrNull()
+        if (saved?.isFresh(now) == true) return saved
+        suspend fun load() = withGrowingLimits(7_000, 14_000) { limit ->
+            Certificate(download(limit), saved = false).also {
+                it.check(now)
+                save(file, it)
+            }
         }
+        if (saved?.isValid(now) == true) {
+            certificateRefresh.start {
+                try {
+                    load()
+                } catch (e: Exception) {
+                    AppLogRepository.warning(LogSource.XRAY, "Riseup certificate was not renewed: ${e.javaClass.simpleName}")
+                }
+            }
+            return saved
+        }
+        return try {
+            load()
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            throw if (ClockFault.inCauses(e) || (e is javax.net.ssl.SSLException && ClockFault.behind(now)))
+                ClockFault.error("the Riseup certificate is not valid at the time of this device") else e
+        }
+    }
+
+    private fun save(file: AtomicFile, certificate: Certificate) {
+        try {
+            val out = file.startWrite()
+            try {
+                out.write((certificate.key + "\n" + certificate.cert + "\n").toByteArray(Charsets.US_ASCII))
+                file.finishWrite(out)
+            } catch (e: Exception) { file.failWrite(out); throw e }
+        } catch (e: java.io.IOException) {
+            AppLogRepository.warning(LogSource.XRAY, "Riseup certificate was not saved: ${e.javaClass.simpleName}")
+        }
+    }
+
+    internal fun refusesCertificate(message: String?): Boolean =
+        message != null && !message.startsWith("OpenVPN timed out") &&
+            listOf("alert", "certificate", "TLS Error", "TLS_ERROR", "AUTH_FAILED").any { message.contains(it, ignoreCase = true) }
+
+    internal fun withProfile(ctx: Context, r: GateRelay, certificate: Certificate): GateRelay {
+        val ca = authority(ctx)
+        val profile = """client
+            |dev tun
+            |proto tcp-client
+            |remote ${r.ip} ${r.port}
+            |remote-cert-tls server
+            |tls-version-min 1.2
+            |tls-cipher TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384
+            |data-ciphers AES-256-GCM
+            |auth SHA512
+            |nobind
+            |persist-key
+            |auth-nocache
+            |connect-retry-max 1
+            |connect-timeout 7
+            |verb 3
+            |<ca>
+            |$ca
+            |</ca>
+            |<cert>
+            |${certificate.cert}
+            |</cert>
+            |<key>
+            |${certificate.key}
+            |</key>
+            |""".trimMargin()
+        return r.copy(config = profile)
     }
 }

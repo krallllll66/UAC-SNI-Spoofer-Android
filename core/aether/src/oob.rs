@@ -1,34 +1,3 @@
-//! "OOB" key route: TCP urgent-data (MSG_OOB) desyncs of the ClientHello,
-//! done natively (no helper process, relay or server).
-//!
-//! Verified on raw MCI (AS197207, 2026-10-23) with real register + MASQUE
-//! enroll + delete (key-test.ps1, C# `OobFirstWriteStream`): three send
-//! methods got KEY=YES. They are tried one after another, in this order:
-//!
-//! 1. `disoob-byte0-ttl1`: TTL=1, `ch[0]` as urgent, TTL restored, 50 ms,
-//!    then the full hello (byte 0 again) normally.
-//! 2. `oob-insni+5-ttl1`: off = SNI host start + 5. TTL=1, `ch[..off]`
-//!    normally, `ch[off]` as urgent, TTL restored, 30 ms, then `ch[off..]`.
-//! 3. `oob-byte0-nottl`: `ch[0]` as urgent (TTL untouched), 30 ms, then the
-//!    full hello. Flaky (handshake passes, HTTP sometimes hangs), so last.
-//!
-//! On Android the auto order matches the Windows C# probe that got a key
-//! (`disoob-byte0-ttl1`, `oob-insni+5-ttl1`, `oob-byte0-nottl`), then the
-//! Android-only plain/andr/split variants. TTL is restored immediately after
-//! the urgent byte (C# order); the pause happens before the normal hello.
-//! Each HTTP request uses a fresh TLS connection (`Connection: close`).
-//!
-//! The TTL-1 segments die at the first hop, so the DPI never sees an in-order
-//! hello; the kernel retransmits them with the restored TTL and the server's
-//! TCP strips the urgent byte, so it reads exactly the hello.
-//!
-//! Only ordinary socket options are used (no raw sockets, no admin / root),
-//! so the same code runs on Windows and on Android (Linux).
-//!
-//! The connection goes only to real Cloudflare API addresses: the built-in
-//! A / AAAA of api.cloudflareclient.com plus fresh A / AAAA answers from
-//! DoH-by-IP, all filtered to Cloudflare ranges (a proxy DNS can never bend it).
-
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::task::{Context, Poll};
@@ -40,48 +9,26 @@ use tokio::net::TcpStream;
 use crate::apifront::{ApiRequest, ApiResponse, ReadySession};
 use crate::error::{AetherError, Result};
 
-/// api.cloudflareclient.com A / AAAA (2026-10-23, Google and Cloudflare DoH).
 pub const API_EDGES: &[&str] = &[
     "104.16.24.84",
     "104.16.192.82",
     "2606:4700::6810:1854",
     "2606:4700::6810:c052",
 ];
-/// Budget for resolve + connect + desynced TLS handshake of one method.
 const OOB_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// Budget for the HTTP exchange once the handshake is ready (one variant).
-/// OOB without TTL sometimes passes the handshake and then hangs, so this is
-/// kept short and the other TLS variant / next method is tried.
-/// `AETHER_OOB_METHOD_TIMEOUT_MS`.
 #[cfg(not(target_os = "android"))]
 const OOB_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
-/// Android: fail over faster after handshake+0-byte hang so Worker relay can start.
 #[cfg(target_os = "android")]
 const OOB_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// TLS / HTTP variants of one OOB method, in default try order.
-/// - `Modern` (TLS 1.3 allowed, ALPN http/1.1): the Rust default that got a
-///   key on raw MCI. On MCI (2026-10-23) the TLS 1.2 variant passed the
-///   handshake and then never got the response, so 1.3 goes first.
-/// - `Oob` (TLS 1.2 only, no ALPN): mirrors the C# SChannel probe that got a
-///   key on AS48944 where the TLS 1.3 exchange hung after the handshake.
-/// Both use HTTP/1.1 keep-alive with an exact Content-Length / chunked read,
-/// so POST /reg and the following PATCH share one connection. The second
-/// variant runs only when the first one's handshake passed but its exchange
-/// failed; the winner is tried first for the rest of the process.
 const TLS_VARIANTS: [crate::apifront::Fingerprint; 2] = [
     crate::apifront::Fingerprint::Modern,
     crate::apifront::Fingerprint::Oob,
 ];
 
-/// Index into TLS_VARIANTS of the last variant that got an answer (255 none).
 static PREFERRED_VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
 
-/// TLS_VARIANTS with the last winner first. `AETHER_OOB_TLS=12` / `13` puts
-/// that variant first (override for tests).
 fn ordered_variants() -> [crate::apifront::Fingerprint; 2] {
-    // Android: TLS 1.2 / no ALPN first (handshake can pass on nottl while the
-    // TLS 1.3 exchange returns 0 bytes). Windows / desktop keep Modern first.
     #[cfg(target_os = "android")]
     let mut order = [
         crate::apifront::Fingerprint::Oob,
@@ -106,7 +53,6 @@ fn ordered_variants() -> [crate::apifront::Fingerprint; 2] {
     };
     let first = forced.or_else(|| {
         let p = PREFERRED_VARIANT.load(std::sync::atomic::Ordering::SeqCst) as usize;
-        // PREFERRED_VARIANT indexes TLS_VARIANTS (Modern=0, Oob=1).
         let mapped = match p {
             0 => order
                 .iter()
@@ -124,12 +70,6 @@ fn ordered_variants() -> [crate::apifront::Fingerprint; 2] {
     order
 }
 
-/// Windows `schannel` variant: OFF by default since patch oob6. On both
-/// tested networks (MCI and AS48944, 2026-10-23) the Rust SChannel path never
-/// got one HTTP byte back, and each of its attempts cost 8-16 s and extra
-/// connections that seem to make the filter throttle the later, working
-/// variants. `AETHER_OOB_SCHANNEL=1` turns it back on; it then runs LAST,
-/// after plain-tls13 and oob-tls12. `AETHER_OOB_TLS=schannel` runs only it.
 #[cfg(windows)]
 fn schannel_enabled() -> bool {
     let on = matches!(
@@ -143,7 +83,6 @@ fn schannel_enabled() -> bool {
     (on || schannel_only()) && !forced_builtin
 }
 
-/// `AETHER_OOB_TLS=schannel`: only the SChannel variant (tests).
 #[cfg(windows)]
 fn schannel_only() -> bool {
     matches!(
@@ -166,36 +105,16 @@ fn note(message: &str) {
     crate::ffi::record_log(line);
 }
 
-/// The three ClientHello send methods that got a real WARP key + MASQUE
-/// certificate on raw MCI (key-test.ps1, 2026-10-23). Byte logic mirrors the
-/// proven C# `OobFirstWriteStream.Write` exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OobMethod {
-    /// TTL=1, `ch[0]` as TCP urgent (MSG_OOB), TTL restored, ~50 ms, then the
-    /// FULL hello (byte 0 included) normally.
     DisoobByte0Ttl1,
-    /// off = SNI host start + 5. TTL=1, `ch[..off]` normally, `ch[off]` as
-    /// urgent, TTL restored, ~30 ms, then `ch[off..]` normally.
     OobInSni5Ttl1,
-    /// `ch[0]` as urgent (no TTL change), ~30 ms, then the full hello.
     OobByte0NoTtl,
-    /// Android-only: same byte pattern as `DisoobByte0Ttl1`, but waits 50 ms
-    /// BEFORE restoring TTL (Linux may still hold the TTL=1 segment) and logs
-    /// TTL readback loudly. Tried first on Android.
     DisoobByte0Ttl1Andr,
-    /// Android-only: after TTL=1 urgent `ch[0]` + restore, send `ch[0]` as its
-    /// own normal segment then `ch[1..]` after the pause (Linux send
-    /// coalescing / segment shape). Stream after OOB strip is still the hello.
     DisoobByte0Ttl1Split,
-    /// Android-only: TTL=1, send `ch[0]` with a NORMAL send (no MSG_OOB),
-    /// restore TTL, pause, then the full hello. Linux urgent+TTL is flaky;
-    /// a dying first byte without the urgent pointer may desync DPI better.
-    /// On the wire the first byte dies at hop 1; the server sees only the
-    /// full hello. (Loopback unit test skips this method: TTL=1 still arrives.)
     DisoobByte0Ttl1Plain,
 }
 
-/// Try order on Windows / desktop: the two TTL=1 methods were reliable; no-TTL last.
 #[cfg(not(target_os = "android"))]
 pub const METHOD_ORDER: [OobMethod; 3] = [
     OobMethod::DisoobByte0Ttl1,
@@ -203,8 +122,6 @@ pub const METHOD_ORDER: [OobMethod; 3] = [
     OobMethod::OobByte0NoTtl,
 ];
 
-/// Try order on Android: Windows C# probe order first (got KEY on open net),
-/// then Android-only variants.
 #[cfg(target_os = "android")]
 pub const METHOD_ORDER: [OobMethod; 6] = [
     OobMethod::DisoobByte0Ttl1,
@@ -235,7 +152,6 @@ impl OobMethod {
         !matches!(self, OobMethod::OobByte0NoTtl)
     }
 
-    /// SNI-relative split (`None` = byte 0).
     fn sni_rel(self) -> Option<usize> {
         match self {
             OobMethod::OobInSni5Ttl1 => Some(5),
@@ -243,18 +159,14 @@ impl OobMethod {
         }
     }
 
-    /// True for the Android variant that sends ch[0] normally before ch[1..].
     fn split_after_oob(self) -> bool {
         matches!(self, OobMethod::DisoobByte0Ttl1Split)
     }
 
-    /// TTL=1 first byte via normal send (no MSG_OOB). Android-only variant.
     fn plain_ttl_desync(self) -> bool {
         matches!(self, OobMethod::DisoobByte0Ttl1Plain)
     }
 
-    /// Pause after the urgent byte before the normal send.
-    /// On Android every method uses the Windows-proven 50 ms (was 10/30).
     pub fn pause(self) -> Duration {
         #[cfg(target_os = "android")]
         {
@@ -279,12 +191,8 @@ fn wall_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// Method that last got an answer; tried first next time (e.g. MASQUE enroll
-/// right after registration). 255 = none yet.
 static PREFERRED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
 
-/// METHOD_ORDER with the last winner moved to the front.
-/// `AETHER_OOB_METHODS` (comma list of method names) overrides it, for tests.
 pub fn ordered_methods() -> Vec<OobMethod> {
     if let Ok(raw) = std::env::var("AETHER_OOB_METHODS") {
         let picked: Vec<OobMethod> = raw
@@ -308,11 +216,7 @@ pub fn ordered_methods() -> Vec<OobMethod> {
     out
 }
 
-/// A socket that can send its first bytes with an OOB desync.
 pub trait DesyncSocket {
-    /// Send the desync prefix of `buf` (everything up to and including the
-    /// urgent byte). Ready(Ok(resume)) = offset in `buf` from which the rest
-    /// must be sent normally (0 for the byte-0 methods: the full hello again).
     fn poll_oob_prefix(
         &self,
         cx: &mut Context<'_>,
@@ -357,18 +261,16 @@ pub(crate) fn current_ttl(sock: &socket2::SockRef<'_>, v6: bool) -> u32 {
     }
 }
 
-/// byedpi `setttl`: set both families, fail only when the relevant one fails.
 pub(crate) fn set_ttl(sock: &socket2::SockRef<'_>, v6: bool, ttl: u32) -> io::Result<()> {
     if v6 {
         let hops = sock.set_unicast_hops_v6(ttl);
-        let _ = sock.set_ttl_v4(ttl); // dual-stack socket: harmless if refused
+        let _ = sock.set_ttl_v4(ttl);
         hops
     } else {
         sock.set_ttl_v4(ttl)
     }
 }
 
-/// First occurrence of the SNI host name bytes in the hello.
 fn find_sni(buf: &[u8], host: &str) -> Option<usize> {
     let name = host.as_bytes();
     if name.is_empty() || name.len() > buf.len() {
@@ -377,8 +279,6 @@ fn find_sni(buf: &[u8], host: &str) -> Option<usize> {
     buf.windows(name.len()).position(|w| w == name)
 }
 
-/// Split offset of `method` in `buf` (C# `OobFirstWriteStream`: SNI not found
-/// or out of range -> 0).
 pub fn split_offset(buf: &[u8], method: OobMethod, sni_host: &str) -> usize {
     match method.sni_rel() {
         None => 0,
@@ -394,8 +294,6 @@ pub fn split_offset(buf: &[u8], method: OobMethod, sni_host: &str) -> usize {
     }
 }
 
-/// Plain non-blocking send of all of `data` (the hello prefix is tiny and the
-/// socket is fresh, so a short send is reported as an error, not retried).
 fn send_all_now(sock: &socket2::SockRef<'_>, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
@@ -410,8 +308,6 @@ fn send_all_now(sock: &socket2::SockRef<'_>, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The desync prefix of one method (see `OobMethod`). Returns the offset in
-/// `buf` from which the caller sends the rest normally after `method.pause()`.
 fn oob_prefix_send(
     tcp: &TcpStream,
     buf: &[u8],
@@ -427,7 +323,6 @@ fn oob_prefix_send(
     let saved = current_ttl(&sock, v6);
     let ttl1 = method.uses_ttl1();
 
-    // Parity with the Windows C# probe: OOB not inlined, Nagle off.
     #[cfg(target_os = "android")]
     {
         let _ = sock.set_out_of_band_inline(false);
@@ -441,8 +336,6 @@ fn oob_prefix_send(
         ));
     }
 
-    // Android plain TTL desync: no MSG_OOB. First byte leaves at TTL=1 (dies
-    // at hop 1); caller then sends the full hello at the restored TTL.
     if method.plain_ttl_desync() {
         set_ttl(&sock, v6, 1)?;
         #[cfg(target_os = "android")]
@@ -460,7 +353,6 @@ fn oob_prefix_send(
             }
         }
         send_all_now(&sock, &buf[0..1])?;
-        // C# order: restore TTL immediately; Pause waits before the full hello.
         set_ttl(&sock, v6, saved)?;
         let now = current_ttl(&sock, v6);
         #[cfg(target_os = "android")]
@@ -518,11 +410,6 @@ fn oob_prefix_send(
         Ok(())
     })();
     if ttl1 {
-        // Linux may still hold the TTL-1 segment unsent; give it a moment
-        // before the TTL changes back (byedpi await_int). Windows: at once.
-        // Android: 50 ms (same as the Windows post-OOB pause) — 10 ms was too short.
-        // C# keyfetch-net: restore TTL at once after urgent send; Pause sleeps
-        // before the normal hello. Do not sleep while TTL is still 1.
         #[cfg(all(not(windows), not(target_os = "android")))]
         if result.is_ok() {
             std::thread::sleep(Duration::from_millis(10));
@@ -530,8 +417,6 @@ fn oob_prefix_send(
         let restored = set_ttl(&sock, v6, saved);
         result?;
         restored?;
-        // Never let a later segment (rest of the hello, the HTTP request)
-        // leave at TTL 1: read the option back and fail loudly if it stuck.
         let now = current_ttl(&sock, v6);
         #[cfg(target_os = "android")]
         note(&format!(
@@ -548,9 +433,6 @@ fn oob_prefix_send(
         result?;
     }
 
-    // Android split variant: push ch[0] as its own normal segment now, then
-    // the caller sends ch[1..] after method.pause(). After the server strips
-    // the urgent byte, the reassembled stream is exactly the ClientHello.
     let resume = if method.split_after_oob() && off == 0 {
         send_all_now(&sock, &buf[0..1])?;
         #[cfg(target_os = "android")]
@@ -575,7 +457,6 @@ fn oob_prefix_send(
     Ok(resume)
 }
 
-/// Built-in API addresses (both families).
 pub fn builtin_edges() -> Vec<SocketAddr> {
     API_EDGES
         .iter()
@@ -597,10 +478,6 @@ fn spawn_handshake(
     });
 }
 
-/// Open an OOB-desynced TLS session (one `method`) to the API host. Handshakes
-/// start at once on the built-in addresses; DoH-by-IP A / AAAA answers
-/// (Cloudflare ranges only) join as they arrive. First ready session wins;
-/// nothing is sent yet.
 pub async fn open_session(
     host: &str,
     method: OobMethod,
@@ -609,8 +486,6 @@ pub async fn open_session(
     open_session_excluding(host, method, fingerprint, None).await
 }
 
-/// `open_session` without `exclude` (an IP already tried with this method and
-/// variant in the same fetch: one attempt per IP per variant).
 async fn open_session_excluding(
     host: &str,
     method: OobMethod,
@@ -692,10 +567,7 @@ async fn open_session_excluding(
     }))
 }
 
-/// Pause between two connection attempts (fewer bursts at the filter).
 const ATTEMPT_PAUSE: Duration = Duration::from_secs(1);
-/// How long an idle kept-alive API connection may be reused.
-/// `AETHER_OOB_KEEP_MS` (0 = never reuse).
 const KEEP_IDLE: Duration = Duration::from_secs(60);
 
 fn keep_idle() -> Duration {
@@ -706,10 +578,6 @@ fn keep_idle() -> Duration {
         .unwrap_or(KEEP_IDLE)
 }
 
-/// The desynced TLS connection that answered last, kept open (HTTP/1.1
-/// keep-alive) so the next API call of the same key fetch (PATCH enroll right
-/// after POST /reg, a GET refresh) goes over it without a new hello for the
-/// filter to stop.
 struct Kept {
     tls: crate::apifront::SessionTls,
     host: String,
@@ -722,8 +590,6 @@ struct Kept {
 
 static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
 
-/// Exact combination (method + TLS variant + IP) that last got an answer:
-/// the first thing tried whenever a new connection is needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Winner {
     method: OobMethod,
@@ -760,7 +626,6 @@ fn record_winner(method: OobMethod, fingerprint: crate::apifront::Fingerprint, a
     }
 }
 
-/// Open an OOB session to exactly one address (the remembered winner).
 async fn open_session_one(
     host: &str,
     address: SocketAddr,
@@ -775,9 +640,6 @@ async fn open_session_one(
     .map_err(|_| AetherError::Api(format!("OOB {} {address}: handshake timed out", method.name())))?
 }
 
-/// One request on an open OOB connection, bounded by the exchange timeout.
-/// On an answer the combination is remembered and, when the server keeps the
-/// connection open, the connection is parked for the next request.
 async fn exchange_and_keep(
     #[allow(unused_mut)] mut tls: crate::apifront::SessionTls,
     host: &str,
@@ -880,17 +742,12 @@ async fn exchange_and_keep(
     }
 }
 
-/// Send `request` on a ready OOB session (keeps the connection when it can).
 pub async fn send_on(session: ReadySession, method: OobMethod, request: &ApiRequest) -> Result<ApiResponse> {
     let (tls, address, fingerprint, route) = session.into_parts();
     exchange_and_keep(tls, &request.host, address, method, fingerprint, route, request, false).await
 }
 
-/// Step 1 of every fetch: the kept-alive connection of the previous request.
 async fn try_kept(request: &ApiRequest) -> Option<Result<(ApiResponse, OobMethod)>> {
-    // Android: always a fresh connection per request (POST /reg then PATCH).
-    // Keep-alive reuse has been observed to return 0 HTTP bytes after a good
-    // handshake (per-connection packet cap).
     #[cfg(target_os = "android")]
     {
         let _ = request;
@@ -950,8 +807,6 @@ async fn try_kept(request: &ApiRequest) -> Option<Result<(ApiResponse, OobMethod
 }
 
 
-/// Variant order of one method. Built-in variants (plain-tls13, oob-tls12;
-/// last winner first) and, only when enabled, schannel last.
 fn variant_plan() -> Vec<Option<crate::apifront::Fingerprint>> {
     #[cfg(windows)]
     if schannel_only() {
@@ -966,12 +821,6 @@ fn variant_plan() -> Vec<Option<crate::apifront::Fingerprint>> {
     plan
 }
 
-/// One method: each TLS variant in turn, one connection attempt per IP per
-/// variant (no same-IP repeat), 1 s between attempts. Any HTTP answer (even
-/// 4xx / 429) means the method got through and is returned as is. A failed
-/// handshake ends the built-in variants of this method (the DPI stopped the
-/// hello); a handshake that passed followed by a failed / hung exchange moves
-/// to the next variant. `skip` = a (variant, IP) already tried this fetch.
 async fn fetch_with_skip(
     method: OobMethod,
     request: &ApiRequest,
@@ -1045,20 +894,11 @@ async fn fetch_with_skip(
     Err(last.unwrap_or_else(|| AetherError::Api(format!("OOB {}: no variant ran", method.name()))))
 }
 
-/// One method, fresh connections only (kept for older call sites / tests).
 pub async fn fetch_with(method: OobMethod, request: &ApiRequest) -> Result<ApiResponse> {
     let mut first = true;
     fetch_with_skip(method, request, None, &mut first).await
 }
 
-/// The OOB key route. In order:
-/// 1. the kept-alive connection of the previous API call (same TLS stream,
-///    HTTP/1.1 keep-alive: POST /reg and PATCH /reg/{id} share it);
-/// 2. a new connection with the exact winner (method + TLS variant + IP);
-/// 3. the three proven methods strictly one after another (never in parallel
-///    against the API), last winner first, variants plain-tls13 then oob-tls12.
-/// The first HTTP answer wins and is remembered. Err only when all failed on
-/// the transport (no answer).
 pub async fn fetch(request: &ApiRequest) -> Result<(ApiResponse, OobMethod)> {
     if let Some(Ok(done)) = try_kept(request).await {
         return Ok(done);
@@ -1236,10 +1076,6 @@ mod tests {
 
     #[tokio::test]
     async fn every_method_delivers_the_hello_without_the_urgent_byte() {
-        // Loopback never drops the TTL-1 segment; the urgent byte is stripped
-        // by the receiver (SO_OOBINLINE off), so the stream is the hello.
-        // Skip plain TTL desync: without MSG_OOB the dying byte still arrives
-        // on loopback and would duplicate the first byte of the hello.
         for method in METHOD_ORDER {
             if method.plain_ttl_desync() {
                 continue;

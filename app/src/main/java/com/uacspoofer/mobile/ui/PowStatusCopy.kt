@@ -34,14 +34,30 @@ internal object PowStatusCopy {
             PowPhase.OUTER -> "Connecting..."
             PowPhase.INNER -> "Starting secure tunnel..."
             PowPhase.BRIDGING -> "Almost ready..."
-            else -> "Connecting SCD-COR PoW..."
+            else -> "Connecting UAC PoW..."
         }
+    }
+
+    fun noNewKey(persian: Boolean, detail: String): String? = when {
+        "too many registrations" !in detail && "429 Too Many" !in detail -> null
+        persian -> "سرور فعلاً به این اینترنت کلید تازه نمی‌دهد. چند دقیقه دیگر دوباره امتحان کنید، یا موتور " +
+            "${homeLtr("Tor")} یا ${homeLtr("Xray")} را انتخاب کنید."
+        else -> "No new key for this address right now. Try again in a few minutes, or choose Tor or Xray."
+    }
+
+    fun keyFailure(persian: Boolean, detail: String, fallback: String): String = when (ConnectFailureCopy.family(detail)) {
+        ConnectFailureCopy.Family.CLOCK, ConnectFailureCopy.Family.NO_NETWORK, ConnectFailureCopy.Family.NO_NEW_KEY ->
+            ConnectFailureCopy.text(persian, detail)
+        else -> fallback
     }
 
     fun errorHint(persian: Boolean, detail: String): String? {
         if (detail.isBlank()) return null
+        noNewKey(persian, detail)?.let { return it }
         return if (persian) persianDetail(detail, PowPhase.FAILED, 0, false) else detail
     }
+
+    fun warpInstead(): String = "سایفون وصل نشد؛ اینترنت از راه ${homeLtr("WARP")} وصل است"
 
     private fun persianDetail(
         detail: String,
@@ -52,13 +68,14 @@ internal object PowStatusCopy {
         val trimmed = detail.trim()
         return when {
             trimmed.startsWith("Connecting MASQUE") -> "دارم به ${homeLtr("MASQUE")} وصل میشم"
-            trimmed.startsWith("Connecting WireGuard") -> "دارم به ${homeLtr("WireGuard")} وصل میشم"
+            trimmed.startsWith("Connecting WireGuard") -> "دارم به ${homeLtr(PowCoreConfig.WIREGUARD_C6_LABEL)} وصل میشم"
             trimmed.startsWith("Connecting WoW") -> "دارم به ${homeLtr("WoW")} وصل میشم"
             trimmed.startsWith("Starting Psiphon") -> "دارم تونل امن رو روشن می‌کنم"
             trimmed.startsWith("Trying") -> "نشد، دارم راه بعدی رو امتحان می‌کنم"
             trimmed.startsWith("Routing device") -> "دارم اینترنت گوشیت رو وصل می‌کنم"
-            trimmed.startsWith("SCD-COR PoW ready") -> "${homeLtr("SCD-COR PoW")} وصله، برو حالشو ببر"
-            trimmed.startsWith("Starting SCD-COR PoW") -> "دارم ${homeLtr("SCD-COR PoW")} رو روشن می‌کنم"
+            trimmed.startsWith("UAC PoW ready. WARP only") -> warpInstead()
+            trimmed.startsWith("UAC PoW ready") -> "${homeLtr("UAC PoW")} وصله، برو حالشو ببر"
+            trimmed.startsWith("Starting UAC PoW") -> "دارم ${homeLtr("UAC PoW")} رو روشن می‌کنم"
             trimmed.startsWith("Creating device") -> "دارم ${homeLtr("VPN")} گوشیت رو می‌سازم"
             trimmed.startsWith("SIM changed") -> "سیم‌کارت عوض شد؛ دارم دوباره وصل می‌کنم…"
             trimmed.startsWith("Reconnecting after") -> "دارم دوباره وصل میشم..."
@@ -66,9 +83,9 @@ internal object PowStatusCopy {
             trimmed.isNotEmpty() -> homeLtr(trimmed)
             phase == PowPhase.OUTER -> "دارم وصل میشم..."
             phase == PowPhase.INNER -> "یه لحظه، دارم تونل رو راه میندازم..."
-            percent in 1..99 -> "${homeLtr("SCD-COR PoW")} $percent% ..."
-            showRouteProgress -> "دارم ${homeLtr("SCD-COR PoW")} رو روشن می‌کنم..."
-            else -> "دارم ${homeLtr("SCD-COR PoW")} رو روشن می‌کنم..."
+            percent in 1..99 -> "${homeLtr("UAC PoW")} $percent% ..."
+            showRouteProgress -> "دارم ${homeLtr("UAC PoW")} رو روشن می‌کنم..."
+            else -> "دارم ${homeLtr("UAC PoW")} رو روشن می‌کنم..."
         }
     }
 }

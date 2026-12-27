@@ -3,7 +3,6 @@ package com.uacspoofer.mobile.auto
 import android.content.Context
 import java.io.File
 
-/** Disk state for Auto: per-network ranking and DPI type, ECH keys, and the last good list. */
 class AutoConfigStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val listFile = File(context.applicationContext.filesDir, "auto/${AutoConfigFeed.ID}-configs.txt")
@@ -19,6 +18,41 @@ class AutoConfigStore(context: Context) {
     @Synchronized
     fun update(networkKey: String, change: (List<AutoRankedEntry>) -> List<AutoRankedEntry>) {
         saveRanking(networkKey, change(ranking(networkKey)))
+    }
+
+    @Synchronized
+    fun ranking(networkKeys: List<String>): List<AutoRankedEntry> = AutoRanking.combine(networkKeys.map(::ranking))
+
+    @Synchronized
+    fun saveRanking(networkKeys: List<String>, entries: List<AutoRankedEntry>) =
+        networkKeys.forEach { saveRanking(it, entries) }
+
+    @Synchronized
+    fun update(networkKeys: List<String>, change: (List<AutoRankedEntry>) -> List<AutoRankedEntry>) =
+        saveRanking(networkKeys, change(ranking(networkKeys)))
+
+    @Synchronized
+    fun tried(networkKeys: List<String>): List<String> = networkKeys.map(::tried).maxByOrNull { it.size }.orEmpty()
+
+    @Synchronized
+    fun saveTried(networkKeys: List<String>, keys: List<String>) = networkKeys.forEach { saveTried(it, keys) }
+
+    fun dpi(networkKeys: List<String>): DpiType? = networkKeys.firstNotNullOfOrNull { dpi(it) }
+
+    fun saveDpi(networkKeys: List<String>, dpi: DpiType) = networkKeys.forEach { saveDpi(it, dpi) }
+
+    fun speedTestedWithin(networkKeys: List<String>, now: Long, intervalMs: Long): Boolean =
+        networkKeys.any { now - speedTestedAt(it) in 0 until intervalMs }
+
+    fun markSpeedTested(networkKeys: List<String>, now: Long) = networkKeys.forEach { markSpeedTested(it, now) }
+
+    @Synchronized
+    fun tried(networkKey: String): List<String> =
+        prefs.getString("tried:${AutoConfigFeed.ID}:$networkKey", null).orEmpty().split(',').filter(String::isNotBlank)
+
+    @Synchronized
+    fun saveTried(networkKey: String, keys: List<String>) {
+        prefs.edit().putString("tried:${AutoConfigFeed.ID}:$networkKey", keys.joinToString(",")).apply()
     }
 
     fun dpi(networkKey: String, now: Long = System.currentTimeMillis()): DpiType? {

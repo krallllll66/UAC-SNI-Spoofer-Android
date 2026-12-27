@@ -1,25 +1,48 @@
 package com.uacspoofer.mobile.engine.tor
 
+enum class TorTransport(val id: String, val title: String, val badge: String) {
+    WEBTUNNEL("webtunnel", "WebTunnel", "WT"),
+    SNOWFLAKE("snowflake", "Snowflake", "SF"),
+    OBFS4("obfs4", "obfs4", "O4");
+
+    companion object {
+        fun fromId(id: String): TorTransport? = entries.firstOrNull { it.id.equals(id.trim(), ignoreCase = true) }
+    }
+}
+
 data class WebTunnelBridge(
     val raw: String,
     val address: String,
     val port: Int,
     val url: String,
+    val transport: String = TorTransport.WEBTUNNEL.id,
 ) {
     val endpoint: String get() = "$address:$port"
 
-    /** 40-hex relay fingerprint from the bridge line, upper-case, or "" when absent. */
+    val kind: TorTransport get() = TorTransport.fromId(transport) ?: TorTransport.WEBTUNNEL
+
     val fingerprint: String
         get() = raw.split(Regex("\\s+")).drop(2)
             .firstOrNull { it.length == 40 && it.all { c -> c.isDigit() || c.lowercaseChar() in 'a'..'f' } }
             ?.uppercase()
             .orEmpty()
 
-    /** Short label for logs / UI: the url host (bridge IPs are placeholders). */
-    val label: String get() = runCatching { java.net.URI(url).host }.getOrNull() ?: endpoint
+    private val urlHost: String? get() = runCatching { java.net.URI(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    val reportKey: String
+        get() = if (kind == TorTransport.WEBTUNNEL) urlHost ?: torrcEndpoint() else endpoint
+
+    val label: String
+        get() = when (kind) {
+            TorTransport.WEBTUNNEL -> urlHost ?: endpoint
+            TorTransport.SNOWFLAKE -> if (raw.contains("ampcache=", ignoreCase = true)) "AMP cache" else urlHost ?: endpoint
+            TorTransport.OBFS4 -> endpoint
+        }
 
     fun torrcLine(): String =
         "Bridge ${WebTunnelBridgeParser.ipv4PlaceholderLine(raw.removePrefix("Bridge ").trim())}"
+
+    private fun torrcEndpoint(): String = torrcLine().split(Regex("\\s+")).getOrNull(2).orEmpty()
 }
 
 object WebTunnelBridgeParser {
@@ -34,30 +57,30 @@ object WebTunnelBridgeParser {
         val line = raw.trim().removePrefix("Bridge ").trim()
         if (line.isEmpty()) return null
         val parts = line.split(Regex("\\s+"))
-        if (parts.isEmpty()) return null
-        val transport = parts[0].lowercase()
-        if (transport != "webtunnel") return null
-        val endpoint = parts.getOrNull(1) ?: return null
-        val hostPort = endpoint.substringBefore(' ')
+        val kind = TorTransport.fromId(parts[0]) ?: return null
+        val hostPort = parts.getOrNull(1) ?: return null
         val host = hostPort.substringBeforeLast(':').trim().trim('[', ']')
         val port = hostPort.substringAfterLast(':').toIntOrNull() ?: return null
-        val url = parts.drop(2)
-            .firstOrNull { it.startsWith("url=", ignoreCase = true) }
+        if (host.isBlank() || port !in 1..65_535) return null
+        fun arg(name: String): String = parts.drop(2)
+            .firstOrNull { it.startsWith("$name=", ignoreCase = true) }
             ?.substringAfter('=')
             .orEmpty()
-        if (host.isBlank() || port !in 1..65_535 || url.isBlank()) return null
+        val url = arg("url")
+        val usable = when (kind) {
+            TorTransport.WEBTUNNEL, TorTransport.SNOWFLAKE -> url.isNotBlank()
+            TorTransport.OBFS4 -> arg("cert").isNotBlank()
+        }
+        if (!usable) return null
         return WebTunnelBridge(
             raw = line,
             address = host,
             port = port,
             url = url,
+            transport = kind.id,
         )
     }
 
-    /**
-     * OnionHop dummy RFC 3849 IPv6 in the bridge IP field is not dialed, but Tor still
-     * prefers it. On IPv4-only phones that makes the PT fail. Rewrite to TEST-NET-1.
-     */
     fun ipv4PlaceholderLine(line: String): String {
         val match = ENDPOINT.matchEntire(line) ?: return line
         val host = match.groupValues[2].trim().trim('[', ']')

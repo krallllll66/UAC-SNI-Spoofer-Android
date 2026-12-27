@@ -12,14 +12,17 @@ import android.app.Application
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
@@ -73,6 +76,19 @@ class UacHomeWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray,
     ) {
         updateAll(context)
+        syncSamples(context.applicationContext)
+    }
+
+    override fun onEnabled(context: Context) {
+        syncSamples(context.applicationContext)
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        syncSamples(context.applicationContext)
+    }
+
+    override fun onDisabled(context: Context) {
+        syncSamples(context.applicationContext)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -110,6 +126,21 @@ class UacHomeWidgetProvider : AppWidgetProvider() {
         fun bind(app: Application) {
             if (bound) return
             bound = true
+            runCatching {
+                ContextCompat.registerReceiver(
+                    app,
+                    object : BroadcastReceiver() {
+                        override fun onReceive(context: Context, intent: Intent) {
+                            syncSamples(app)
+                        }
+                    },
+                    IntentFilter().apply {
+                        addAction(Intent.ACTION_SCREEN_ON)
+                        addAction(Intent.ACTION_SCREEN_OFF)
+                    },
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            }
             scope.launch {
                 ConnectionStateStore.state.collect {
                     updateAll(app)
@@ -295,8 +326,19 @@ class UacHomeWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        private fun samplesWanted(app: Context): Boolean {
+            if (ConnectionStateStore.state.value != ConnectionState.CONNECTED) return false
+            val power = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (power != null && !power.isInteractive) return false
+            val ids = runCatching {
+                AppWidgetManager.getInstance(app)
+                    .getAppWidgetIds(ComponentName(app, UacHomeWidgetProvider::class.java))
+            }.getOrNull()
+            return ids != null && ids.isNotEmpty()
+        }
+
         private fun syncSamples(app: Context) {
-            if (ConnectionStateStore.state.value != ConnectionState.CONNECTED) {
+            if (!samplesWanted(app)) {
                 sampleJob?.cancel()
                 sampleJob = null
                 return
@@ -304,14 +346,15 @@ class UacHomeWidgetProvider : AppWidgetProvider() {
             if (sampleJob?.isActive == true) return
             sampleJob = scope.launch(Dispatchers.IO) {
                 delay(LivePing.SETTLE_MS)
-                while (isActive && ConnectionStateStore.state.value == ConnectionState.CONNECTED) {
+                // Checked every round too, in case a broadcast was missed.
+                while (isActive && samplesWanted(app)) {
                     val measuredAt = ConnectionMetricsStore.metrics.value.measuredAtMs
                     val fresh = measuredAt != null && System.currentTimeMillis() - measuredAt < 7_000L
                     if (!fresh) {
                         LivePing.awaitChipSlot(app) {
                             ConnectionStateStore.state.value == ConnectionState.CONNECTED
                         }
-                        if (ConnectionStateStore.state.value != ConnectionState.CONNECTED) break
+                        if (!samplesWanted(app)) break
                         val sample = runCatching { LivePing.measure(app) }.getOrNull()
                         if (sample != null) ConnectionMetricsStore.publishLivePing(sample)
                     }

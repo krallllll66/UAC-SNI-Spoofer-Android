@@ -2,11 +2,6 @@ package com.uacspoofer.mobile.profiles
 
 import com.uacspoofer.mobile.settings.AdvancedSettingsData
 
-/**
- * Profiles imported from desktop/subscription URIs keep a loopback endpoint
- * ({@link HOST}:{@link PORT}) for the local bridge, while Xray must route through
- * Cloudflare edge addresses using the TLS identity from the original URI.
- */
 object LocalForwardProfile {
     const val HOST = "127.0.0.1"
     const val PORT = 40443

@@ -487,7 +487,6 @@ internal class SniMakerController(context: Context) : Closeable {
         return (bounded / TIMEOUT_STEP_MS) * TIMEOUT_STEP_MS
     }
 
-    /** Patterniha URLs fall back to the jsDelivr mirror and the GitHub API when one host is blocked. */
     private suspend fun readSubscription(rawUrl: String): String {
         val urls = com.uacspoofer.mobile.auto.PatternihaList.mirrorsFor(rawUrl)
         var lastError: Throwable? = null

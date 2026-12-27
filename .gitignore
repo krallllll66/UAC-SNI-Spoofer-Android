@@ -31,3 +31,7 @@ core/connect/
 core/glog/
 core/goidenticons/
 core/gvisor/
+/desktop/.gradle/
+/desktop/.kotlin/
+/desktop/tools/
+/desktop/native/**/target/

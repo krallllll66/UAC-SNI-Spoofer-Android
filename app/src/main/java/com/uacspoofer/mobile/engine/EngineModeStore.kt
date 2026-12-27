@@ -52,9 +52,26 @@ class EngineModeStore private constructor(context: Context) {
         return EngineModeChangeResult.APPLIED
     }
 
+    @Synchronized
+    fun setModeByLadder(mode: EngineMode, persist: Boolean) {
+        if (persist && prefs.getString(KEY_MODE, null) != mode.id) prefs.edit().putString(KEY_MODE, mode.id).apply()
+        if (mode == mutableMode.value) return
+        mutableMode.value = mode
+        if (!mode.isTor) TorStatusStore.reset()
+        if (!mode.isPow) com.uacspoofer.mobile.engine.pow.PowStatusStore.reset()
+        if (!mode.isDirect) com.uacspoofer.mobile.engine.direct.DirectStatusStore.reset()
+    }
+
+    fun ladderMemory(): String? = prefs.getString(KEY_LADDER_MEMORY, null)
+
+    fun setLadderMemory(text: String) {
+        prefs.edit().putString(KEY_LADDER_MEMORY, text).apply()
+    }
+
     companion object {
         private const val PREFS = "connection_engine_v1"
         private const val KEY_MODE = "engine_mode"
+        private const val KEY_LADDER_MEMORY = "ladder_memory"
 
         @Volatile private var instance: EngineModeStore? = null
 

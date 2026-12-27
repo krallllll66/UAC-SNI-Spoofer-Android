@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -130,11 +131,109 @@ pub async fn serve(listen: SocketAddr, stack: StackHandle) -> Result<()> {
 
 pub async fn serve_with_policy(listen: SocketAddr, stack: StackHandle, exit_only: bool) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
+    serve_listener(listener, stack, exit_only).await
+}
+
+async fn accept_client(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (sock, peer) = listener.accept().await?;
+    let _ = sock.set_nodelay(true);
+    Ok((sock, peer))
+}
+
+pub(crate) async fn serve_listener(listener: TcpListener, stack: StackHandle, exit_only: bool) -> Result<()> {
+    serve_clients(listener, exit_only, move || (stack.clone(), None)).await
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(feature = "pow"), allow(dead_code))]
+pub(crate) struct Carriers(std::sync::Arc<CarrierState>);
+
+#[cfg_attr(not(feature = "pow"), allow(dead_code))]
+struct CarrierState {
+    current: std::sync::RwLock<StackHandle>,
+    moved: tokio::sync::watch::Sender<u64>,
+    sent: std::sync::atomic::AtomicU64,
+    upload: tokio::sync::Notify,
+}
+
+type Moving = (Carriers, tokio::sync::watch::Receiver<u64>);
+
+#[cfg_attr(not(feature = "pow"), allow(dead_code))]
+impl Carriers {
+    pub(crate) fn new(stack: StackHandle) -> Self {
+        Self(std::sync::Arc::new(CarrierState {
+            current: std::sync::RwLock::new(stack),
+            moved: tokio::sync::watch::channel(0).0,
+            sent: std::sync::atomic::AtomicU64::new(0),
+            upload: tokio::sync::Notify::new(),
+        }))
+    }
+
+    pub(crate) fn current(&self) -> StackHandle {
+        self.0.current.read().unwrap().clone()
+    }
+
+    #[cfg(feature = "pow")]
+    pub(crate) fn arrived(&self) -> u64 {
+        self.0.current.read().unwrap().arrived()
+    }
+
+    pub(crate) fn sent(&self) -> u64 {
+        self.0.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) async fn uploaded(&self) {
+        self.0.upload.notified().await;
+    }
+
+    pub(crate) fn move_to(&self, stack: StackHandle) {
+        let mut current = self.0.current.write().unwrap();
+        *current = stack;
+        self.0.moved.send_modify(|moves| *moves += 1);
+    }
+
+    fn note_upload(&self) {
+        self.0.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.upload.notify_one();
+    }
+
+    fn enter(&self) -> (StackHandle, Option<Moving>) {
+        let current = self.0.current.read().unwrap();
+        (current.clone(), Some((self.clone(), self.0.moved.subscribe())))
+    }
+}
+
+#[cfg(feature = "pow")]
+pub(crate) async fn serve_listener_moving(listener: TcpListener, carriers: Carriers, exit_only: bool) -> Result<()> {
+    serve_clients(listener, exit_only, move || carriers.enter()).await
+}
+
+#[cfg(feature = "direct-support")]
+pub async fn serve_current(listen: SocketAddr, current: std::sync::Arc<std::sync::RwLock<StackHandle>>) -> Result<()> {
+    let listener = TcpListener::bind(listen).await?;
+    serve_clients(listener, false, move || (current.read().unwrap().clone(), None)).await
+}
+
+async fn carrier_left(moving: &mut Option<Moving>) {
+    if let Some((_, moved)) = moving {
+        if moved.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+async fn serve_clients(
+    listener: TcpListener,
+    exit_only: bool,
+    stack: impl Fn() -> (StackHandle, Option<Moving>),
+) -> Result<()> {
+    let listen = listener.local_addr()?;
     log::info!("socks5 listening on {listen}");
     let bind_ip = listen.ip();
 
     loop {
-        let (sock, peer) = match listener.accept().await {
+        let (sock, peer) = match accept_client(&listener).await {
             Ok(accepted) => accepted,
             Err(error) => {
                 if let Some(delay) = accept_backoff(&error) {
@@ -149,9 +248,9 @@ pub async fn serve_with_policy(listen: SocketAddr, stack: StackHandle, exit_only
             }
         };
 
-        let stack = stack.clone();
+        let (stack, moving) = stack();
         tokio::spawn(async move {
-            if let Err(e) = handle_client(sock, stack, bind_ip, exit_only).await {
+            if let Err(e) = handle_client(sock, stack, bind_ip, exit_only, moving).await {
                 log::debug!("socks client {peer} ended: {e}");
             }
         });
@@ -175,6 +274,11 @@ pub fn accept_backoff(error: &std::io::Error) -> Option<std::time::Duration> {
         return Some(Duration::ZERO);
     }
 
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10024 | 10055)) {
+        return Some(Duration::from_millis(100));
+    }
+
     match error.raw_os_error() {
         Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS)
         | Some(libc::ENOMEM) => Some(Duration::from_millis(100)),
@@ -182,7 +286,13 @@ pub fn accept_backoff(error: &std::io::Error) -> Option<std::time::Duration> {
     }
 }
 
-async fn handle_client(mut sock: TcpStream, stack: StackHandle, bind_ip: IpAddr, exit_only: bool) -> Result<()> {
+async fn handle_client(
+    mut sock: TcpStream,
+    stack: StackHandle,
+    bind_ip: IpAddr,
+    exit_only: bool,
+    moving: Option<Moving>,
+) -> Result<()> {
     handshake(&mut sock).await?;
 
     let mut head = [0u8; 4];
@@ -196,8 +306,8 @@ async fn handle_client(mut sock: TcpStream, stack: StackHandle, bind_ip: IpAddr,
     let (target, port) = read_target(&mut sock, atyp).await?;
 
     match cmd {
-        CMD_CONNECT => handle_connect(sock, stack, target, port, exit_only).await,
-        CMD_UDP_ASSOCIATE if !exit_only => handle_udp_associate(sock, stack, bind_ip, target, port).await,
+        CMD_CONNECT => handle_connect(sock, stack, target, port, exit_only, moving).await,
+        CMD_UDP_ASSOCIATE if !exit_only => handle_udp_associate(sock, stack, bind_ip, target, port, moving).await,
         _ => {
             reply(&mut sock, REP_NOT_SUPPORTED).await?;
             Err(AetherError::Other("unsupported socks command".into()))
@@ -281,9 +391,13 @@ async fn resolve(stack: &StackHandle, target: Target) -> Result<IpAddr> {
 }
 
 pub(crate) async fn dns_resolve(stack: &StackHandle, name: &str) -> Result<IpAddr> {
+    #[cfg(feature = "direct-support")]
+    if crate::wireguard::DIRECT_CORE {
+        return crate::direct_dns::resolve(stack, name).await;
+    }
     let udp = stack.open_udp().await?;
     let (sender, mut from_stack) = udp.into_split();
-    let outcome = dns_exchange(&sender, &mut from_stack, name).await;
+    let outcome = dns_exchange(&sender, &mut from_stack, name, resolver_addresses()).await;
     sender.close().await;
     outcome
 }
@@ -319,48 +433,72 @@ pub(crate) fn resolver_addresses() -> Vec<SocketAddr> {
     servers
 }
 
+const DNS_WAIT: Duration = Duration::from_secs(5);
+const DNS_GAPS: [u64; 8] = [500, 700, 800, 1_500, 2_000, 2_500, 3_000, 4_000];
+
 async fn dns_exchange(
     sender: &UdpSender,
     from_stack: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     name: &str,
+    servers: Vec<SocketAddr>,
 ) -> Result<IpAddr> {
+    let mut next = tokio::time::Instant::now();
+    let deadline = next + DNS_WAIT * servers.len() as u32;
+    let mut servers = VecDeque::from(servers);
+    let mut gaps = DNS_GAPS.into_iter().map(Duration::from_millis);
+    let mut open: Vec<(u16, SocketAddr)> = Vec::new();
     let mut last = AetherError::Other("dns timeout".into());
 
-    for server in resolver_addresses() {
-        let (query, id) = build_dns_query(name, QTYPE_A);
-        if let Err(error) = sender.send_to(server, query).await {
-            last = error;
-            continue;
-        }
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-
+    let search = async {
         loop {
-            let resp = match tokio::time::timeout_at(deadline, from_stack.recv()).await {
-                Ok(Some(resp)) => resp,
-                Ok(None) => return Err(AetherError::Other("dns channel closed".into())),
-                Err(_) => {
-                    last = AetherError::Other(format!("dns timeout from {server}"));
-                    break;
-                }
+            let Some(&server) = servers.front() else {
+                return Err(last);
             };
-
-            if !dns_response_matches(&resp.1, id, name, QTYPE_A) {
-                continue;
+            tokio::select! {
+                biased;
+                packet = from_stack.recv() => {
+                    let Some((_, reply)) = packet else {
+                        return Err(AetherError::Other("dns channel closed".into()));
+                    };
+                    let Some(&(_, asked)) = open.iter().find(|(id, _)| dns_response_matches(&reply, *id, name, QTYPE_A)) else {
+                        continue;
+                    };
+                    if let Some(ip) = parse_dns_a(&reply) {
+                        return Ok(ip);
+                    }
+                    last = AetherError::Other(format!("no A record for {name}"));
+                    if matches!(reply[3] & 0x0f, 0 | 3) {
+                        return Err(last);
+                    }
+                    if servers.contains(&asked) {
+                        servers.retain(|server| *server != asked);
+                        next = tokio::time::Instant::now();
+                    }
+                }
+                () = tokio::time::sleep_until(next) => {
+                    let (query, id) = build_dns_query(name, QTYPE_A);
+                    match sender.send_to(server, query).await {
+                        Ok(()) => {
+                            open.push((id, server));
+                            servers.rotate_left(1);
+                            next = tokio::time::Instant::now() + gaps.next().unwrap_or(DNS_WAIT);
+                        }
+                        Err(error) => {
+                            last = error;
+                            servers.pop_front();
+                        }
+                    }
+                }
             }
-            if let Some(ip) = parse_dns_a(&resp.1) {
-                return Ok(ip);
-            }
-            return Err(AetherError::Other(format!("no A record for {name}")));
         }
-    }
-
-    Err(last)
+    };
+    tokio::time::timeout_at(deadline, search).await
+        .unwrap_or_else(|_| Err(AetherError::Other(format!("dns timeout for {name}"))))
 }
 
-const QTYPE_A: u16 = 1;
+pub(crate) const QTYPE_A: u16 = 1;
 
-fn build_dns_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
+pub(crate) fn build_dns_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
     let mut q = Vec::with_capacity(32 + name.len());
     let id: u16 = rand::random();
     q.extend_from_slice(&id.to_be_bytes());
@@ -430,7 +568,7 @@ pub(crate) fn dns_response_matches(
     u16::from_be_bytes([resp[pos], resp[pos + 1]]) == expected_qtype
 }
 
-fn parse_dns_a(resp: &[u8]) -> Option<IpAddr> {
+pub(crate) fn parse_dns_a(resp: &[u8]) -> Option<IpAddr> {
     if resp.len() < 12 {
         return None;
     }
@@ -480,12 +618,32 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+async fn client_gone(sock: &TcpStream) {
+    let mut byte = [0u8; 1];
+    match sock.peek(&mut byte).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
+    }
+}
+
+async fn open_for_client(
+    stack: &StackHandle,
+    sock: &TcpStream,
+    dst: SocketAddr,
+) -> Option<Result<crate::netstack::TcpConn>> {
+    tokio::select! {
+        opened = stack.open_tcp(dst) => Some(opened),
+        () = client_gone(sock) => None,
+    }
+}
+
 async fn handle_connect(
     mut sock: TcpStream,
     stack: StackHandle,
     target: Target,
     port: u16,
     exit_only: bool,
+    mut moving: Option<Moving>,
 ) -> Result<()> {
     match if exit_only { Action::Proxy } else { route_action(host_of(&target), port) } {
         Action::Block => {
@@ -501,6 +659,11 @@ async fn handle_connect(
     }
 
     let via_gateway = gateway_proxy().filter(|_| !exit_only && should_use_gateway(port));
+
+    let uploads = moving.as_ref().map(|(carriers, _)| carriers.clone());
+    if let Some(carriers) = &uploads {
+        carriers.note_upload();
+    }
 
     let conn = match via_gateway {
         Some(proxy) => {
@@ -520,7 +683,10 @@ async fn handle_connect(
                         }
                     };
                     let dst = SocketAddr::new(ip, port);
-                    match stack.open_tcp(dst).await {
+                    let Some(opened) = open_for_client(&stack, &sock, dst).await else {
+                        return Ok(());
+                    };
+                    match opened {
                         Ok(c) => {
                             let (sender, from_stack) = c.into_split();
                             (sender, from_stack, Vec::new())
@@ -543,7 +709,10 @@ async fn handle_connect(
             };
 
             let dst = SocketAddr::new(ip, port);
-            match stack.open_tcp(dst).await {
+            let Some(opened) = open_for_client(&stack, &sock, dst).await else {
+                return Ok(());
+            };
+            match opened {
                 Ok(c) => {
                     let (sender, from_stack) = c.into_split();
                     (sender, from_stack, Vec::new())
@@ -574,6 +743,9 @@ async fn handle_connect(
                     break;
                 }
                 Ok(n) => {
+                    if let Some(carriers) = &uploads {
+                        carriers.note_upload();
+                    }
                     if sender.send(buf[..n].to_vec()).await.is_err() {
                         break;
                     }
@@ -586,15 +758,30 @@ async fn handle_connect(
         }
     });
 
-    while let Some(chunk) = from_stack.recv().await {
-        if wr.write_all(&chunk).await.is_err() {
-            break;
-        }
-    }
-
-    let _ = wr.shutdown().await;
+    relay_down(&mut from_stack, &mut wr, &mut moving).await;
     up.abort();
     Ok(())
+}
+
+async fn relay_down(
+    from_stack: &mut mpsc::Receiver<Vec<u8>>,
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    moving: &mut Option<Moving>,
+) {
+    let left = carrier_left(moving);
+    tokio::pin!(left);
+    loop {
+        tokio::select! {
+            chunk = from_stack.recv() => match chunk {
+                Some(chunk) => if wr.write_all(&chunk).await.is_err() {
+                    break;
+                },
+                None => break,
+            },
+            () = &mut left => break,
+        }
+    }
+    let _ = wr.shutdown().await;
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -627,6 +814,8 @@ async fn handle_direct(mut sock: TcpStream, target: Target, port: u16) -> Result
         Target::Ip(ip) => SocketAddr::new(*ip, port).to_string(),
     };
 
+    #[cfg(windows)]
+    use crate::underlay::TcpStream;
     let upstream =
         match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&address)).await {
             Ok(Ok(stream)) => stream,
@@ -727,6 +916,7 @@ async fn handle_udp_associate(
     bind_ip: IpAddr,
     requested: Target,
     _requested_port: u16,
+    mut moving: Option<Moving>,
 ) -> Result<()> {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
@@ -745,9 +935,13 @@ async fn handle_udp_associate(
     let mut cbuf = vec![0u8; 65535];
     let mut dbuf = vec![0u8; 65535];
     let mut ctrl = [0u8; 256];
+    let left = carrier_left(&mut moving);
+    tokio::pin!(left);
 
     loop {
         tokio::select! {
+            () = &mut left => break,
+
             r = relay.recv_from(&mut cbuf) => {
                 let (n, from) = match r { Ok(v) => v, Err(_) => break };
                 if !udp_source_allowed(expected_ip, client, from) {
@@ -773,6 +967,15 @@ async fn handle_udp_associate(
                             continue;
                         }
                         Action::Direct => {
+                            #[cfg(windows)]
+                            if crate::underlay::is_bound() {
+                                let host = match &dst {
+                                    Target::Ip(ip) => ip.to_string(),
+                                    Target::Domain(name) => name.clone(),
+                                };
+                                crate::underlay::send_direct(&direct_relay, &host, dst_port, &payload.1).await;
+                                continue;
+                            }
                             let outside = match &dst {
                                 Target::Ip(ip) => Some(SocketAddr::new(*ip, dst_port)),
                                 Target::Domain(name) => {
@@ -895,10 +1098,135 @@ fn build_udp_reply(src: SocketAddr, data: &[u8]) -> Vec<u8> {
     pkt
 }
 
+#[cfg(all(test, feature = "pow"))]
+mod carrier_tests {
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn route(address: &str) -> (StackHandle, mpsc::Receiver<Vec<u8>>) {
+        let (down_tx, down_rx) = mpsc::channel::<Vec<u8>>(8);
+        std::mem::forget(down_tx);
+        let (up_tx, up_rx) = mpsc::channel(64);
+        (crate::netstack::spawn(address, "", 1400, down_rx, up_tx).unwrap(), up_rx)
+    }
+
+    async fn ask(listen: SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        client.write_all(&[VER, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await.unwrap();
+        client.write_all(&[VER, CMD_CONNECT, 0, ATYP_V4, 203, 0, 113, 9, 0, 80]).await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn new_clients_are_opened_on_the_stack_that_serving_moved_to() {
+        let ((first, mut up_first), (second, mut up_second)) = (route("198.18.0.1"), route("198.18.0.2"));
+        let carriers = Carriers::new(first);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        let serving = tokio::spawn(serve_listener_moving(listener, carriers.clone(), false));
+        tokio::time::timeout(LIMIT, async {
+            let _old = ask(listen).await;
+            assert!(up_first.recv().await.is_some());
+            assert_eq!(carriers.sent(), 1);
+            assert!(up_second.try_recv().is_err());
+
+            carriers.move_to(second);
+            while up_first.try_recv().is_ok() {}
+            let _new = ask(listen).await;
+            assert!(up_second.recv().await.is_some());
+            assert_eq!(carriers.sent(), 2);
+        }).await.expect("in time");
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_client_of_the_stack_that_was_left_gets_a_normal_end_of_stream() {
+        let carriers = Carriers::new(route("198.18.0.1").0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (_rd, mut wr) = server.into_split();
+        let (to_client, mut from_stack) = mpsc::channel(8);
+        let (_, mut old) = carriers.enter();
+        let relay = tokio::spawn(async move {
+            relay_down(&mut from_stack, &mut wr, &mut old).await;
+        });
+        tokio::time::timeout(LIMIT, async {
+            to_client.send(b"one".to_vec()).await.unwrap();
+            let mut bytes = [0u8; 3];
+            client.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"one");
+            assert!(tokio::time::timeout(Duration::from_millis(100), client.read(&mut bytes)).await.is_err());
+
+            carriers.move_to(route("198.18.0.2").0);
+            assert_eq!(client.read(&mut bytes).await.unwrap(), 0);
+            relay.await.unwrap();
+        }).await.expect("in time");
+
+        let (_, mut new) = carriers.enter();
+        assert!(tokio::time::timeout(Duration::from_millis(100), carrier_left(&mut new)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_udp_association_of_the_stack_that_was_left_ends() {
+        let carriers = Carriers::new(route("198.18.0.1").0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        let serving = tokio::spawn(serve_listener_moving(listener, carriers.clone(), false));
+        tokio::time::timeout(LIMIT, async {
+            let mut control = TcpStream::connect(listen).await.unwrap();
+            control.write_all(&[VER, 1, 0]).await.unwrap();
+            let mut method = [0u8; 2];
+            control.read_exact(&mut method).await.unwrap();
+            control.write_all(&[VER, CMD_UDP_ASSOCIATE, 0, ATYP_V4, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut bound = [0u8; 10];
+            control.read_exact(&mut bound).await.unwrap();
+            assert_eq!(bound[1], REP_OK);
+            let mut byte = [0u8; 1];
+            assert!(tokio::time::timeout(Duration::from_millis(100), control.read(&mut byte)).await.is_err());
+
+            carriers.move_to(route("198.18.0.2").0);
+            assert!(matches!(control.read(&mut byte).await, Ok(0) | Err(_)));
+        }).await.expect("in time");
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn an_idle_route_wakes_nobody_and_an_upload_does() {
+        let carriers = Carriers::new(route("198.18.0.1").0);
+        assert!(tokio::time::timeout(Duration::from_millis(100), carriers.uploaded()).await.is_err());
+        carriers.note_upload();
+        assert!(tokio::time::timeout(LIMIT, carriers.uploaded()).await.is_ok());
+        assert_eq!(carriers.sent(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_of_the_plain_listener_is_never_told_to_leave() {
+        let mut plain = None;
+        assert!(tokio::time::timeout(Duration::from_millis(100), carrier_left(&mut plain)).await.is_err());
+        let carriers = Carriers::new(route("198.18.0.1").0);
+        let (_, mut moving) = carriers.enter();
+        assert!(tokio::time::timeout(Duration::from_millis(100), carrier_left(&mut moving)).await.is_err());
+        carriers.move_to(route("198.18.0.2").0);
+        assert!(tokio::time::timeout(LIMIT, carrier_left(&mut moving)).await.is_ok());
+    }
+}
+
 #[cfg(test)]
 mod accept_tests {
-    use super::accept_backoff;
+    use super::{accept_backoff, accept_client};
     use std::io::{Error, ErrorKind};
+
+    #[tokio::test]
+    async fn a_local_client_never_waits_for_its_own_delayed_ack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (accepted, _) = accept_client(&listener).await.unwrap();
+        assert!(accepted.nodelay().unwrap(), "the kernel may hold a small reply for about 40 ms");
+    }
 
     #[test]
     fn a_dropped_client_never_takes_the_listener_down() {
@@ -927,6 +1255,18 @@ mod accept_tests {
                 !delay.is_zero(),
                 "os error {code} should pause before retrying"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn running_out_of_winsock_resources_backs_off_too() {
+        const WSAEMFILE: i32 = 10024;
+        const WSAENOBUFS: i32 = 10055;
+        for code in [WSAEMFILE, WSAENOBUFS] {
+            let delay = accept_backoff(&Error::from_raw_os_error(code))
+                .expect("resource exhaustion should be survivable");
+            assert!(!delay.is_zero(), "os error {code} should pause before retrying");
         }
     }
 
@@ -965,6 +1305,41 @@ mod tests {
             }
         }
         servers
+    }
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_the_wait_for_an_address_that_never_answers() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(8);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+        let stack = crate::netstack::spawn("198.18.0.1", "", 1400, inbound_rx, outbound_tx).unwrap();
+        tokio::spawn(async move { while outbound_rx.recv().await.is_some() {} });
+        let (client, server) = socket_pair().await;
+        let open = open_for_client(&stack, &server, "203.0.113.9:443".parse().unwrap());
+        tokio::pin!(open);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut open).await.is_err(),
+            "the open goes on while the client waits"
+        );
+        drop(client);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), open).await.expect("the wait ends");
+        assert!(outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn early_bytes_from_the_client_are_not_taken_for_leaving() {
+        let (mut client, mut server) = socket_pair().await;
+        client.write_all(b"x").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), client_gone(&server)).await.is_err());
+        let mut byte = [0u8; 1];
+        server.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"x");
     }
 
     #[test]
@@ -1188,6 +1563,155 @@ mod tests {
             ));
         }
     }
+
+    const RESOLVERS: [[u8; 4]; 4] = [[1, 1, 1, 1], [1, 0, 0, 1], [8, 8, 8, 8], [9, 9, 9, 9]];
+    type FakeAnswer = Option<(u64, u8, bool)>;
+
+    struct Lookup {
+        answer: Result<IpAddr>,
+        took: Duration,
+        questions: Vec<(Duration, [u8; 4])>,
+    }
+
+    async fn look_up(resolvers: &[[u8; 4]], answers: fn(usize, [u8; 4]) -> FakeAnswer) -> Lookup {
+        let (inbound, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (outbound_tx, mut outbound) = mpsc::channel::<Vec<u8>>(64);
+        let stack = crate::netstack::spawn("198.18.0.1", "", 1280, inbound_rx, outbound_tx).unwrap();
+        let started = tokio::time::Instant::now();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let path = tokio::spawn(async move {
+            while let Some(packet) = outbound.recv().await {
+                if packet[0] != 0x45 || packet[9] != 17 || packet[22..24] != [0, 53] {
+                    continue;
+                }
+                let resolver: [u8; 4] = packet[16..20].try_into().unwrap();
+                let number = {
+                    let mut log = log.lock().unwrap();
+                    log.push((started.elapsed(), resolver));
+                    log.len()
+                };
+                let Some((delay, rcode, address)) = answers(number, resolver) else { continue };
+                let reply = answer_packet(&packet, rcode, address);
+                let inbound = inbound.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let _ = inbound.send(reply).await;
+                });
+            }
+        });
+        let servers = resolvers.iter().map(|ip| SocketAddr::from((*ip, 53))).collect();
+        let (sender, mut from_stack) = stack.open_udp().await.unwrap().into_split();
+        let answer = dns_exchange(&sender, &mut from_stack, "example.com", servers).await;
+        let took = started.elapsed();
+        path.abort();
+        let questions = seen.lock().unwrap().clone();
+        Lookup { answer, took, questions }
+    }
+
+    fn answer_packet(question: &[u8], rcode: u8, address: bool) -> Vec<u8> {
+        let mut reply = question.to_vec();
+        reply[12..16].copy_from_slice(&question[16..20]);
+        reply[16..20].copy_from_slice(&question[12..16]);
+        reply[20..22].copy_from_slice(&question[22..24]);
+        reply[22..24].copy_from_slice(&question[20..22]);
+        reply[30] |= 0x80;
+        reply[31] = rcode;
+        if address {
+            reply[35] = 1;
+            reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        }
+        let size = reply.len() as u16;
+        reply[2..4].copy_from_slice(&size.to_be_bytes());
+        reply[24..26].copy_from_slice(&(size - 20).to_be_bytes());
+        reply[26..28].fill(0);
+        reply[10..12].fill(0);
+        let mut sum: u32 = reply[..20].chunks(2).map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]]))).sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        reply[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        reply
+    }
+
+    const FOUND: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_lost_first_question_costs_half_a_second() {
+        let lookup = look_up(&RESOLVERS, |number, _| (number > 1).then_some((40, 0, true))).await;
+        assert_eq!(lookup.answer.unwrap(), FOUND);
+        assert!(lookup.took >= Duration::from_millis(500), "{:?}", lookup.took);
+        assert!(lookup.took < Duration::from_millis(700), "{:?}", lookup.took);
+        assert_eq!(lookup.questions[1].1, RESOLVERS[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_two_silent_resolvers_leave_it_to_the_third() {
+        let lookup = look_up(&RESOLVERS, |_, resolver| (resolver == RESOLVERS[2]).then_some((40, 0, true))).await;
+        assert_eq!(lookup.answer.unwrap(), FOUND);
+        assert!(lookup.took < Duration::from_millis(1_500), "{:?}", lookup.took);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_slow_answer_to_an_earlier_question_still_wins() {
+        let lookup = look_up(&RESOLVERS, |number, _| (number == 1).then_some((1_500, 0, true))).await;
+        assert_eq!(lookup.answer.unwrap(), FOUND);
+        assert!(lookup.took < Duration::from_millis(1_700), "{:?}", lookup.took);
+        assert_eq!(lookup.questions.len(), 3, "{:?}", lookup.questions);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_healthy_line_sends_one_question() {
+        let lookup = look_up(&RESOLVERS, |_, _| Some((300, 0, true))).await;
+        assert_eq!(lookup.answer.unwrap(), FOUND);
+        assert_eq!(lookup.questions.len(), 1, "{:?}", lookup.questions);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_failing_resolver_hands_over_at_once_and_is_not_asked_again() {
+        let lookup = look_up(&RESOLVERS, |_, resolver| match resolver {
+            [1, 1, 1, 1] => Some((40, 2, false)),
+            [1, 0, 0, 1] => Some((40, 0, true)),
+            _ => None,
+        }).await;
+        assert_eq!(lookup.answer.unwrap(), FOUND);
+        assert!(lookup.took < Duration::from_millis(200), "{:?}", lookup.took);
+
+        let lookup = look_up(&RESOLVERS, |_, resolver| (resolver == RESOLVERS[0]).then_some((40, 5, false))).await;
+        assert!(lookup.answer.unwrap_err().to_string().contains("dns timeout"));
+        assert_eq!(lookup.questions.iter().filter(|(_, resolver)| *resolver == RESOLVERS[0]).count(), 1);
+
+        let lookup = look_up(&RESOLVERS, |_, _| Some((40, 2, false))).await;
+        assert!(lookup.answer.is_err());
+        assert_eq!(lookup.questions.len(), RESOLVERS.len());
+        assert!(lookup.took < Duration::from_millis(500), "{:?}", lookup.took);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_missing_name_ends_the_lookup_at_once() {
+        for rcode in [3, 0] {
+            let answers = if rcode == 3 { |_, _| Some((40, 3, false)) } else { |_, _| Some((40, 0, false)) };
+            let lookup = look_up(&RESOLVERS, answers).await;
+            assert!(lookup.answer.unwrap_err().to_string().contains("no A record for example.com"));
+            assert_eq!(lookup.questions.len(), 1);
+            assert!(lookup.took < Duration::from_millis(200), "{:?}", lookup.took);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_silence_ends_within_the_limit_after_repeated_questions() {
+        for count in [1, RESOLVERS.len()] {
+            let lookup = look_up(&RESOLVERS[..count], |_, _| None).await;
+            let Err(AetherError::Other(message)) = lookup.answer else { panic!("an answer out of nowhere") };
+            assert!(message.starts_with("dns timeout"), "{message}");
+            let limit = Duration::from_secs(5 * count as u64);
+            assert!(lookup.took <= limit + Duration::from_millis(50), "{:?}", lookup.took);
+            assert!(lookup.questions.len() > count, "{:?}", lookup.questions);
+            for (index, (_, resolver)) in lookup.questions.iter().enumerate() {
+                assert_eq!(*resolver, RESOLVERS[index % count]);
+            }
+        }
+    }
 }
 
 const HTTP_HEAD_LIMIT: usize = 16 * 1024;
@@ -1214,7 +1738,7 @@ pub async fn serve_http(listen: SocketAddr, stack: StackHandle) -> Result<()> {
 
         let stack = stack.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_http_client(sock, stack).await {
+            if let Err(e) = handle_http_client(sock, stack, None).await {
                 log::debug!("http proxy client {peer} ended: {e}");
             }
         });
@@ -1291,13 +1815,6 @@ pub fn parse_request_line(line: &str) -> Option<HttpRequestLine> {
     })
 }
 
-/// Reads the request head in chunks and hands back anything the client
-/// pipelined behind the blank line.
-///
-/// The old loop read one byte per `read()` call — up to 16384 syscalls for a
-/// single request — because it needed to avoid swallowing bytes that belong to
-/// the body or to the tunnelled stream. Reading in chunks and returning the
-/// overshoot to the caller gets the same guarantee for one syscall per chunk.
 async fn read_head(sock: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut head = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
@@ -1312,9 +1829,6 @@ async fn read_head(sock: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
         }
         head.extend_from_slice(&chunk[..read]);
 
-        // Rescan only the three-byte overlap with what was already searched,
-        // so a terminator straddling two chunks is still found without
-        // re-walking the whole buffer every time.
         let from = searched.saturating_sub(3);
         if let Some(pos) = head[from..].windows(4).position(|w| w == b"\r\n\r\n") {
             let end = from + pos + 4;
@@ -1353,7 +1867,30 @@ async fn open_tunneled(
     Ok((sender, from_stack, Vec::new()))
 }
 
-async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
+#[cfg(feature = "pow")]
+pub(crate) async fn serve_account_proxy(
+    listener: TcpListener,
+    stack: &StackHandle,
+    host: &'static str,
+) -> Result<()> {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            incoming = listener.accept(), if connections.len() < 4 => {
+                let (socket, _) = incoming?;
+                let stack = stack.clone();
+                connections.spawn(async move { handle_http_client(socket, stack, Some(host)).await });
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+async fn handle_http_client(
+    mut sock: TcpStream,
+    stack: StackHandle,
+    only_connect_host: Option<&str>,
+) -> Result<()> {
     let (head, pipelined) = read_head(&mut sock).await?;
     let text = String::from_utf8_lossy(&head).to_string();
     let first_line = text.lines().next().unwrap_or_default();
@@ -1375,7 +1912,18 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         Err(_) => Target::Domain(request.authority.clone()),
     };
 
-    let channel = match route_action(host_of(&target), request.port) {
+    let action = if let Some(host) = only_connect_host {
+        if !request.method.eq_ignore_ascii_case("CONNECT")
+            || request.port != 443 || !request.authority.eq_ignore_ascii_case(host)
+        {
+            Action::Block
+        } else {
+            Action::Proxy
+        }
+    } else {
+        route_action(host_of(&target), request.port)
+    };
+    let channel = match action {
         Action::Block => {
             log::debug!("[route] block http {}:{}", request.authority, request.port);
             let _ = sock
@@ -1424,14 +1972,11 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         }
     }
 
-    // Anything the client sent behind the blank line — a request body, or the
-    // TLS ClientHello that follows CONNECT without waiting for our 200 — has
-    // already been read off the socket, so it has to be forwarded by hand.
     if !pipelined.is_empty() && sender.send(pipelined).await.is_err() {
         return Ok(());
     }
 
-    let up = tokio::spawn(async move {
+    let up = async move {
         let mut buf = vec![0u8; 16384];
         loop {
             match rd.read(&mut buf).await {
@@ -1450,16 +1995,20 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
                 }
             }
         }
-    });
-
-    while let Some(chunk) = from_stack.recv().await {
-        if wr.write_all(&chunk).await.is_err() {
-            break;
+    };
+    let down = async move {
+        while let Some(chunk) = from_stack.recv().await {
+            if wr.write_all(&chunk).await.is_err() {
+                break;
+            }
         }
+        let _ = wr.shutdown().await;
+    };
+    tokio::pin!(down);
+    tokio::select! {
+        _ = up => down.await,
+        _ = &mut down => {}
     }
-
-    let _ = wr.shutdown().await;
-    up.abort();
     Ok(())
 }
 
@@ -1469,6 +2018,9 @@ async fn relay_http_direct(
     head: &[u8],
     pipelined: &[u8],
 ) -> Result<()> {
+    #[cfg(windows)]
+    let upstream = crate::underlay::TcpStream::connect_host(&request.authority, request.port).await;
+    #[cfg(not(windows))]
     let upstream = tokio::net::TcpStream::connect((
         request.authority.as_str(),
         request.port,

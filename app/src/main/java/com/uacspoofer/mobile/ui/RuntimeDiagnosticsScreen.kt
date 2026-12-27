@@ -1,6 +1,7 @@
 package com.uacspoofer.mobile.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,6 +35,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,13 +45,17 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.ui.theme.UacColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -60,8 +66,8 @@ internal fun RuntimeDiagnosticsScreen(onClose: () -> Unit) {
     var leak by remember { mutableStateOf(LeakSignal.WATCHING) }
     var history by remember { mutableStateOf<List<Float>>(emptyList()) }
     val accent = UacColors.DisconnectedBlue
-    val baseTextStyle = LocalTextStyle.current
-    val localizedTextStyle = homeLocalizedFont()?.let { baseTextStyle.copy(fontFamily = it) } ?: baseTextStyle
+    val scope = rememberCoroutineScope()
+    val direction = if (LocalHomePersian.current) LayoutDirection.Rtl else LayoutDirection.Ltr
     BackHandler(onBack = onClose)
 
     LaunchedEffect(sampler) {
@@ -74,9 +80,10 @@ internal fun RuntimeDiagnosticsScreen(onClose: () -> Unit) {
         }
     }
 
-    CompositionLocalProvider(LocalTextStyle provides localizedTextStyle) {
+    CompositionLocalProvider(LocalLayoutDirection provides direction) {
         ToolPageScaffold(
             accent = accent,
+            textStyle = homeLocalizedTextStyle().copy(textAlign = TextAlign.Start),
             header = {
                 ToolPageHeader(
                     title = homeText("Runtime diagnostics", "وضعیت لحظه‌ای برنامه"),
@@ -98,7 +105,7 @@ internal fun RuntimeDiagnosticsScreen(onClose: () -> Unit) {
                 item {
                     MetricCard(
                         title = homeText("CPU", "پردازنده"),
-                        value = snapshot?.let { "%.1f%%".format(it.cpuPercent) } ?: "—",
+                        value = snapshot?.let { homeLtr("%.1f%%".format(it.cpuPercent)) } ?: "—",
                         detail = snapshot?.let {
                             homeText(
                                 "Process share · ${it.cores} cores",
@@ -166,7 +173,7 @@ internal fun RuntimeDiagnosticsScreen(onClose: () -> Unit) {
                 }
                 item {
                     Button(
-                        onClick = { sampler.requestGc() },
+                        onClick = { scope.launch(Dispatchers.Default) { sampler.requestGc() } },
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = accent),
                         shape = RoundedCornerShape(14.dp),
@@ -213,6 +220,7 @@ private fun LeakStatusCard(signal: LeakSignal, primaryId: String?) {
             .fillMaxWidth()
             .background(ToolCardBrush, ToolCardShape)
             .border(1.dp, color.copy(alpha = 0.35f), ToolCardShape)
+            .animateContentSize(UacMotion.size)
             .padding(15.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -253,6 +261,8 @@ private fun LeakSourceCard(snapshot: RuntimeSnapshot?, accent: Color) {
             .fillMaxWidth()
             .background(ToolCardBrush, ToolCardShape)
             .border(1.dp, accent.copy(alpha = 0.28f), ToolCardShape)
+            // The list fills in a moment after the page opens.
+            .animateContentSize(UacMotion.size)
             .padding(15.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -304,7 +314,7 @@ private fun LeakSourceCard(snapshot: RuntimeSnapshot?, accent: Color) {
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                    val slopeLabel = "%+.1f MB/min".format(suspect.slopeMbPerMin)
+                    val slopeLabel = homeLtr("%+.1f MB/min".format(suspect.slopeMbPerMin))
                     val prefix = if (growing) homeText("Climbing ", "در حال رشد ") else ""
                     Text(
                         "$prefix$slopeLabel · ${homeText(suspectEnglishNote(suspect.id), suspectPersianNote(suspect.id))}",

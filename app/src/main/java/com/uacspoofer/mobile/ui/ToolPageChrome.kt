@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.uacspoofer.mobile.platform.PlatformBackArrow
 import com.uacspoofer.mobile.ui.theme.UacColors
 
 @Composable
@@ -165,6 +166,7 @@ internal fun ToolPageHeader(
                 modifier = Modifier.size(24.dp),
             )
         }
+        if (navigationIcon == Icons.Outlined.Menu) PlatformBackArrow()
         Box(
             modifier = Modifier
                 .size(44.dp)

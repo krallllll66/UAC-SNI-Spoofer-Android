@@ -18,17 +18,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/**
- * Name warm-up for the PoW TUN path.
- *
- * In TUN mode hev answers DNS locally with a fake IP (no network, sub-ms), and
- * the real lookup happens at the Psiphon server when the relay sends SOCKS
- * CONNECT with the host name. The first connection to a new name therefore
- * pays the server's resolver miss on top of the channel round trip. One light
- * pass after connect sends CONNECT host:443 for popular names and the user's
- * own top names, and closes as soon as the server answers - no TLS, no data.
- * Direct-route names are left to the relay's on-demand resolver.
- */
 internal object PowDnsWarm {
     val POPULAR: List<String> = listOf(
         "google.com",
@@ -62,7 +51,6 @@ internal object PowDnsWarm {
     @Volatile private var job: Job? = null
     @Volatile private var lastPassAt = 0L
 
-    /** Lower-case host name suitable for warming, or null (IP literals, junk, single labels). */
     fun normalizeHost(raw: String): String? {
         val host = raw.trim().trimEnd('.').lowercase()
         if (host.length < 4 || host.length > 253) return null
@@ -73,7 +61,6 @@ internal object PowDnsWarm {
         return host
     }
 
-    /** Called by the TUN relay for every SOCKS CONNECT that carries a host name. */
     fun note(raw: String) {
         val host = normalizeHost(raw) ?: return
         val counter = session[host]
@@ -85,7 +72,6 @@ internal object PowDnsWarm {
         session.putIfAbsent(host, AtomicInteger(1))?.incrementAndGet()
     }
 
-    /** Older counts decay by half so the list follows what the user does now. */
     fun mergeTop(
         stored: Map<String, Int>,
         sessionCounts: Map<String, Int>,
@@ -113,7 +99,6 @@ internal object PowDnsWarm {
         return out
     }
 
-    /** Hosts for one warm pass, most useful first. */
     fun plan(learned: List<String>, optimized: Boolean, powerSave: Boolean): List<String> {
         val learnedLimit = when {
             powerSave -> 5
@@ -127,7 +112,6 @@ internal object PowDnsWarm {
     fun learned(context: Context): Map<String, Int> =
         decode(prefs(context).getString(KEY_TOP, null))
 
-    /** Folds this session's names into the saved top list. Cheap; safe to call on every stop. */
     fun persist(context: Context) {
         val snapshot = session.mapValues { it.value.get() }
         if (snapshot.isEmpty()) return
@@ -196,7 +180,6 @@ internal object PowDnsWarm {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /** SOCKS5 CONNECT host:443 and close once the server replies. */
     private fun connectOnly(socksPort: Int, host: String): Boolean = runCatching {
         Socket().use { sock ->
             sock.tcpNoDelay = true

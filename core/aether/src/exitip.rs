@@ -1,56 +1,3 @@
-//! Reads the tunnel's own exit IP, using a DNS query carried *inside* the
-//! tunnel.
-//!
-//! Why this exists. The app used to fetch its exit IP over HTTPS from
-//! `MainActivity.fetchPublicIp()`. In native TUN mode that number is wrong, and
-//! not by accident: `applySplitTunneling()` calls
-//! `addDisallowedApplication(packageName)` to stop a routing loop, so our own
-//! process is deliberately kept off the TUN. Its HTTP request therefore leaves
-//! over the carrier link and reports the carrier's IP, while the browser, which
-//! *is* on the TUN, exits somewhere else entirely.
-//!
-//! The exclusion cannot be dropped: on the native path the core provisions its
-//! identity with plain unprotected sockets after `establish()`, and routing those
-//! into a tunnel that does not exist yet deadlocks connect.
-//!
-//! So the measurement has to happen where the tunnel actually is. In native TUN
-//! mode the core has no netstack — [crate::tun::bridge] pipes raw IP packets
-//! straight to Android's fd — so there is no TCP socket to open and HTTP is not
-//! available. DNS is, because a query is a single UDP datagram we can build by
-//! hand and push through the same channel as any other packet:
-//!
-//!   `whoami.cloudflare TXT CH` at 1.1.1.1 answers with the source address the
-//!   resolver saw, i.e. the address the tunnel egresses from.
-//!
-//! # What this module deliberately does NOT do
-//!
-//! It does not resolve the country. An earlier version asked
-//! `<reversed>.origin.asn.cymru.com`, which was wrong in a way that looked
-//! plausible: Cymru answers from the **RIR registration** record, not from a
-//! geolocation database. Every Cloudflare range is registered to ARIN in the US,
-//! so a WARP exit of `104.28.214.161` came back `US` while every geolocation
-//! service places that exact address in Tehran:
-//!
-//! ```text
-//! 104.28.214.161  cymru/RIR = US   (13335 | 104.28.214.0/24 | US | arin)
-//! 104.28.214.161  geo       = IR   Tehran
-//! ```
-//!
-//! Neighbouring addresses in the same /24 geolocate to PT, CA, GB, CO and AR, so
-//! the registration country cannot approximate the geolocation even loosely —
-//! Cloudflare anycast assigns egress addresses per user, not per region.
-//!
-//! Getting the geolocation needs a geo-IP database, and no such thing is exposed
-//! over DNS. But the lookup does not need to happen in here: once the exit
-//! address is known, asking "which country is 104.28.214.161 in" gives the same
-//! answer no matter which link carries the question. So the address is measured
-//! here, where it must be, and the app resolves the country over whatever link it
-//! has. See `MainActivity.fetchCountryFor`.
-//!
-//! Everything here is bounds-checked and allocation-light: the parsers run on
-//! bytes that arrived from the network, so a malformed reply must return `None`
-//! rather than panic. A panic in the bridge task would take the tunnel down.
-
 use std::net::Ipv4Addr;
 
 /// UDP port 53, the only destination this probe uses.
@@ -91,12 +38,6 @@ impl Probe {
         }
     }
 
-    /// True when `packet` is the reply to this probe.
-    ///
-    /// Checks the full path — v4, UDP, from the resolver, to our source port —
-    /// before trusting the DNS payload, then checks the transaction id and
-    /// question inside it. Anything else belongs to the user's traffic and must
-    /// be left alone.
     pub fn matches(&self, packet: &[u8]) -> bool {
         let Some(payload) = udp_payload(packet, RESOLVER, DNS_PORT, self.sport) else {
             return false;
@@ -152,11 +93,6 @@ fn fold(mut sum: u32) -> u16 {
     !(sum as u16)
 }
 
-/// Wraps `payload` in a UDP datagram inside an IPv4 packet.
-///
-/// The UDP checksum is computed rather than zeroed: a resolver behind a strict
-/// middlebox may drop a zero-checksum datagram, and a probe that is silently
-/// discarded looks identical to a tunnel that does not work.
 fn build_udp_ipv4(
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -298,11 +234,6 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-/// Concatenated character-strings of the first TXT record in the answer section.
-///
-/// TXT rdata is a sequence of length-prefixed strings, and a resolver is free to
-/// split one answer across several, so they are joined rather than taking only
-/// the first.
 fn first_txt_record(msg: &[u8]) -> Option<String> {
     if msg.len() < 12 {
         return None;

@@ -13,28 +13,62 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.URL
 import java.nio.ByteBuffer
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class DirectDnsSelection(val resolver: AdaptiveDnsResolver, val latencyMs: Long)
 
-internal class DirectDnsSelector(private val dnsProbe: SocksDnsProbe) {
-    suspend fun select(proxy: Proxy, preferred: String? = null, excluded: String? = null): DirectDnsSelection? {
-        val candidates = resolvers.filter { it.id != excluded }.sortedByDescending { it.id == preferred }
-        return firstVerified(candidates, 250, { it != null }) { resolver ->
-            var total = 0L
-            for (host in probeHosts) {
-                total += probe(resolver, proxy, host) ?: return@firstVerified null
+internal suspend fun <S : Any> pickWhileTunnelAnswers(pick: suspend () -> S?, tunnel: suspend () -> Long?): Pair<S?, Long?> =
+    coroutineScope {
+        val picking = async { pick() }
+        val answering = async { tunnel() }
+        try {
+            val early = select<S?> {
+                picking.onAwait { it }
+                answering.onAwait { null }
             }
-            DirectDnsSelection(resolver, total / probeHosts.size)
+            if (early != null) return@coroutineScope early to null
+            val answerMs = answering.await()
+            val picked = when {
+                picking.isCompleted -> picking.await()
+                answerMs != null -> withTimeoutOrNull((answerMs * 2).coerceIn(2_500L, 8_000L)) { picking.await() }
+                else -> null
+            }
+            picked to answerMs
+        } finally {
+            picking.cancel()
+            answering.cancel()
         }
     }
 
-    private suspend fun probe(resolver: AdaptiveDnsResolver, proxy: Proxy, host: String): Long? = try {
-        // A zero ID follows RFC 8484's recommendation for cache-friendly queries.
+internal class DirectDnsSelector(private val dnsProbe: SocksDnsProbe) {
+    suspend fun select(proxy: Proxy, preferred: String? = null, excluded: String? = null, timeoutMs: Int = 2_500): DirectDnsSelection? {
+        val candidates = resolvers.filter { it.id != excluded }.sortedByDescending { it.id == preferred }
+        return firstVerified(candidates, 250, { it != null }) { resolver ->
+            coroutineScope {
+                val lookups = probeHosts.map { host -> async { probe(resolver, proxy, host, timeoutMs) } }
+                var total = 0L
+                for (lookup in lookups) {
+                    val latency = lookup.await()
+                    if (latency == null) {
+                        lookups.forEach { it.cancel() }
+                        return@coroutineScope null
+                    }
+                    total += latency
+                }
+                DirectDnsSelection(resolver, total / probeHosts.size)
+            }
+        }
+    }
+
+    private suspend fun probe(resolver: AdaptiveDnsResolver, proxy: Proxy, host: String, timeoutMs: Int): Long? = try {
         val query = dnsProbe.buildDnsQuery(0, host)
         withDirectHttps(URL(resolver.url), proxy) { conn ->
             val started = System.nanoTime()
-            conn.connectTimeout = 2_500
-            conn.readTimeout = 2_500
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
             conn.instanceFollowRedirects = false
             conn.useCaches = false
             conn.requestMethod = "POST"
@@ -83,7 +117,7 @@ internal class DirectDnsSelector(private val dnsProbe: SocksDnsProbe) {
                 skipName(dns)
                 val type = dns.short.toInt()
                 val dnsClass = dns.short.toInt()
-                dns.int // TTL
+                dns.int
                 val length = dns.short.toInt() and 0xffff
                 if (type == 1 && dnsClass == 1 && length == 4) {
                     val bytes = ByteArray(4).also { dns.get(it) }

@@ -8,6 +8,7 @@ package com.uacspoofer.mobile.ui
 
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -19,6 +20,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,24 +31,38 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Route
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,14 +72,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,12 +95,18 @@ import com.uacspoofer.mobile.engine.direct.GateDirectory
 import com.uacspoofer.mobile.engine.direct.DirectEngineSettings
 import com.uacspoofer.mobile.engine.direct.DirectEngineStore
 import com.uacspoofer.mobile.engine.direct.DirectPhase
+import com.uacspoofer.mobile.engine.direct.DirectIpStage
 import com.uacspoofer.mobile.engine.direct.DirectScanMode
+import com.uacspoofer.mobile.engine.direct.DirectStatus
 import com.uacspoofer.mobile.engine.direct.DirectStatusStore
 import com.uacspoofer.mobile.engine.direct.OpenRungDirectory
 import com.uacspoofer.mobile.engine.pow.PowRegions
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.ui.theme.UacColors
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnlock: () -> Unit) {
@@ -91,11 +116,11 @@ internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnloc
     val battery = remember(context) { com.uacspoofer.mobile.settings.BatterySettingsStore.get(context) }
     val power by battery.settings.collectAsStateWithLifecycle()
     val s by store.settings.collectAsStateWithLifecycle()
-    val status by DirectStatusStore.status.collectAsStateWithLifecycle()
+    val statusState = DirectStatusStore.status.collectAsStateWithLifecycle()
     val connectionState by ConnectionStateStore.state.collectAsStateWithLifecycle()
-    val automaticDnsAddress = status.selectedDnsUrl.takeIf {
-        s.autoSelectDns && connectionState == ConnectionState.CONNECTED && status.phase == DirectPhase.CONNECTED
-    }
+    val live by remember(store) { derivedStateOf { directLiveFacts(statusState.value, s, connectionState) } }
+    val automaticDnsAddress = live.dnsUrl
+    val scope = rememberCoroutineScope()
     var advancedOpen by rememberSaveable { mutableStateOf(false) }
     val unlockTaps = remember { FiveTapSequence() }
     fun save(value: DirectEngineSettings) = store.save(value)
@@ -108,32 +133,35 @@ internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnloc
                 PowCompactHeader(
                     accent = accent,
                     onBack = onBack,
-                    title = homeText("Direct settings", "تنظیمات دایرکت"),
-                    subtitle = homeText("Engine 4", "موتور ۴"),
+                    title = "UAC Direct",
+                    subtitle = homeText("Connection settings", "تنظیمات اتصال"),
                     icon = Icons.Outlined.Bolt,
                 )
             },
         ) {
+            if (!s.openRung) item {
+                DirectLiveStatusCard(up = live.up, dnsLabel = live.dnsLabel)
+            }
             item {
                 DirectConnectionCard(
                     unlocked = unlocked,
                     settings = s,
-                    routePending = connectionState == ConnectionState.CONNECTED && status.phase == DirectPhase.CONNECTED &&
-                        (status.openRung != s.openRung || (!s.openRung && status.usingWireGuard != s.wireGuardOverDirect)),
+                    routePending = live.routePending,
                     onRouteChange = { save(s.copy(wireGuardOverDirect = it,
                         exitProvider = if (it) s.exitProvider else DirectExitProvider.AUTOMATIC)) },
                     onOpenRung = { save(s.copy(openRung = it)) },
                     onProvider = { VpnController.selectDirectProvider(context, it) },
                     onCacheHours = { save(s.copy(gateCacheHours = it)) },
-                    pingMs = status.ipScan?.selectedPingMs.takeIf { connectionState == ConnectionState.CONNECTED },
+                    pingMs = live.pingMs,
                     onScanModeChange = { save(s.copy(scanMode = it)) },
-                    dnsSummary = status.selectedDnsLabel?.takeIf { automaticDnsAddress != null }
+                    dnsSummary = live.dnsLabel
                         ?.let { label ->
-                            status.selectedDnsLatencyMs?.let { ms ->
+                            live.dnsLatencyMs?.let { ms ->
                                 homeText("$label · $ms ms", "$label · $ms میلی‌ثانیه")
                             }
                         },
                     onAutoDnsChange = { save(s.copy(autoSelectDns = it)) },
+                    onBlockQuicChange = { save(s.copy(blockQuic = it)) },
                     onCountryChange = { VpnController.selectDirectExit(context, it) },
                 )
             }
@@ -146,7 +174,7 @@ internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnloc
                     val actionLabel = if (advancedOpen) homeText("Collapse", "جمع کردن") else homeText("Expand", "باز کردن")
                     val arrowRotation by animateFloatAsState(
                         targetValue = if (advancedOpen) 180f else 0f,
-                        animationSpec = tween(270),
+                        animationSpec = UacMotion.standard(),
                         label = "directAdvancedArrow",
                     )
                     Row(
@@ -158,13 +186,21 @@ internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnloc
                         horizontalArrangement = Arrangement.spacedBy(PowGap),
                     ) {
                         PowIconTile(Icons.Outlined.Tune, UacColors.TextSecondary)
-                        Text(
-                            homeText("Advanced settings", "تنظیمات پیشرفته"),
-                            modifier = Modifier.weight(1f),
-                            color = UacColors.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                homeText("Advanced settings", "تنظیمات پیشرفته"),
+                                color = UacColors.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                homeLatinDigits(homeText("DNS, packets, IPv6, routes", "DNS، بسته‌ها، IPv6، مسیرها")),
+                                color = UacColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Icon(
                             Icons.Outlined.ExpandMore,
                             null,
@@ -177,39 +213,54 @@ internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnloc
             item {
                 AnimatedVisibility(
                     visible = advancedOpen && !s.openRung,
-                    enter = expandVertically(expandFrom = Alignment.Top, animationSpec = tween(320)) +
-                        fadeIn(animationSpec = tween(220, delayMillis = 45)),
-                    exit = shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(240)) +
-                        fadeOut(animationSpec = tween(140)),
+                    enter = UacMotion.expandIn,
+                    exit = UacMotion.collapseOut,
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        DirectNetworkSettings(s, ::save)
                         PowCard {
-                            PowSwitchRow(Icons.Outlined.NetworkCheck, homeText("Balanced background checks", "پایش متعادل در پس‌زمینه"),
-                                homeText("Space out checks during screen-off idle.", "در بیکاری با صفحهٔ خاموش، فاصلهٔ آزمون‌ها بیشتر می‌شود."),
+                            PowSwitchRow(Icons.Outlined.Route, homeText("Learn routes", "یادگیری مسیر"),
+                                homeText("Next time, the route that worked is tried first.", "دفعهٔ بعد، مسیر موفق زودتر امتحان می‌شه"),
+                                s.learnRoutes, DirectAccent) { save(s.copy(learnRoutes = it)) }
+                            if (PlatformFeatures.BATTERY_MANAGEMENT) PowRowDivider()
+                            if (PlatformFeatures.BATTERY_MANAGEMENT) PowSwitchRow(Icons.Outlined.BatterySaver, homeText("Balanced checks", "پایش متعادل"),
+                                homeText("Uses less battery while the screen is off.", "با صفحهٔ خاموش، باتری کمتر مصرف می‌شه"),
                                 power.lightDirectChecks, DirectAccent) { battery.save(power.copy(lightDirectChecks = it)) }
                             PowRowDivider()
-                            PowSwitchRow(Icons.Outlined.Speed, homeText("Learn routes on this network", "یادگیری مسیر روی این شبکه"),
-                                homeText("Reuse a recently verified route at the next connection.", "در اتصال بعدی، مسیر موفق اخیر زودتر امتحان می‌شود."),
-                                s.learnRoutes, DirectAccent) { save(s.copy(learnRoutes = it)) }
-                            if (!s.autoSelectDns) {
+                            PowSwitchRow(Icons.Outlined.AutoAwesome, homeText("Adaptive shaping (experimental)", "شکل‌دهی تطبیقی (آزمایشی)"),
+                                homeText("Tries several send patterns on HTTP/2 and keeps the one that works here",
+                                    "چند الگوی ارسال روی HTTP/2 امتحان و الگوی موفقِ این شبکه ذخیره می‌شه"),
+                                s.adaptiveShaping, DirectAccent) { save(s.copy(adaptiveShaping = it)) }
+                            EngineSettingsExpand(visible = !s.autoSelectDns) {
                                 PowRowDivider()
-                                PowSwitchRow(Icons.Outlined.Public, homeText("Disable foreign DNS fallbacks", "غیرفعال کردن DNS جایگزین خارجی"),
+                                PowSwitchRow(Icons.Outlined.Shield, homeText("Disable foreign DNS fallbacks", "غیرفعال کردن DNS جایگزین خارجی"),
                                     homeText("Disable automatic foreign DNS fallbacks.", "جایگزین‌های خودکار DNS خارجی غیرفعال می‌شوند."),
                                     s.strictDns, DirectAccent) { save(s.copy(strictDns = it)) }
                             }
                             var cleared by remember { mutableStateOf(false) }
+                            var clearing by remember { mutableStateOf(false) }
                             PowButton(text = if (cleared) homeText("Network history cleared", "سابقهٔ شبکه پاک شد")
                                 else homeText("Forget this network’s routes", "پاک‌کردن سابقهٔ مسیرهای این شبکه"),
-                                enabled = !cleared, accent = accent, filled = false, modifier = Modifier.fillMaxWidth()) {
-                                val memory = com.uacspoofer.mobile.engine.direct.DirectPathMemory(context)
-                                memory.network()?.let { key ->
-                                    memory.forget(key)
-                                    com.uacspoofer.mobile.engine.direct.DirectH2Profiles.forgetDirect(context, key)
-                                    cleared = true
+                                enabled = !cleared && !clearing, accent = accent, filled = false,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = PowPad, vertical = 10.dp)) {
+                                clearing = true
+                                scope.launch {
+                                    val done = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val memory = com.uacspoofer.mobile.engine.direct.DirectPathMemory(context)
+                                            memory.network()?.let { key ->
+                                                memory.forget(key)
+                                                com.uacspoofer.mobile.engine.direct.DirectH2Profiles.forgetDirect(context, key)
+                                                com.uacspoofer.mobile.engine.pow.PowCoreConfig.forgetShaping(context, "direct")
+                                                true
+                                            } ?: false
+                                        }.getOrDefault(false)
+                                    }
+                                    cleared = done
+                                    clearing = false
                                 }
                             }
                         }
-                        DirectNetworkSettings(s, ::save)
                         PowCard {
                             Column(Modifier.padding(PowPad), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 DirectField(
@@ -217,8 +268,9 @@ internal fun DirectSettingsScreen(onBack: () -> Unit, unlocked: Boolean, onUnloc
                                     value = automaticDnsAddress ?: s.unfilteredDns,
                                     modifier = Modifier.fillMaxWidth(),
                                     readOnly = automaticDnsAddress != null,
+                                    address = true,
                                 ) { save(s.copy(unfilteredDns = it)) }
-                                DirectField(homeText("DNS for domestic sites", "DNS سایت‌های داخلی"), s.domesticDns, Modifier.fillMaxWidth()) { save(s.copy(domesticDns = it)) }
+                                DirectField(homeText("DNS for domestic sites", "DNS سایت‌های داخلی"), s.domesticDns, Modifier.fillMaxWidth(), address = true) { save(s.copy(domesticDns = it)) }
                                 PowHint(homeText("Advanced changes apply on the next connection.", "تنظیمات پیشرفته از اتصال بعدی اعمال می‌شوند."))
                             }
                         }
@@ -264,6 +316,7 @@ private fun DirectConnectionCard(
     onScanModeChange: (DirectScanMode) -> Unit,
     dnsSummary: String?,
     onAutoDnsChange: (Boolean) -> Unit,
+    onBlockQuicChange: (Boolean) -> Unit,
     onCountryChange: (String) -> Unit,
 ) {
     PowCard {
@@ -348,15 +401,15 @@ private fun DirectConnectionCard(
             }
         }
         val providerTitle = homeText("Exit Provider", "سرویس خروجی")
-        PowPickerRow(icon = Icons.Outlined.Public, label = providerTitle, sheetTitle = providerTitle,
+        PowPickerRow(icon = Icons.AutoMirrored.Outlined.Logout, label = providerTitle, sheetTitle = providerTitle,
             choices = DirectExitProvider.entries.map { PowMenuChoice(it.id, directProviderName(it)) },
             selectedId = settings.exitProvider.id, accent = DirectAccent,
             onSelect = { onProvider(DirectExitProvider.stored(it)) })
         if (settings.exitProvider == DirectExitProvider.VPN_GATE) {
             val refresh = homeText("Refresh server list", "تازه‌سازی فهرست سرورها")
-            PowPickerRow(icon = Icons.Outlined.NetworkCheck, label = refresh, sheetTitle = refresh,
+            PowPickerRow(icon = Icons.Outlined.Refresh, label = refresh, sheetTitle = refresh,
                 subtitle = homeText("On connection. Volunteer relays log connections.", "هنگام اتصال. سرورهای داوطلب اطلاعات اتصال را ثبت می‌کنند."),
-                choices = listOf(1, 6, 24).map { PowMenuChoice(it.toString(), homeText("$it h", "$it ساعت")) },
+                choices = listOf(1, 6, 24).map { PowMenuChoice(it.toString(), homeText("$it h", "${faDigits(it)} ساعت")) },
                 selectedId = settings.gateCacheHours.toString(), accent = DirectAccent, onSelect = { onCacheHours(it.toInt()) })
         }
         if (settings.wireGuardOverDirect) {
@@ -379,7 +432,7 @@ private fun DirectConnectionCard(
         if (settings.wireGuardOverDirect) {
             val scanLabel = homeText("Search mode", "حالت جست‌وجو")
             PowPickerRow(
-                icon = Icons.Outlined.Speed,
+                icon = Icons.Outlined.TravelExplore,
                 label = scanLabel,
                 sheetTitle = scanLabel,
                 choices = listOf(
@@ -409,16 +462,131 @@ private fun DirectConnectionCard(
         }
         if (unlocked || settings.wireGuardOverDirect) PowRowDivider()
         PowSwitchRow(
-            icon = Icons.Outlined.Public,
+            icon = Icons.Outlined.Dns,
             title = homeText("Choose DNS automatically", "انتخاب خودکار DNS"),
-            subtitle = dnsSummary ?: homeText(
-                "Prefers a recent resolver and verifies its answers.",
-                "پاسخ DNS موفق اخیر را بررسی می‌کند و در صورت نیاز سرویس دیگری را می‌آزماید.",
-            ),
+            subtitle = dnsSummary ?: homeText("Finds the best DNS on its own.", "بهترین DNS رو خودش پیدا می‌کنه"),
             checked = settings.autoSelectDns,
             accent = DirectAccent,
             onCheckedChange = onAutoDnsChange,
         )
+        PowRowDivider()
+        PowSwitchRow(
+            icon = Icons.Outlined.Language,
+            title = homeText("Browser compatibility", "سازگاری مرورگرها"),
+            subtitle = homeText("Sites open more smoothly in browsers.", "سایت‌ها توی مرورگر روون‌تر باز می‌شن"),
+            checked = settings.blockQuic,
+            accent = DirectAccent,
+            onCheckedChange = onBlockQuicChange,
+        )
+    }
+}
+
+internal data class DirectLiveFacts(
+    val up: Boolean,
+    val dnsUrl: String?,
+    val dnsLabel: String?,
+    val dnsLatencyMs: Long?,
+    val routePending: Boolean,
+    val pingMs: Long?,
+)
+
+internal fun directLiveFacts(
+    status: DirectStatus,
+    settings: DirectEngineSettings,
+    connection: ConnectionState,
+): DirectLiveFacts {
+    val up = connection == ConnectionState.CONNECTED && status.phase == DirectPhase.CONNECTED
+    val dnsUrl = status.selectedDnsUrl.takeIf { up && settings.autoSelectDns }
+    return DirectLiveFacts(
+        up = up,
+        dnsUrl = dnsUrl,
+        dnsLabel = status.selectedDnsLabel.takeIf { dnsUrl != null },
+        dnsLatencyMs = status.selectedDnsLatencyMs,
+        routePending = up &&
+            (status.openRung != settings.openRung || (!settings.openRung && status.usingWireGuard != settings.wireGuardOverDirect)),
+        pingMs = status.ipScan?.selectedPingMs.takeIf { connection == ConnectionState.CONNECTED },
+    )
+}
+
+@Composable
+private fun DirectLiveStatusCard(up: Boolean, dnsLabel: String?) {
+    val status by DirectStatusStore.status.collectAsStateWithLifecycle()
+    DirectStatusCard(status = status, up = up, dnsLabel = dnsLabel)
+}
+
+@Composable
+private fun DirectStatusCard(status: DirectStatus, up: Boolean, dnsLabel: String?) {
+    val connecting = !up && status.phase in setOf(
+        DirectPhase.BUILDING, DirectPhase.SCANNING, DirectPhase.STARTING, DirectPhase.CHECKING,
+    )
+    val failed = status.phase == DirectPhase.FAILED
+    val idle = !up && !failed && !connecting
+    val tone by animateColorAsState(
+        when {
+            up -> UacColors.ConnectedGreen
+            failed -> UacColors.ErrorRed
+            connecting -> UacColors.DisconnectingAmber
+            else -> UacColors.TextSecondary
+        },
+        UacMotion.standard(),
+        label = "directStatusTone",
+    )
+    val title = when {
+        up && status.plainRoute -> homeText("Connected · simple mode", "متصل · حالت ساده")
+        up -> homeText("Connected", "متصل")
+        failed -> homeText("Connection failed", "اتصال ناموفق")
+        connecting -> homeText("Connecting…", "در حال اتصال…")
+        else -> homeText("Not connected", "متصل نیست")
+    }
+    val selected = status.ipScan?.checks?.firstOrNull { it.stage == DirectIpStage.SELECTED }.takeIf { up }
+    val route = selected?.let { check ->
+        listOfNotNull(check.transport?.label, check.address, check.pingMs?.let { "$it ms" }).joinToString(" · ")
+    }
+    val dns = dnsLabel?.takeIf { up }?.let { label ->
+        "DNS · $label" + (status.selectedDnsLatencyMs?.let { " · $it ms" } ?: "")
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(PowShape)
+            .background(Brush.horizontalGradient(listOf(tone.copy(alpha = 0.14f), Color(0xD90B1724))))
+            .border(1.dp, tone.copy(alpha = 0.28f), PowShape)
+            .padding(horizontal = PowPad, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(PowGap),
+    ) {
+        Box(Modifier.size(28.dp).background(tone.copy(alpha = 0.14f), CircleShape), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(10.dp).background(tone, CircleShape))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                title,
+                color = if (idle) UacColors.TextPrimary else tone,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            if (!route.isNullOrBlank()) {
+                Text(
+                    homeLatinDigits(homeLtr(route)),
+                    color = UacColors.TextPrimary.copy(alpha = 0.82f),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (dns != null) {
+                Text(
+                    homeLatinDigits(homeLtr(dns)),
+                    color = UacColors.TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 }
 
@@ -431,12 +599,22 @@ private fun DirectModeChoice(
     onSelect: () -> Unit,
 ) {
     val shape = RoundedCornerShape(14.dp)
+    val fill by animateColorAsState(
+        if (selected) DirectAccent.copy(alpha = 0.14f) else UacColors.BackgroundBottom.copy(alpha = 0.38f),
+        UacMotion.quick(),
+        label = "directModeFill",
+    )
+    val edge by animateColorAsState(
+        if (selected) DirectAccent.copy(alpha = 0.55f) else UacColors.Divider,
+        UacMotion.quick(),
+        label = "directModeEdge",
+    )
     Row(
         modifier = modifier
             .heightIn(min = 54.dp)
             .clip(shape)
-            .background(if (selected) DirectAccent.copy(alpha = 0.14f) else UacColors.BackgroundBottom.copy(alpha = 0.38f))
-            .border(1.dp, if (selected) DirectAccent.copy(alpha = 0.55f) else UacColors.Divider, shape)
+            .background(fill)
+            .border(1.dp, edge, shape)
             .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -456,24 +634,20 @@ private fun DirectModeChoice(
 @Composable
 private fun DirectNetworkSettings(s: DirectEngineSettings, save: (DirectEngineSettings) -> Unit) {
     PowCard {
-        PowSwitchRow(Icons.Outlined.Speed, homeText("Split other packets", "تقسیم بسته‌های دیگر"), "", s.tcpFragmentEnabled, DirectAccent) {
-            save(s.copy(tcpFragmentEnabled = it))
-        }
-        if (s.tcpFragmentEnabled) {
-            DirectPacketFields(s.tcpLengths, s.tcpDelays, s.tcpMaxSplit,
-                { save(s.copy(tcpLengths = it)) }, { save(s.copy(tcpDelays = it)) }, { save(s.copy(tcpMaxSplit = it)) })
+        PowSwitchRow(Icons.Outlined.Lan, homeText("IPv6 support", "پشتیبانی از IPv6"), "", s.ipv6, DirectAccent) {
+            save(s.copy(ipv6 = it))
         }
         PowRowDivider()
-        PowSwitchRow(Icons.Outlined.Bolt, homeText("Send extra packets", "ارسال بسته‌های کمکی"), "", s.udpNoise, DirectAccent) {
+        PowSwitchRow(Icons.AutoMirrored.Outlined.Send, homeText("Send extra packets", "ارسال بسته‌های کمکی"), "", s.udpNoise, DirectAccent) {
             save(s.copy(udpNoise = it))
         }
         PowRowDivider()
-        PowSwitchRow(Icons.Outlined.Shield, homeText("Browser compatibility", "سازگاری مرورگرها"), "", s.blockQuic, DirectAccent) {
-            save(s.copy(blockQuic = it))
+        PowSwitchRow(Icons.AutoMirrored.Outlined.CallSplit, homeText("Split other packets", "تقسیم بسته‌های دیگر"), "", s.tcpFragmentEnabled, DirectAccent) {
+            save(s.copy(tcpFragmentEnabled = it))
         }
-        PowRowDivider()
-        PowSwitchRow(Icons.Outlined.Public, homeText("IPv6 support", "پشتیبانی از IPv6"), "", s.ipv6, DirectAccent) {
-            save(s.copy(ipv6 = it))
+        EngineSettingsExpand(visible = s.tcpFragmentEnabled) {
+            DirectPacketFields(s.tcpLengths, s.tcpDelays, s.tcpMaxSplit,
+                { save(s.copy(tcpLengths = it)) }, { save(s.copy(tcpDelays = it)) }, { save(s.copy(tcpMaxSplit = it)) })
         }
     }
 }
@@ -500,6 +674,7 @@ private fun DirectField(
     value: String,
     modifier: Modifier,
     readOnly: Boolean = false,
+    address: Boolean = false,
     onChange: (String) -> Unit,
 ) {
     OutlinedTextField(
@@ -507,6 +682,7 @@ private fun DirectField(
         onValueChange = onChange,
         modifier = modifier,
         readOnly = readOnly,
+        textStyle = if (address) LocalTextStyle.current.copy(fontFamily = FontFamily.Default) else LocalTextStyle.current,
         label = { Text(label, fontSize = 11.sp) },
         singleLine = true,
         colors = OutlinedTextFieldDefaults.colors(

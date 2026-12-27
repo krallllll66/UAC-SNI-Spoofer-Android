@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Route
@@ -48,7 +49,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -68,6 +74,7 @@ import com.uacspoofer.mobile.engine.pow.PowLiveExit
 import com.uacspoofer.mobile.engine.pow.PowPhase
 import com.uacspoofer.mobile.engine.pow.PowRegions
 import com.uacspoofer.mobile.engine.pow.PowStatusStore
+import com.uacspoofer.mobile.platform.PlatformFeatures
 import com.uacspoofer.mobile.ui.theme.UacColors
 
 private enum class PathState { ACTIVE, CONNECTING, BYPASSED, FAILED, IDLE }
@@ -80,6 +87,10 @@ private data class PathNode(
     val port: String,
     val state: PathState,
     val details: List<Pair<String, String>>,
+)
+
+private fun pathText(value: String): AnnotatedString = homeLatinDigits(
+    if (value.any { it in '\u0600'..'\u06FF' }) isolateUnwrappedLtrRuns(value) else homeLtr(value),
 )
 
 private fun PathState.color(): Color = when (this) {
@@ -99,23 +110,27 @@ private fun PathState.label(): String = when (this) {
     PathState.IDLE -> homeText("Idle", "آماده")
 }
 
-/** Compact entry row at the top of PoW settings. */
 @Composable
 internal fun PowLivePathButton(accent: Color, onClick: () -> Unit) {
     val status by PowStatusStore.status.collectAsStateWithLifecycle()
-    val dot = when (status.phase) {
+    val dotTarget = when (status.phase) {
         PowPhase.CONNECTED -> UacColors.ConnectedGreen
         PowPhase.FAILED -> UacColors.ErrorRed
         PowPhase.IDLE -> UacColors.TextSecondary
         else -> UacColors.DisconnectingAmber
     }
+    val dot by animateColorAsState(dotTarget, UacMotion.standard(), label = "powLivePathDot")
     val shape = RoundedCornerShape(12.dp)
+    val persian = LocalHomePersian.current
+    PowDirectional {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Brush.linearGradient(listOf(Color(0xE6142231), Color(0xD90B1724))), shape)
+            .clip(shape)
+            .background(Brush.linearGradient(listOf(Color(0xE6142231), Color(0xD90B1724))))
             .border(1.dp, accent.copy(alpha = 0.28f), shape)
             .clickable(onClick = onClick)
+            .heightIn(min = 56.dp)
             .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -133,12 +148,16 @@ internal fun PowLivePathButton(accent: Color, onClick: () -> Unit) {
             Text(
                 homeText("See how your traffic flows right now", "ببین ترافیکت الان از کجا رد می‌شه"),
                 color = UacColors.TextSecondary, fontSize = 11.5.sp, fontFamily = homeLocalizedFont(),
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
         }
         Box(Modifier.size(8.dp).background(dot, CircleShape))
         Spacer(Modifier.width(8.dp))
-        Icon(Icons.Outlined.ChevronLeft, null, tint = UacColors.TextSecondary, modifier = Modifier.size(18.dp))
+        Icon(
+            Icons.Outlined.ChevronLeft, null, tint = UacColors.TextSecondary,
+            modifier = Modifier.size(18.dp).rotate(if (persian) 0f else 180f),
+        )
+    }
     }
 }
 
@@ -153,7 +172,6 @@ internal fun PowLivePathDialog(visible: Boolean, onDismissRequest: () -> Unit) {
         expanded = true,
         panelModifier = Modifier.fillMaxWidth().fillMaxHeight(0.86f),
     ) {
-        // Only composed while the dialog is shown, so nothing here runs in the background.
         if (visible) PowLivePathContent(Modifier.weight(1f))
     }
 }
@@ -186,8 +204,16 @@ private fun PowLivePathContent(modifier: Modifier) {
     val off = homeText("Off", "خاموش")
     val on = homeText("On", "روشن")
     val recipe = when {
-        live.outerProtocol == "masque" -> "MASQUE " + (if (live.outerTransport == "h3") "HTTP/3" else "HTTP/2")
+        live.outerProtocol == "masque" -> when (live.outerTransport) {
+            PowCoreConfig.NATIVE_H3_STUN -> PowCoreConfig.H3_STUN_LABEL
+            PowCoreConfig.NATIVE_XHOPE -> PowCoreConfig.XHOPE_LABEL
+            PowCoreConfig.NATIVE_WIREGUARD_C6 -> PowCoreConfig.WIREGUARD_C6_LABEL
+            "h3" -> "MASQUE HTTP/3"
+            else -> "MASQUE HTTP/2"
+        }
         live.outerProtocol.isNotBlank() -> PowCoreConfig.outerLabel(live.outerProtocol)
+        settings.linkRecipe == PowCoreConfig.RECIPE_XHOPE -> PowCoreConfig.XHOPE_LABEL
+        PowCoreConfig.usesWireGuardKey(settings.linkRecipe) -> PowCoreConfig.outerLabel("wireguard")
         else -> settings.linkRecipe
     }
     val gateway = last.peer.ifBlank { last.ip }.ifBlank { "—" }
@@ -199,14 +225,14 @@ private fun PowLivePathContent(modifier: Modifier) {
         ?: homeText("Automatic", "خودکار")
     val psiphonPort = PowLiveExit.socksPort
 
-    val nodes = listOf(
+    val nodes = listOfNotNull(
         PathNode(
-            "device", Icons.Outlined.Smartphone, homeText("Device", "گوشی"),
+            "device", if (PlatformFeatures.PHONE) Icons.Outlined.Smartphone else Icons.Outlined.Computer, homeText("Device", "گوشی"),
             homeText("Your apps", "برنامه‌های شما"), "",
             if (phase == PowPhase.IDLE) PathState.IDLE else if (phase == PowPhase.FAILED) PathState.FAILED else PathState.ACTIVE,
             emptyList(),
         ),
-        PathNode(
+        if (!PlatformFeatures.TUN_INTERFACE) null else PathNode(
             "tun", Icons.Outlined.Hub, "TUN",
             "tun2socks · MTU " + (if (live.mtu > 0) live.mtu.toString() else "—"),
             "",
@@ -302,6 +328,7 @@ private fun PathNodeCard(node: PathNode, expanded: Boolean, onClick: () -> Unit)
                 shape,
             )
             .border(1.dp, tint.copy(alpha = if (bypassed) 0.18f else 0.38f), shape)
+            .clip(shape)
             .clickable(enabled = node.details.isNotEmpty(), onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
@@ -332,12 +359,12 @@ private fun PathNodeCard(node: PathNode, expanded: Boolean, onClick: () -> Unit)
                     )
                     if (node.port.isNotBlank()) {
                         Spacer(Modifier.width(6.dp))
-                        Text(homeLtr(node.port), color = UacColors.TextSecondary, fontSize = 10.sp)
+                        Text(pathText(node.port), color = UacColors.TextSecondary, fontSize = 10.sp)
                     }
                 }
                 Text(
-                    node.subtitle, color = UacColors.TextSecondary, fontSize = 11.5.sp, fontFamily = font,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    pathText(node.subtitle), color = UacColors.TextSecondary, fontSize = 11.5.sp, fontFamily = font,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }
             Spacer(Modifier.width(8.dp))
@@ -345,8 +372,8 @@ private fun PathNodeCard(node: PathNode, expanded: Boolean, onClick: () -> Unit)
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            enter = UacMotion.expandIn,
+            exit = UacMotion.collapseOut,
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(top = 10.dp)
@@ -356,8 +383,8 @@ private fun PathNodeCard(node: PathNode, expanded: Boolean, onClick: () -> Unit)
             ) {
                 node.details.forEach { (k, v) ->
                     Row {
-                        Text(k, color = UacColors.TextSecondary, fontSize = 12.sp, fontFamily = font, modifier = Modifier.weight(1f))
-                        Text(v, color = UacColors.TextPrimary, fontSize = 12.sp, fontFamily = font, fontWeight = FontWeight.Medium)
+                        Text(pathText(k), color = UacColors.TextSecondary, fontSize = 12.sp, fontFamily = font, modifier = Modifier.weight(1f))
+                        Text(pathText(v), color = UacColors.TextPrimary, fontSize = 12.sp, fontFamily = font, fontWeight = FontWeight.Medium)
                     }
                 }
             }

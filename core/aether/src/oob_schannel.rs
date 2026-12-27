@@ -1,15 +1,3 @@
-//! Windows-only OOB TLS variant `schannel`: the OS TLS stack (SChannel, via
-//! `native-tls`) over a blocking std `TcpStream` whose FIRST write (the
-//! ClientHello) leaves with the same OOB desync as the C# probe
-//! `OobFirstWriteStream.Write` in key-test.ps1, which got register 200 /
-//! PATCH 200 / DELETE 204 on AS48944 where every rustls/boring variant passed
-//! the handshake and then never got the HTTP answer.
-//!
-//! Like `KeyProbe.Http1`: one fresh TCP connection per HTTP request, TLS 1.2
-//! only, no ALPN, HTTP/1.1 with the C# header set (headers, then body as a
-//! second TLS write), read until Content-Length is satisfied. Runs blocking,
-//! so callers use `tokio::task::spawn_blocking`.
-
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,8 +10,6 @@ use crate::oob::OobMethod;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-/// Budget for the HTTP exchange after the handshake (C# used 10 s socket
-/// timeouts; the task asks for 8 s).
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn note(message: &str) {
@@ -32,14 +18,12 @@ fn note(message: &str) {
     crate::ffi::record_log(line);
 }
 
-/// C# `OobFirstWriteStream`: reads pass through; the first write is split.
 #[derive(Debug)]
 struct OobFirstWrite {
     sock: TcpStream,
     method: OobMethod,
     sni_host: String,
     first: bool,
-    /// Raw TCP bytes received (TLS records), for the timeout log.
     rx: Arc<AtomicUsize>,
 }
 
@@ -77,12 +61,6 @@ fn send_all(sock: &socket2::SockRef<'_>, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Byte-for-byte the C# `Write` (first call):
-/// - disoob: TTL=1, OOB `ch[0]`, TTL restored, sleep 50 ms, send all of `ch`.
-/// - oob:    send `ch[..off]`, OOB `ch[off]`, sleep 30 ms, send `ch[off..]`.
-/// - oobttl: TTL=1, send `ch[..off]`, OOB `ch[off]`, TTL restored, sleep
-///   30 ms, send `ch[off..]`.
-/// off = SNI host start (0 if not found) + rel, 0 if out of range.
 fn first_write(tcp: &TcpStream, ch: &[u8], method: OobMethod, sni_host: &str) -> io::Result<()> {
     let sock = socket2::SockRef::from(tcp);
     let v6 = matches!(tcp.peer_addr()?, SocketAddr::V6(_));
@@ -102,8 +80,6 @@ fn first_write(tcp: &TcpStream, ch: &[u8], method: OobMethod, sni_host: &str) ->
         OobMethod::DisoobByte0Ttl1
         | OobMethod::DisoobByte0Ttl1Andr
         | OobMethod::DisoobByte0Ttl1Split => {
-            // Android-only variants share the Windows disoob byte pattern here
-            // (schannel is Windows-only; these arms keep the match exhaustive).
             crate::oob::set_ttl(&sock, v6, 1)?;
             let sent = sock.send_out_of_band(&ch[..1]);
             restore(&sock)?;
@@ -120,8 +96,6 @@ fn first_write(tcp: &TcpStream, ch: &[u8], method: OobMethod, sni_host: &str) ->
             }
         }
         OobMethod::DisoobByte0Ttl1Plain => {
-            // Exhaustive arm only: schannel is Windows-only and never selects
-            // this Android method. Same wire shape as plain TTL desync.
             crate::oob::set_ttl(&sock, v6, 1)?;
             send_all(&sock, &ch[..1])?;
             restore(&sock)?;
@@ -159,8 +133,6 @@ fn first_write(tcp: &TcpStream, ch: &[u8], method: OobMethod, sni_host: &str) ->
     Ok(())
 }
 
-/// Request head exactly like `KeyProbe.Http1` (order and set of headers);
-/// values come from the request (CF-Access-Jwt-Assertion kept when present).
 fn render_head(request: &ApiRequest, body_len: usize) -> String {
     let get = |name: &str| {
         request
@@ -194,7 +166,6 @@ fn render_head(request: &ApiRequest, body_len: usize) -> String {
     head
 }
 
-/// Content-Length satisfied (C# loop condition), or a body-less status.
 fn complete(raw: &[u8]) -> bool {
     let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
@@ -212,21 +183,17 @@ fn complete(raw: &[u8]) -> bool {
 }
 
 pub enum Failure {
-    /// TCP connect or TLS handshake did not finish (DPI stopped the hello, or
-    /// SChannel refused).
     Handshake(AetherError),
-    /// Handshake passed, the HTTP answer did not come.
     Exchange(AetherError),
 }
 
-/// One request over one fresh connection (blocking).
 pub fn http1_blocking(
     address: SocketAddr,
     method: OobMethod,
     request: &ApiRequest,
 ) -> std::result::Result<ApiResponse, Failure> {
     let host = request.host.as_str();
-    let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|e| {
+    let tcp = crate::underlay::connect_blocking(&address, CONNECT_TIMEOUT).map_err(|e| {
         Failure::Handshake(AetherError::Api(format!("schannel: connect to {address}: {e}")))
     })?;
     let _ = tcp.set_nodelay(true);
@@ -320,9 +287,6 @@ pub fn http1_blocking(
     }
     let tcp_after = rx.load(Ordering::SeqCst).saturating_sub(rx_at_request.load(Ordering::SeqCst));
     if raw.is_empty() || !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-        // Abort: do not SSL_shutdown. A graceful close after a hung exchange
-        // makes SChannel cache a resumed ClientHello (~180 bytes) that then
-        // hangs again; a hard drop forces a full hello next time (C# probe).
         drop(tls);
         return Err(Failure::Exchange(AetherError::Api(format!(
             "OOB schannel exchange with {address} {} after {} ms: {} response bytes (HTTP), {} TCP bytes after the request",
@@ -360,10 +324,6 @@ pub fn http1_blocking(
     })
 }
 
-/// The schannel variant of one OOB method: IPv4 API edges first (the C#
-/// probe used IPv4), then IPv6. A failed handshake moves to the next address;
-/// a passed handshake whose exchange failed moves to the next address too
-/// (one attempt per IP; the old same-IP retry is gone since patch oob6).
 pub async fn fetch(method: OobMethod, request: &ApiRequest) -> std::result::Result<ApiResponse, Failure> {
     let mut edges = crate::oob::builtin_edges();
     edges.sort_by_key(|a| a.is_ipv6());
@@ -376,7 +336,6 @@ pub async fn fetch(method: OobMethod, request: &ApiRequest) -> std::result::Resu
     let mut last: Option<Failure> = None;
     let mut exchange_failures = 0;
     for (index, address) in edges.into_iter().enumerate() {
-        // patch oob6: one attempt per IP (no same-IP retry), 1 s apart.
         if index > 0 && !address.is_ipv6() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -469,7 +428,6 @@ mod tests {
 
     #[test]
     fn every_method_delivers_the_hello_the_csharp_way() {
-        // Receiver strips the urgent byte; byte-0 / in-SNI resend from off.
         for method in crate::oob::METHOD_ORDER {
             assert_eq!(delivered(method), HELLO.to_vec(), "{}", method.name());
         }

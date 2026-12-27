@@ -4,18 +4,15 @@ import android.content.Context
 
 internal object WebTunnelBridgeCatalog {
     const val ASSET_PATH = "tor/bridges-webtunnel.txt"
+    val ASSET_PATHS = listOf(ASSET_PATH, "tor/bridges-snowflake.txt", "tor/bridges-obfs4.txt")
 
-    fun loadBundled(context: Context): List<WebTunnelBridge> {
+    fun loadBundled(context: Context): List<WebTunnelBridge> = ASSET_PATHS.flatMap { path ->
         val text = runCatching {
-            context.assets.open(ASSET_PATH).bufferedReader().use { it.readText() }
+            context.assets.open(path).bufferedReader().use { it.readText() }
         }.getOrDefault("")
-        return WebTunnelBridgeParser.parseAll(text)
+        WebTunnelBridgeParser.parseAll(text)
     }
 
-    /**
-     * Last-good first, then pasted lines, then bridges refreshed through Tor, then the
-     * bundled list (always included so a stale paste never strands the user).
-     */
     fun merge(
         userLines: String,
         lastGoodRaw: String,
@@ -28,7 +25,8 @@ internal object WebTunnelBridgeCatalog {
             if (lastGood != null) add(lastGood)
             addAll(configured)
             addAll(refreshed.shuffled())
-            addAll(bundled.shuffled())
+            addAll(bundled.filter { it.kind != TorTransport.SNOWFLAKE }.shuffled())
+            addAll(bundled.filter { it.kind == TorTransport.SNOWFLAKE })
         }.distinctBy { it.raw.lowercase() }
     }
 }

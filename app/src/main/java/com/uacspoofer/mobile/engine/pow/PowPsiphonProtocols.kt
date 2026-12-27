@@ -56,27 +56,20 @@ internal object PowPsiphonProtocols {
         "208.67.220.220:5353",
     )
 
-    // Cloudflare's front answers a ClientHello that names this host and
-    // ignores one with an empty server name. Signed entries clear SNI.
     private const val MEEK_FRONT_HOST = "cdnjs.cloudflare.com"
 
     const val REGION_PHASE_TIMEOUT_SECONDS = 25
+    const val REMEMBERED_REGION_TIMEOUT_SECONDS = 10
 
-    // The first light attempt behind WARP. TLS-OSSH/OSSH/SSH either finish
-    // through the WARP SOCKS hop quickly or not at all.
     const val CHAINED_LIGHT_TIMEOUT_SECONDS = 20
 
-    // Head start for the last server that worked (Psiphon default is 1s,
-    // scaled by NetworkLatencyMultiplier). WARP adds a hop, so give it more.
     const val SERVER_AFFINITY_GRACE_MS = 1_500
 
-    // "Two tunnels at once" runs a second, independent Psiphon (PowPsiphonSidecar)
-    // instead of TunnelPoolSize=2: the library spreads port forwards round-robin
-    // over pooled tunnels to different servers, so one service saw two exit IPs.
+    const val CHANNEL_WINDOW_BLOCKS = 8
+
     const val SIDECAR_ESTABLISH_TIMEOUT_SECONDS = 90
     const val SIDECAR_WORKER_POOL_SIZE = 6
 
-    /** Tunnel 2 config: tunnel 1's winning config with its own data root and SOCKS port. */
     fun sidecarConfig(primaryConfig: String, dataRoot: String, socksPort: Int): String {
         val config = JSONObject(primaryConfig)
         config.put("DataRootDirectory", dataRoot)
@@ -90,8 +83,6 @@ internal object PowPsiphonProtocols {
         return config.toString()
     }
 
-    // Destinations Psiphon itself may leave untunneled (direct mode only:
-    // there the untunneled dial goes out the phone's own network).
     val SPLIT_TUNNEL_REGIONS = listOf("IR")
 
     val LADDER: List<PowPsiphonStrategy> = listOf(
@@ -113,8 +104,6 @@ internal object PowPsiphonProtocols {
             timeoutSeconds = 28,
             preferredProtocols = FAST_DIRECT,
         ) { config ->
-            // Hard cap, not only a head start. A wider limit shares one
-            // HTTP/2 session with meek and dozens of SSH handshakes.
             config.put("LimitTunnelProtocols", JSONArray(FAST_DIRECT))
             config.put("InitialLimitTunnelProtocols", JSONArray(FAST_DIRECT))
             config.put("InitialLimitTunnelProtocolsCandidateCount", 16)
@@ -123,11 +112,6 @@ internal object PowPsiphonProtocols {
         },
     )
 
-    /**
-     * Strategy order for this leg. Direct Psiphon keeps the original order
-     * (fronted meek first). Behind WARP the light TLS-OSSH/OSSH/SSH/SS set goes
-     * first with a shorter timeout, and fronted meek is the fallback.
-     */
     fun ladder(direct: Boolean): List<PowPsiphonStrategy> {
         if (direct) return LADDER
         val light = LADDER.first { it.name == "F" }.copy(timeoutSeconds = CHAINED_LIGHT_TIMEOUT_SECONDS)
@@ -135,7 +119,7 @@ internal object PowPsiphonProtocols {
         return listOf(light, heavy)
     }
 
-    private val masqueH2Auto = listOf(
+    private val masqueNativeAuto = listOf(
         PowPsiphonStrategy(
             name = "native",
             label = "Psiphon protocol selection",
@@ -149,11 +133,9 @@ internal object PowPsiphonProtocols {
     fun selectedLadder(
         direct: Boolean,
         selection: String,
-        masqueH2: Boolean = false,
+        masqueTransport: String = "",
     ): List<PowPsiphonStrategy> {
-        // Tunnel-core filters out protocols that it cannot dial through SOCKS.
-        // Keep one establish window so it can advance through its candidates.
-        if (!direct && masqueH2 && selection == "auto") return masqueH2Auto
+        if (!direct && selection == "auto" && usesNativeMasqueAuto(masqueTransport)) return masqueNativeAuto
         val existing = ladder(direct)
         val protocols = when (selection) {
             "A", "F" -> return listOf(existing.first { it.name == selection }.copy(manual = true))
@@ -167,15 +149,14 @@ internal object PowPsiphonProtocols {
         })
     }
 
+    fun usesNativeMasqueAuto(transport: String): Boolean =
+        transport == "h2" || transport == PowCoreConfig.NATIVE_H3_STUN ||
+            transport == PowCoreConfig.NATIVE_XHOPE || transport == PowCoreConfig.NATIVE_WIREGUARD_C6
+
     fun signature(): String = LADDER.joinToString(",") { it.name }
 
     fun signature(direct: Boolean): String = ladder(direct).joinToString(",") { it.name }
 
-    /**
-     * First strategy to try. When this network has RTTs saved for two or more
-     * strategies, the one with the lowest RTT wins; otherwise the remembered
-     * winner; otherwise the head of the ladder.
-     */
     fun startIndex(
         ladder: List<PowPsiphonStrategy>,
         remembered: Int?,
@@ -197,6 +178,7 @@ internal object PowPsiphonProtocols {
         direct: Boolean = false,
         regionBias: Boolean = false,
         warpChain: Boolean = false,
+        regionTimeoutSeconds: Int? = null,
     ): String {
         val config = JSONObject().apply {
             put("PropagationChannelId", "FFFFFFFFFFFFFFFF")
@@ -227,12 +209,8 @@ internal object PowPsiphonProtocols {
             put("InproxyEnabled", false)
             put("InproxyAllowClient", false)
             put("EstablishTunnelServerAffinityGracePeriodMilliseconds", SERVER_AFFINITY_GRACE_MS)
+            put("SSHChannelWindowSize", CHANNEL_WINDOW_BLOCKS)
             if (direct) {
-                // Untunneled dials use UpstreamProxyURL when one is set, so
-                // behind WARP this would turn into a WARP-only exit. Only the
-                // direct leg, where the dial leaves on the phone's network
-                // (the :uacpow process is outside the VPN and protects its
-                // sockets), lets Psiphon send Iranian destinations direct.
                 put("SplitTunnelRegions", JSONArray(SPLIT_TUNNEL_REGIONS))
             }
         }
@@ -249,20 +227,10 @@ internal object PowPsiphonProtocols {
         config.put("EstablishTunnelTimeoutSeconds", strategy.timeoutSeconds)
         if (!preferredRegion.isNullOrBlank()) {
             config.put("EgressRegion", preferredRegion)
-            // Country selection changes the exit, not the transport strategy.
-            // Keep its protocol limits for both explicit and nearby countries;
-            // only an explicit selection gets the longer establishment window.
-            if (!regionBias) {
-                config.put("EstablishTunnelTimeoutSeconds", REGION_PHASE_TIMEOUT_SECONDS)
-            }
+            val timeout = regionTimeoutSeconds ?: if (regionBias) null else REGION_PHASE_TIMEOUT_SECONDS
+            if (timeout != null) config.put("EstablishTunnelTimeoutSeconds", timeout)
         }
         if (direct) {
-            // The WARP outer hop did not come up. Plain OSSH and SSH sit on
-            // ports this carrier drops, and if they share the worker pool they
-            // burn the whole timeout before a fronted meek dial starts. The
-            // fronted strategy is meek only. The following strategy is TLS and
-            // Shadowsocks, which can finish a handshake on 443. Name lookup
-            // stays on the network resolver: 5353 and 9953 are dropped.
             val meekOnly = strategy.preferredProtocols.all { it.startsWith("FRONTED-") }
             val protocols = if (strategy.name == "U" || strategy.name == "S") {
                 strategy.preferredProtocols
@@ -295,8 +263,6 @@ internal object PowPsiphonProtocols {
                 config.put("InitialLimitTunnelProtocols", JSONArray(chainable))
             }
         }
-        // Downloaded tactics take precedence over config limits in this core.
-        // Manual measurements require a hard protocol boundary for cached servers too.
         if (strategy.manual) config.put("DisableTactics", true)
         return config.toString()
     }

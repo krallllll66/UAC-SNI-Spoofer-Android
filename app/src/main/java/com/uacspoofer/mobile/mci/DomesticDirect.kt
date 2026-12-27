@@ -7,11 +7,6 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import com.uacspoofer.mobile.settings.DirectDomainWhitelist
 
-/**
- * Shared Iran-direct matcher for engines that cannot use Xray geosite routing
- * (PoW SOCKS split, Tor SOCKS split). Engine 1/4 still use geosite/geoip tags
- * in generated Xray JSON; this object covers hostname decisions at the SOCKS layer.
- */
 object DomesticDirect {
     @Volatile
     var enabled: Boolean = true
@@ -20,7 +15,6 @@ object DomesticDirect {
     private val suffixes = HashSet<String>(4096)
     private val lock = Any()
 
-    /** Popular Iranian hosts that are not under .ir (used before geosite loads). */
     private val FALLBACK = setOf(
         "aparat.com", "digikala.com", "dkstatics-public.digikala.com",
         "snapp.taxi", "filimo.com", "sheypoor.com", "torob.com",
@@ -35,7 +29,6 @@ object DomesticDirect {
     fun isDomesticHost(host: String): Boolean {
         val name = host.trim().trimEnd('.').lowercase()
         if (name.length <= 3) return false
-        // Manual whitelist always bypasses the tunnel (independent of Iran-direct toggle).
         if (isWhitelisted(name)) return true
         if (!enabled) return false
         if (name.endsWith(".ir")) return true
@@ -51,10 +44,8 @@ object DomesticDirect {
         return false
     }
 
-    /** Exact host or parent suffix match against the user whitelist. */
     private fun isWhitelisted(name: String): Boolean {
         val list = runCatching {
-            // Lazy: no Context here — snapshot from process singleton if initialized.
             DirectDomainWhitelist.snapshotOrEmpty()
         }.getOrDefault(emptyList())
         if (list.isEmpty()) return false
@@ -86,7 +77,6 @@ object DomesticDirect {
         AppLogRepository.info(LogSource.XRAY, "DomesticDirect loaded ${parsed.size} category-ir suffixes")
     }
 
-    /** Minimal protobuf walk: GeoSiteList entry name CATEGORY-IR / IR domain values. */
     internal fun parseCategoryIr(file: File): Set<String> {
         val data = file.readBytes()
         val out = HashSet<String>(8192)

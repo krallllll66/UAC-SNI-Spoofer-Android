@@ -1,73 +1,74 @@
 package main
 
 import (
-	"encoding/base64"
+	"context"
 	"fmt"
 	"net"
-
-	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel/transport/httpupgrade"
-
-	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel/transport/tls"
+	"net/netip"
+	"time"
 )
 
-type ClientConfig struct {
-	RemoteAddresses []string
+const (
+	resolveTimeout    = 8 * time.Second
+	connectTimeout    = 8 * time.Second
+	nameServerTimeout = 5 * time.Second
+)
 
-	Path          string
-	TLSKind       string
-	TLSServerName string
-
-	ApprovedCert string
-}
-
-type Transport struct {
-	config *ClientConfig
-}
-
-func NewWebTunnelClientTransport(config *ClientConfig) (Transport, error) {
-	return Transport{config: config}, nil
-}
-
-func (t Transport) Dial() (net.Conn, error) {
-	var conn net.Conn
-	for _, addr := range t.config.RemoteAddresses {
-		if tcpConn, err := net.Dial("tcp", addr); err == nil {
-			conn = tcpConn
-			break
-		}
-	}
-	if conn == nil {
-		return nil, fmt.Errorf("Can't connect to %v", t.config.RemoteAddresses)
-	}
-	if t.config.TLSKind != "" {
-		conf := &tls.Config{ServerName: t.config.TLSServerName}
-		if t.config.ApprovedCert != "" {
-			conf.AllowInsecure = true
-			decodedCert, err := base64.StdEncoding.DecodeString(t.config.ApprovedCert)
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode approved certificate chain hash : %v", err)
-			}
-			conf.PinnedPeerCertificateChainSha256 = append(conf.PinnedPeerCertificateChainSha256, decodedCert)
-		}
-		if tlsTransport, err := tls.NewTLSTransport(conf); err != nil {
-			return nil, err
-		} else {
-			if tlsConn, err := tlsTransport.Client(conn); err != nil {
-				return nil, err
-			} else {
-				conn = tlsConn
-			}
-		}
-	}
-	upgradeConfig := httpupgrade.Config{Path: t.config.Path, Host: t.config.TLSServerName}
-	if httpupgradeTransport, err := httpupgrade.NewHTTPUpgradeTransport(&upgradeConfig); err != nil {
+func dialPublic(network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
 		return nil, err
+	}
+	addresses, err := publicAddresses(host, port)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, candidate := range addresses {
+		conn, err := dialDirect("tcp", candidate)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("can't connect to %s: %v", host, lastErr)
+}
+
+func publicAddresses(host, port string) ([]string, error) {
+	var ips []netip.Addr
+	if literal, err := netip.ParseAddr(host); err == nil {
+		ips = internetOnly([]netip.Addr{literal})
 	} else {
-		if httpUpgradeConn, err := httpupgradeTransport.Client(conn); err != nil {
-			return nil, err
-		} else {
-			conn = httpUpgradeConn
+		ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+		defer cancel()
+		if ips, err = names.lookup(ctx, host); err != nil {
+			return nil, fmt.Errorf("lookup error for host %s: %v", host, err)
 		}
 	}
-	return conn, nil
+	var v4, v6 []string
+	for _, ip := range ips {
+		joined := net.JoinHostPort(ip.String(), port)
+		if ip.Is4() {
+			v4 = append(v4, joined)
+		} else {
+			v6 = append(v6, joined)
+		}
+	}
+	addresses := append(v4, v6...)
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("could not find any valid IP for %s", host)
+	}
+	return addresses, nil
+}
+
+func dialDirect(network, address string) (net.Conn, error) {
+	return net.DialTimeout(network, address, connectTimeout)
+}
+
+func dialNameServer(_ context.Context, server string) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", server, nameServerTimeout)
+	if err == nil {
+		err = conn.SetDeadline(time.Now().Add(nameServerTimeout))
+	}
+	return conn, err
 }

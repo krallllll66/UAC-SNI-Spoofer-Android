@@ -12,9 +12,6 @@ use crate::error::{AetherError, Result};
 use crate::fragment::{FragmentConfig, FragmentingStream};
 
 const EDGE_PREFIX: [u8; 3] = [141, 101, 113];
-/// MCI answers 188.114.97.6. Irancell often does not, so that address is only
-/// one member of the probe pool. The key request uses an address that accepted
-/// a TCP connection, not this list in order.
 const PINNED_KEY_EDGES: &[&str] = &[
     "188.114.97.6:443",
     "188.114.97.1:443",
@@ -47,12 +44,9 @@ pub enum Fingerprint {
     SplitLegacy,
     Modern,
     ChromeLike,
-    /// OOB key route, C#-probe variant (SChannel SslProtocols.Tls12): TLS 1.2
-    /// only, no ALPN (`AETHER_OOB_ALPN=1` offers http/1.1), no GREASE.
     Oob,
 }
 
-/// Whether the OOB route offers ALPN http/1.1. Default off (C# passes null).
 fn oob_alpn_enabled() -> bool {
     matches!(
         std::env::var("AETHER_OOB_ALPN").ok().as_deref().map(str::trim),
@@ -79,8 +73,6 @@ impl Fingerprint {
     }
 
     fn fragments(self) -> FragmentConfig {
-        // PattNG --fragment splits the WARP API ClientHello on every fingerprint.
-        // The legacy profile stays split even when that flag is off.
         let configured = FragmentConfig::from_env();
         if configured.enabled {
             return configured;
@@ -143,10 +135,6 @@ impl Fingerprint {
                 builder.enable_ocsp_stapling();
             }
             Fingerprint::Oob => {
-                // Match the C# SslStream probe: TLS 1.2 (default), SChannel's
-                // broad default cipher set (left untouched), modern curves, no
-                // GREASE, no ALPN unless asked. The ClientHello stays small and
-                // ordinary, like the probe that got a key on AS48944.
                 builder
                     .set_min_proto_version(Some(SslVersion::TLS1_2))
                     .map_err(tls)?;
@@ -250,6 +238,8 @@ async fn tcp_answers(address: SocketAddr) -> Option<SocketAddr> {
     }
     #[cfg(not(target_os = "android"))]
     {
+        #[cfg(windows)]
+        use crate::underlay::TcpStream;
         match tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => {
                 drop(stream);
@@ -260,10 +250,6 @@ async fn tcp_answers(address: SocketAddr) -> Option<SocketAddr> {
     }
 }
 
-/// Find an edge that accepts TCP before any key request is sent.
-///
-/// The pinned MCI address is tried together with other Cloudflare ranges.
-/// An address that does not answer within the probe is not used for the key.
 async fn reachable_key_edges() -> Vec<SocketAddr> {
     let pool = local_key_edge_pool();
     note_key(&format!(
@@ -310,9 +296,6 @@ fn render_request(request: &ApiRequest) -> Vec<u8> {
     render_request_with(request, false)
 }
 
-/// HTTP/1.1 request bytes; `keep_alive` asks the server to keep the TLS
-/// connection open for the next request (OOB route: POST /reg and the
-/// following PATCH share one desynced connection).
 fn render_request_with(request: &ApiRequest, keep_alive: bool) -> Vec<u8> {
     let mut head = String::new();
     head.push_str(&format!("{} {} HTTP/1.1\r\n", request.method, request.path));
@@ -340,18 +323,10 @@ fn render_request_with(request: &ApiRequest, keep_alive: bool) -> Vec<u8> {
     wire
 }
 
-/// True once `raw` holds a whole HTTP/1.1 response: the head plus
-/// Content-Length body bytes, or a chunked body with its 0-size terminator.
-/// Without either, the end is the connection close (returns false).
 fn response_complete(raw: &[u8]) -> bool {
     matches!(framed_len(raw), Some(Some(len)) if raw.len() >= len)
 }
 
-/// Exact byte length of the first HTTP/1.1 response in `raw`:
-/// `None` = head not complete yet; `Some(None)` = the head is there but the
-/// body length is not known yet (chunked body still arriving) or the body
-/// ends only with the connection close (no framing); `Some(Some(n))` = the
-/// response is the first `n` bytes.
 fn framed_len(raw: &[u8]) -> Option<Option<usize>> {
     let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
@@ -361,7 +336,6 @@ fn framed_len(raw: &[u8]) -> Option<Option<usize>> {
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    // 1xx / 204 / 304 carry no body.
     if matches!(status, 100..=199 | 204 | 304) {
         return Some(Some(body_start));
     }
@@ -382,8 +356,6 @@ fn framed_len(raw: &[u8]) -> Option<Option<usize>> {
     Some(chunked_end(raw, body_start))
 }
 
-/// End offset of a complete chunked body that starts at `start`
-/// (after the 0-size chunk and the optional trailers), if it is all there.
 fn chunked_end(raw: &[u8], start: usize) -> Option<usize> {
     let mut cursor = start;
     loop {
@@ -393,7 +365,6 @@ fn chunked_end(raw: &[u8], start: usize) -> Option<usize> {
         let size = usize::from_str_radix(token.split(';').next().unwrap_or("").trim(), 16).ok()?;
         cursor += line_len + 2;
         if size == 0 {
-            // Trailers (usually none), then the empty line.
             loop {
                 let rest = raw.get(cursor..)?;
                 let line_len = rest.windows(2).position(|w| w == b"\r\n")?;
@@ -410,8 +381,6 @@ fn chunked_end(raw: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// The response may be followed by another request on the same connection:
-/// exact framing and no `Connection: close` from the server.
 fn reusable_after(raw: &[u8]) -> bool {
     let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
@@ -488,7 +457,6 @@ pub(crate) fn dechunk(body: &str) -> String {
     out
 }
 
-/// TLS session that has finished the handshake but has not sent the HTTP body yet.
 pub struct ReadySession {
     tls: tokio_boring::SslStream<FragmentingStream<TcpStream>>,
     pub address: SocketAddr,
@@ -497,9 +465,6 @@ pub struct ReadySession {
 }
 
 
-/// Connect to `address` with Android VPN socket protection applied BEFORE
-/// connect (mirrors `masque_h2::connect_tcp` / `dns.rs`). On Windows this is
-/// `TcpStream::connect` plus a no-op protect, so behaviour stays identical.
 async fn connect_protected(address: SocketAddr) -> Result<TcpStream> {
     #[cfg(target_os = "android")]
     {
@@ -557,11 +522,12 @@ async fn connect_protected(address: SocketAddr) -> Result<TcpStream> {
     }
     #[cfg(not(target_os = "android"))]
     {
+        #[cfg(windows)]
+        use crate::underlay::TcpStream;
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
             .await
             .map_err(|_| AetherError::Api(format!("connect to {address} timed out")))?
             .map_err(|e| AetherError::Api(format!("connect to {address}: {e}")))?;
-        // No-op on Windows; on other non-Android unix protects after connect.
         let _ = crate::platform::protect_socket(&tcp);
         tcp.set_nodelay(true).ok();
         Ok(tcp)
@@ -590,8 +556,6 @@ async fn handshake_with(
         let tcp = connect_protected(address).await?;
 
         let mut config = fingerprint.configure()?;
-        // The edge certificate is for whichever name ECH puts in the clear.
-        // PattNG does not verify it; a mismatch here is not a failed registration.
         config.set_verify_hostname(false);
         config.set_verify(boring::ssl::SslVerifyMode::NONE);
         if let Some(list) = offered.as_deref() {
@@ -624,9 +588,6 @@ async fn handshake_with(
                 return Ok(tls);
             }
             Ok(Err(error)) => {
-                // BoringSSL returns a 5-byte poison list unless this was an
-                // authenticated ECH reject. Offering that list fails the retry
-                // and hides the real handshake error.
                 let message = error.to_string();
                 let retry = if !retried && message.contains("ECH_REJECTED") {
                     error
@@ -688,10 +649,6 @@ async fn write_and_read(
             wire.len()
         ));
     }
-    // Stop as soon as the response is complete (Content-Length reached, or the
-    // chunked terminator seen), like the C# probe. Waiting for EOF instead hangs
-    // the full timeout when a middlebox drops or delays the server's FIN after
-    // the body already arrived. `AETHER_OOB_READ=eof` restores the old wait.
     let read_eof = std::env::var("AETHER_OOB_READ")
         .map(|v| v.trim().eq_ignore_ascii_case("eof"))
         .unwrap_or(false);
@@ -799,16 +756,12 @@ async fn write_and_read(
             Ok(Err(_)) => "io_err",
             Err(_) => "timeout",
         };
-        // wrote_ok: if we timed out with 0 response bytes and never logged
-        // "HTTP write flushed", the write/flush hung before the server replied.
         note_key(&format!(
             "t={wall} HTTP exchange outcome {address}: kind={kind} resp_bytes={} elapsed_ms={}",
             buffer.len(),
             exchange_started.elapsed().as_millis()
         ));
     }
-    // A timeout or a late read error after a complete response still counts:
-    // the API already answered.
     let collected = match outcome {
         Ok(Ok(())) => buffer,
         _ if response_complete(&buffer) => buffer,
@@ -861,22 +814,14 @@ async fn exchange(
     write_and_read(tls, request, address, fingerprint, route).await
 }
 
-/// TLS stream type of the built-in sessions (OOB keep-alive reuse).
 pub type SessionTls = tokio_boring::SslStream<FragmentingStream<TcpStream>>;
 
 impl ReadySession {
-    /// The TLS stream and its variant, for a request/response loop on one
-    /// connection (`exchange_keep_alive`).
     pub fn into_parts(self) -> (SessionTls, SocketAddr, Fingerprint, &'static str) {
         (self.tls, self.address, self.fingerprint, self.route)
     }
 }
 
-/// One HTTP/1.1 request on an open TLS connection that stays open:
-/// `Connection: keep-alive`, the response is read exactly by Content-Length
-/// or chunked framing (never to EOF), so the next request can be written on
-/// the same stream. Returns the response and whether the connection may be
-/// used again. No overall timeout here; the caller bounds it.
 pub async fn exchange_keep_alive(
     tls: &mut SessionTls,
     request: &ApiRequest,
@@ -965,9 +910,6 @@ pub async fn send_on_session(session: ReadySession, request: &ApiRequest) -> Res
     .await
 }
 
-/// One HTTP/1.1 request with `Connection: close` (exact Content-Length read).
-/// Used on Android OOB key-fetch so each API call uses a fresh TLS connection
-/// (per-connection packet-cap theory: keep-alive reuse can return 0 bytes).
 pub async fn exchange_close(
     tls: SessionTls,
     request: &ApiRequest,
@@ -985,7 +927,6 @@ async fn load_ech_config() -> Option<Vec<u8>> {
     }
 }
 
-/// Open a TLS session with ECH on the first edge that finishes the handshake.
 pub async fn open_ech_session(host: &str, addresses: &[SocketAddr]) -> Result<ReadySession> {
     let ech = load_ech_config().await;
     open_ech_with(host, addresses, ech.as_deref(), "ech", "ECH").await
@@ -1020,9 +961,6 @@ async fn open_ech_with(
     Err(failure.unwrap_or_else(|| AetherError::Api(format!("{tag} handshake failed on every edge"))))
 }
 
-/// True when the auto race adds the ECH-DoH lane: the app supplied a list in
-/// AETHER_API_ECH or asked for the lane with AETHER_API_DOH=1. Callers that set
-/// neither (Android today) race exactly as before.
 pub fn doh_lane_enabled() -> bool {
     crate::dns::supplied_api_ech().is_some()
         || matches!(
@@ -1035,9 +973,6 @@ pub fn doh_lane_enabled() -> bool {
         )
 }
 
-/// ECHConfigList for the `doh` key route: the one the app supplied in
-/// AETHER_API_ECH, else a parallel DoH-by-IP / Shecan / UDP bootstrap capped
-/// at 3 s, else the built-in list.
 pub async fn resolve_doh_ech() -> (Vec<u8>, String) {
     if let Some(list) = crate::dns::supplied_api_ech() {
         return (list, "AETHER_API_ECH (app prefetch)".to_string());
@@ -1057,7 +992,6 @@ pub async fn resolve_doh_ech() -> (Vec<u8>, String) {
     }
 }
 
-/// Open an ECH session with the ECHConfigList from `resolve_doh_ech`.
 pub async fn open_doh_session(
     host: &str,
     addresses: &[SocketAddr],
@@ -1071,7 +1005,6 @@ pub async fn open_doh_session(
     open_ech_with(host, addresses, Some(ech), "doh", "ECH-DoH").await
 }
 
-/// Open a TLS session with a split ClientHello (no ECH).
 pub async fn open_fragment_session(host: &str, addresses: &[SocketAddr]) -> Result<ReadySession> {
     let mut failure: Option<AetherError> = None;
     for address in addresses.iter().take(3) {
@@ -1096,9 +1029,13 @@ pub async fn open_fragment_session(host: &str, addresses: &[SocketAddr]) -> Resu
         .unwrap_or_else(|| AetherError::Api("split-hello handshake failed on every edge".into())))
 }
 
-/// Open a plain TLS session to the API hostname on the current network (normal DNS).
 pub async fn open_external_session(host: &str) -> Result<ReadySession> {
     note_key(&format!("resolving {host} on the current network"));
+    #[cfg(windows)]
+    let mut addrs = crate::underlay::lookup(host, 443)
+        .await
+        .map_err(|e| AetherError::Api(format!("dns lookup for {host}: {e}")))?;
+    #[cfg(not(windows))]
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
         .await
         .map_err(|e| AetherError::Api(format!("dns lookup for {host}: {e}")))?
@@ -1106,7 +1043,6 @@ pub async fn open_external_session(host: &str) -> Result<ReadySession> {
     if addrs.is_empty() {
         return Err(AetherError::Api(format!("dns lookup for {host} returned no addresses")));
     }
-    // Prefer IPv4 first; many Iranian SIMs still break AAAA paths for the API.
     addrs.sort_by_key(|addr| match addr.ip() {
         IpAddr::V4(_) => 0u8,
         IpAddr::V6(_) => 1u8,
@@ -1135,7 +1071,6 @@ pub async fn open_external_session(host: &str) -> Result<ReadySession> {
     }))
 }
 
-/// TLS hello for the relay. AETHER_RELAY_HELLO = modern | chrome | split.
 fn relay_fingerprint() -> Fingerprint {
     match std::env::var("AETHER_RELAY_HELLO")
         .unwrap_or_default()
@@ -1149,13 +1084,6 @@ fn relay_fingerprint() -> Fingerprint {
     }
 }
 
-/// Open a TLS session to the WARP registration relay (a Cloudflare Worker).
-///
-/// Normal TLS with the relay host as SNI, plain TLS 1.3 hello by default (the
-/// Chrome-like hello finished the handshake on MCI but its data then stalled),
-/// no ECH, pinned to addresses the caller resolved itself (DoH-by-IP / Shecan /
-/// system race).
-/// Same handshake-only contract as the other lanes: nothing is sent yet.
 pub async fn open_relay_session(host: &str, addresses: &[SocketAddr]) -> Result<ReadySession> {
     let fingerprint = relay_fingerprint();
     let mut failure: Option<AetherError> = None;
@@ -1183,9 +1111,6 @@ pub async fn open_relay_session(host: &str, addresses: &[SocketAddr]) -> Result<
     Err(failure.unwrap_or_else(|| AetherError::Api(format!("relay {host}: no address to try"))))
 }
 
-/// Open a TLS session to the API host itself (real SNI, plain TLS 1.3 hello)
-/// whose ClientHello leaves with an OOB desync `method` (`crate::oob`).
-/// Same handshake-only contract as the other lanes: nothing is sent yet.
 pub async fn open_oob_session_at(
     host: &str,
     address: SocketAddr,
@@ -1214,12 +1139,10 @@ pub async fn open_oob_session_at(
     }
 }
 
-/// Probe clean key edges (TCP accept). Shared by ECH and split-hello.
 pub async fn probe_key_edges() -> Vec<SocketAddr> {
     reachable_key_edges().await
 }
 
-/// ECH-only key request (manual setting). Still probes clean edges first.
 pub async fn fetch_ech(request: &ApiRequest) -> Result<ApiResponse> {
     let addresses = reachable_key_edges().await;
     if addresses.is_empty() {
@@ -1231,8 +1154,6 @@ pub async fn fetch_ech(request: &ApiRequest) -> Result<ApiResponse> {
     send_on_session(session, request).await
 }
 
-/// ECH-DoH key request (manual `doh` setting): ECH with the app-supplied or
-/// parallel-bootstrapped ECHConfigList instead of the fixed UDP lookup.
 pub async fn fetch_doh(request: &ApiRequest) -> Result<ApiResponse> {
     let ((ech, source), addresses) = tokio::join!(resolve_doh_ech(), reachable_key_edges());
     if addresses.is_empty() {
@@ -1244,7 +1165,6 @@ pub async fn fetch_doh(request: &ApiRequest) -> Result<ApiResponse> {
     send_on_session(session, request).await
 }
 
-/// Split-ClientHello-only key request (manual setting).
 pub async fn fetch_fragment(request: &ApiRequest) -> Result<ApiResponse> {
     let addresses = reachable_key_edges().await;
     if addresses.is_empty() {
@@ -1256,7 +1176,6 @@ pub async fn fetch_fragment(request: &ApiRequest) -> Result<ApiResponse> {
     send_on_session(session, request).await
 }
 
-/// Back-compat name used by older call sites; ECH only.
 pub async fn fetch(request: &ApiRequest) -> Result<ApiResponse> {
     fetch_ech(request).await
 }

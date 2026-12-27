@@ -8,7 +8,6 @@ package com.uacspoofer.mobile.engine.direct
 
 internal enum class DirectCheck { PASSIVE, RECEIVING, LIGHT, FULL }
 
-/** All timestamps are monotonic. Only foreign outbound application bytes count. */
 internal class DirectHealth {
     private var network: String? = null
     private var previous: Pair<Long, Long>? = null
@@ -31,7 +30,6 @@ internal class DirectHealth {
             network = key
             return DirectCheck.FULL
         }
-        // The baseline is sampled after every active probe, so its bytes do not count.
         if (verified && traffic != null && old != null && traffic.second - old.second >= 1024) {
             failed = false
             checkedAt = now

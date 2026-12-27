@@ -12,6 +12,9 @@ const char* aether_last_result();
 int aether_start_json_with_tun(const char* json, int tun_fd);
 int aether_start_json(const char* json);
 int aether_stop();
+int aether_next_auto_route() __attribute__((weak));
+void aether_confirm_auto_route() __attribute__((weak));
+void aether_set_idle(int idle) __attribute__((weak));
 int aether_cancel_prepare();
 int aether_is_running();
 int aether_is_ready();
@@ -163,6 +166,21 @@ Java_com_uacspoofer_mobile_engine_pow_AetherNative_nativeStartProxy(JNIEnv* env,
 extern "C" JNIEXPORT jint JNICALL
 Java_com_uacspoofer_mobile_engine_pow_AetherNative_nativeStop(JNIEnv*, jobject) {
     return aether_stop();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_uacspoofer_mobile_engine_pow_AetherNative_nativeNextAutoRoute(JNIEnv*, jobject) {
+    return aether_next_auto_route && aether_next_auto_route() != 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_uacspoofer_mobile_engine_pow_AetherNative_nativeConfirmAutoRoute(JNIEnv*, jobject) {
+    if (aether_confirm_auto_route) aether_confirm_auto_route();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_uacspoofer_mobile_engine_pow_AetherNative_nativeSetIdle(JNIEnv*, jobject, jboolean idle) {
+    if (aether_set_idle) aether_set_idle(idle ? 1 : 0);
 }
 
 extern "C" JNIEXPORT jint JNICALL

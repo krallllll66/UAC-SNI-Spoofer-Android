@@ -4,6 +4,7 @@ import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.platform.TorPlatform
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -73,7 +74,7 @@ internal object TorControlClient {
             )
             return false
         }
-        closeBuiltCircuits(controlPort, controlSocket)
+        closeBuiltCircuits(controlPort, controlSocket, "ExitNodes change")
         if (!signalNewNym(controlPort, controlSocket)) {
             Thread.sleep(11_000)
             if (!signalNewNym(controlPort, controlSocket)) {
@@ -83,11 +84,13 @@ internal object TorControlClient {
         return true
     }
 
-    private fun closeBuiltCircuits(controlPort: Int, controlSocket: File?) {
+    fun closeBuiltCircuits(controlPort: Int, controlSocket: File?, reason: String, firstHops: Set<String>? = null) {
         val status = getInfo(controlPort, controlSocket, "circuit-status").orEmpty()
-        val ids = parseBuiltCircuitIds(status)
+        val ids = if (firstHops == null) parseBuiltCircuitIds(status) else {
+            builtCircuits(status).filterValues { it in firstHops }.keys.toList()
+        }
         if (ids.isEmpty()) return
-        AppLogRepository.info(LogSource.TOR, "Closing ${ids.size} built Tor circuit(s) after ExitNodes change")
+        AppLogRepository.info(LogSource.TOR, "Closing ${ids.size} built Tor circuit(s) after $reason")
         session(
             controlPort = controlPort,
             controlSocket = controlSocket,
@@ -126,7 +129,6 @@ internal object TorControlClient {
     private fun getConf(controlPort: Int, controlSocket: File?, keyword: String): String? =
         controlQuery(controlPort, controlSocket, "GETCONF $keyword")
 
-    /** Replace the bridge set in the running Tor (no restart). */
     fun setBridges(controlPort: Int, controlSocket: File?, bridgeLines: List<String>): Boolean {
         if (bridgeLines.isEmpty() || bridgeLines.any { it.contains('"') || it.contains('\n') }) return false
         val command = buildString {
@@ -152,7 +154,6 @@ internal object TorControlClient {
         } == true
     }
 
-    /** Generic SETCONF (e.g. `MiddleNodes=$A,$B` or `MiddleNodes=` to clear). */
     fun setConf(controlPort: Int, controlSocket: File?, assignment: String): Boolean =
         session(controlPort, controlSocket, connectTimeoutMs = 1_000, soTimeoutMs = 6_000) { writer, reader ->
             if (!authenticate(writer, reader)) return@session false
@@ -163,7 +164,6 @@ internal object TorControlClient {
             !isControlError(body)
         } == true
 
-    /** Large GETINFO (ns/all) with a longer read timeout. */
     fun bigInfo(controlPort: Int, controlSocket: File?, keyword: String): String? =
         session(controlPort, controlSocket, connectTimeoutMs = 1_500, soTimeoutMs = 20_000) { writer, reader ->
             if (!authenticate(writer, reader)) return@session null
@@ -183,25 +183,39 @@ internal object TorControlClient {
     fun info(controlPort: Int, controlSocket: File?, keyword: String): String? =
         getInfo(controlPort, controlSocket, keyword)
 
-    /** Fingerprints of guards Tor reports `up` (entry-guards), upper-case, in order. */
     internal fun parseUpGuardFingerprints(body: String): List<String> =
         FINGERPRINT_STATUS.findAll(body)
             .filter { it.groupValues[2].equals("up", ignoreCase = true) }
             .map { it.groupValues[1].uppercase() }
             .toList()
 
-    /** First-hop fingerprints of BUILT circuits from circuit-status. */
-    internal fun parseFirstHops(body: String): List<String> =
+    internal fun parseFirstHops(body: String): List<String> = builtCircuits(body).values.distinct()
+
+    private fun builtCircuits(body: String): Map<String, String> =
         body.lineSequence().mapNotNull { raw ->
             val parts = raw.trim().removePrefix("250+circuit-status=").removePrefix("250-circuit-status=")
                 .trim().split(Regex("\\s+"))
             if (parts.size >= 3 && parts[1].equals("BUILT", ignoreCase = true)) {
                 parts[2].substringBefore(',').removePrefix("$").substringBefore('~').substringBefore('=')
-                    .uppercase().takeIf { it.length == 40 }
+                    .uppercase().takeIf { it.length == 40 }?.let { parts[0] to it }
             } else {
                 null
             }
-        }.distinct().toList()
+        }.toMap()
+
+    internal fun parseFetching(body: String): Boolean? =
+        if ("stream-status=" !in body) null else STREAM_ON_CIRCUIT.containsMatchIn(body)
+
+    private val STREAM_ON_CIRCUIT = Regex("""(?m)(?:^|=)\d+ [A-Z]+ [1-9]\d* """)
+
+    internal fun parseBusyHops(streams: String, circuits: String): Set<String> {
+        val hops = builtCircuits(circuits)
+        return streams.lineSequence().mapNotNull { raw ->
+            val parts = raw.trim().removePrefix("250+stream-status=").removePrefix("250-stream-status=")
+                .trim().split(Regex("\\s+"))
+            if (parts.size >= 4 && parts[0].all(Char::isDigit)) hops[parts[2]] else null
+        }.toSet()
+    }
 
     private val FINGERPRINT_STATUS = Regex("""\$([0-9A-Fa-f]{40})\S*\s+(\w+)""")
 
@@ -241,6 +255,11 @@ internal object TorControlClient {
         }
         return ids.toList()
     }
+
+    private val TRAFFIC_READ = Regex("""traffic/read=(\d+)""")
+
+    internal fun parseTrafficRead(body: String): Long? =
+        TRAFFIC_READ.find(body)?.groupValues?.get(1)?.toLongOrNull()
 
     internal fun parseBootstrapProgress(body: String): Int? =
         PROGRESS.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()
@@ -323,13 +342,10 @@ internal object TorControlClient {
         }.getOrNull()
     }
 
-    /** Set per Tor start; matches the HashedControlPassword in torrc. Empty = no auth. */
     @Volatile var controlPassword: String = ""
 
     private fun authenticate(output: OutputStream, reader: BufferedReader): Boolean {
-        val password = controlPassword
-        val command = if (password.isEmpty()) "AUTHENTICATE\r\n" else "AUTHENTICATE \"$password\"\r\n"
-        output.write(command.toByteArray())
+        output.write(TorPlatform.authenticateCommand(controlPassword).toByteArray())
         output.flush()
         return ok(reader)
     }
@@ -371,6 +387,18 @@ internal class TorControlWatch(
         TorControlClient.parseBootstrapProgress(
             TorControlClient.readUntilComplete(reader).orEmpty(),
         )
+    }.getOrNull()
+
+    fun trafficRead(): Long? = runCatching {
+        writer.write("GETINFO traffic/read\r\n".toByteArray())
+        writer.flush()
+        TorControlClient.parseTrafficRead(TorControlClient.readUntilComplete(reader).orEmpty())
+    }.getOrNull()
+
+    fun isFetching(): Boolean? = runCatching {
+        writer.write("GETINFO stream-status\r\n".toByteArray())
+        writer.flush()
+        TorControlClient.parseFetching(TorControlClient.readUntilComplete(reader).orEmpty())
     }.getOrNull()
 
     override fun close() {

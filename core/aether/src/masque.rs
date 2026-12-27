@@ -144,7 +144,6 @@ pub struct CapsuleParser {
     failed: bool,
 }
 
-// Includes both varints; reject the length before allocating or narrowing on armv7.
 const MAX_CAPSULE_BUF: usize = 256 * 1024;
 
 impl CapsuleParser {

@@ -171,7 +171,7 @@ internal fun DirectDomainRow(
     val shape = RoundedCornerShape(12.dp)
     val color by animateColorAsState(
         if (selected) accent.copy(alpha = 0.13f) else UacColors.SettingsSurface,
-        animationSpec = tween(150), label = "domain-row-selection",
+        animationSpec = UacMotion.quick(), label = "domain-row-selection",
     )
     val interaction = if (selecting) {
         Modifier.toggleable(value = selected, role = Role.Checkbox, onValueChange = { onSelect() })

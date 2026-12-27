@@ -1,13 +1,14 @@
 package com.uacspoofer.mobile.vpn
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import androidx.core.content.ContextCompat
 import com.uacspoofer.mobile.core.ConnectionStateStore
-import com.uacspoofer.mobile.core.VpnController
 import com.uacspoofer.mobile.logging.AppLogRepository
 import com.uacspoofer.mobile.logging.LogSource
 import com.uacspoofer.mobile.settings.AdvancedSettingsStore
@@ -22,6 +23,8 @@ enum class AutoConnectOrigin {
 }
 
 object AutoConnectCoordinator {
+    const val EXTRA_UNATTENDED = "unattended"
+
     @Volatile private var watching = false
     @Volatile private var appContext: Context? = null
 
@@ -72,7 +75,10 @@ object AutoConnectCoordinator {
         if (!ConnectionStateStore.tryBeginConnect()) return false
         AppLogRepository.info(LogSource.SERVICE, "Auto-connect starting origin=${origin.name.lowercase()}")
         return runCatching {
-            VpnController.start(app)
+            val intent = Intent(app, UacVpnService::class.java)
+                .setAction(UacVpnService.ACTION_CONNECT)
+                .putExtra(EXTRA_UNATTENDED, true)
+            ContextCompat.startForegroundService(app, intent)
             true
         }.getOrElse {
             ConnectionStateStore.markError()

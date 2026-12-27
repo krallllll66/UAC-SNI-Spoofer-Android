@@ -5,19 +5,22 @@
 // Additional terms: core/direct/NOTICE.md (repository root; AGPL-3.0 sections 7(b), 7(c)).
 // Pre-existing and third-party authorship, rights, and licenses are preserved.
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::aethernoize::{self, AetherNoizeConfig};
 use crate::error::{AetherError, Result};
-use rand::Rng;
+use rand::{Rng, RngCore};
 
 pub(crate) const DIRECT_CORE: bool = cfg!(all(feature = "direct-support", not(feature = "pow")));
 pub static DIRECT_IDLE: AtomicBool = AtomicBool::new(false);
@@ -27,6 +30,11 @@ const MAX_PACKET: usize = 65536;
 const VERIFY_RETRY_DELAYS: [Duration; 2] = [
     Duration::from_millis(750),
     Duration::from_millis(2_000),
+];
+const FRESH_FLOW_AT: [Duration; 3] = [
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_500),
+    Duration::from_millis(5_000),
 ];
 
 const WG_MSG_TYPE_MIN: u8 = 1;
@@ -81,6 +89,77 @@ fn strip_client_id(pkt: &mut [u8]) {
     pkt[1..4].copy_from_slice(&[0u8; 3]);
 }
 
+const HELLO_LEN: usize = 148;
+const HELLO_ANSWER_LEN: usize = 92;
+const COOKIE_LEN: usize = 64;
+const SESSION_MARK: u8 = 0xC0;
+
+struct Wire {
+    client_id: [u8; 3],
+    tag: Option<AtomicU32>,
+}
+
+impl Wire {
+    fn new(client_id: [u8; 3], profile: &AetherNoizeConfig) -> Arc<Self> {
+        Arc::new(Self { client_id, tag: profile.session_form.then(|| AtomicU32::new(0)) })
+    }
+
+    fn seal(&self, packet: &[u8]) -> Vec<u8> {
+        let mut packet = packet.to_vec();
+        let Some(tag) = &self.tag else {
+            inject_client_id(&mut packet, &self.client_id);
+            return packet;
+        };
+        if packet.len() < 32 || !(WG_MSG_TYPE_MIN..=WG_MSG_TYPE_MAX).contains(&packet[0]) {
+            return packet;
+        }
+        let hello = packet[0] == 1 && packet.len() == HELLO_LEN;
+        packet[0] |= SESSION_MARK;
+        packet[7] = packet[4];
+        packet[1..5].copy_from_slice(&tag.load(Ordering::Relaxed).to_be_bytes());
+        if hello {
+            let mut rng = rand::thread_rng();
+            if packet[132..].iter().all(|byte| *byte == 0) {
+                rng.fill_bytes(&mut packet[132..]);
+            }
+            packet.resize(HELLO_LEN + rng.gen_range(22..=142), 0);
+            rng.fill_bytes(&mut packet[HELLO_LEN..]);
+        }
+        packet
+    }
+
+    fn begins_session(&self, packet: &[u8]) -> bool {
+        self.tag.is_some() && packet.first() == Some(&(SESSION_MARK | 2))
+    }
+
+    fn open<'a>(&self, tunn: &mut Tunn, packet: &mut [u8], out: &'a mut [u8]) -> TunnResult<'a> {
+        let Some(tag) = &self.tag else {
+            strip_client_id(packet);
+            return tunn.decapsulate(None, packet, out);
+        };
+        let kind = packet.first().map_or(0, |first| first ^ SESSION_MARK);
+        if packet.len() < 32 || !(WG_MSG_TYPE_MIN..=WG_MSG_TYPE_MAX).contains(&kind) {
+            return TunnResult::Err(WireGuardError::InvalidPacket);
+        }
+        let given = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+        packet[0] = kind;
+        packet[4] = packet[7];
+        packet[1..4].fill(0);
+        packet[7] = 0;
+        let length = match kind {
+            1 => HELLO_LEN,
+            2 => HELLO_ANSWER_LEN,
+            3 => COOKIE_LEN,
+            _ => packet.len(),
+        };
+        let result = tunn.decapsulate(None, &packet[..length.min(packet.len())], out);
+        if kind == 2 && !matches!(result, TunnResult::Err(_)) {
+            tag.store(given, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
 #[derive(Clone)]
 pub struct WgConfig {
     pub local_private_key: [u8; 32],
@@ -101,7 +180,7 @@ pub struct WgTunnel {
     inbound_tx: mpsc::Sender<Vec<u8>>,
     pub obf_sent: Arc<Mutex<bool>>,
     pub aethernoize: Arc<AetherNoizeConfig>,
-    pub client_id: [u8; 3],
+    wire: Arc<Wire>,
     pub local_ipv4: Ipv4Addr,
 }
 
@@ -110,20 +189,359 @@ pub struct EstablishedSession {
     tunn: Arc<Mutex<Box<Tunn>>>,
     sock: Arc<UdpSocket>,
     peer: SocketAddr,
-    client_id: [u8; 3],
+    wire: Arc<Wire>,
+}
+
+async fn open_port(peer: SocketAddr) -> Result<UdpSocket> {
+    let sock = UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+    crate::platform::protect_socket(&sock)?;
+    #[cfg(windows)]
+    crate::underlay::bind(&sock, peer.ip())?;
+    sock.connect(peer).await?;
+    Ok(sock)
+}
+
+struct Path(StdMutex<PathState>);
+
+struct PathState {
+    sock: Arc<UdpSocket>,
+    last_valid: Instant,
+    asked: Option<Instant>,
+    searching: bool,
+    greetings: VecDeque<[u8; 4]>,
+}
+
+impl Path {
+    fn new(sock: Arc<UdpSocket>) -> Arc<Self> {
+        let state =
+            PathState { sock, last_valid: Instant::now(), asked: None, searching: false, greetings: VecDeque::new() };
+        Arc::new(Self(StdMutex::new(state)))
+    }
+
+    fn sock(&self) -> Arc<UdpSocket> {
+        self.0.lock().unwrap().sock.clone()
+    }
+
+    fn sock_to_ask(&self) -> Arc<UdpSocket> {
+        let mut state = self.0.lock().unwrap();
+        state.asked.get_or_insert_with(Instant::now);
+        state.sock.clone()
+    }
+
+    fn answered(&self, sock: &Arc<UdpSocket>) {
+        let (silent, new_port) = {
+            let mut state = self.0.lock().unwrap();
+            let silent = state.last_valid.elapsed();
+            state.last_valid = Instant::now();
+            state.asked = None;
+            if !std::mem::take(&mut state.searching) {
+                return;
+            }
+            let new_port = !Arc::ptr_eq(&state.sock, sock);
+            if new_port {
+                state.sock = sock.clone();
+            }
+            (silent, new_port)
+        };
+        if new_port {
+            PORT_MOVES.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::ffi::record_log(rescue_line(silent, new_port));
+    }
+
+    fn greets(&self, hello: &[u8]) {
+        let mut state = self.0.lock().unwrap();
+        if state.greetings.len() > NEW_PORTS {
+            state.greetings.pop_front();
+        }
+        state.greetings.push_back(hello[4..8].try_into().expect("four bytes"));
+    }
+
+    fn takes_session(&self, answer: &[u8]) -> bool {
+        let state = self.0.lock().unwrap();
+        state.searching || !state.greetings.iter().any(|index| answer.get(8..12) == Some(&index[..]))
+    }
+
+    fn idle(&self) -> Duration {
+        self.0.lock().unwrap().last_valid.elapsed()
+    }
+}
+
+static PORT_MOVES: AtomicU64 = AtomicU64::new(0);
+
+pub fn port_moves() -> u64 {
+    PORT_MOVES.load(Ordering::Relaxed)
+}
+
+fn rescue_line(silent: Duration, new_port: bool) -> String {
+    let port = if new_port { "goes on from a new port" } else { "the same port answers again" };
+    format!("WireGuard C6 kept alive: {:.1} s of silence, {port}", silent.as_secs_f32())
+}
+
+struct Questions {
+    local: Ipv4Addr,
+    state: StdMutex<QuestionState>,
+}
+
+struct QuestionState {
+    asked: usize,
+    open: VecDeque<(Vec<u8>, Instant)>,
+    answer_time: Duration,
+}
+
+impl QuestionState {
+    fn learn(&mut self, took: Duration) {
+        let took = took.min(Questions::MOST_PATIENCE / Questions::PATIENCE);
+        self.answer_time = took.max((self.answer_time + took) / 2);
+    }
+}
+
+impl Questions {
+    const OPEN: usize = 32;
+    const PATIENCE: u32 = 2;
+    const MOST_PATIENCE: Duration = Duration::from_millis(1_600);
+
+    fn new(local: Ipv4Addr) -> Arc<Self> {
+        let state = QuestionState { asked: 0, open: VecDeque::new(), answer_time: Duration::ZERO };
+        Arc::new(Self { local, state: StdMutex::new(state) })
+    }
+
+    fn next(&self) -> Vec<u8> {
+        let mut state = self.state.lock().unwrap();
+        state.asked = state.asked.wrapping_add(1);
+        let question = match state.asked % 4 {
+            1 => build_ping(self.local, Ipv4Addr::new(1, 1, 1, 1)),
+            2 => build_dns_probe_to(self.local, Ipv4Addr::new(9, 9, 9, 9)),
+            3 => build_dns_probe_to(self.local, Ipv4Addr::new(1, 1, 1, 1)),
+            _ => build_ping(self.local, Ipv4Addr::new(8, 8, 8, 8)),
+        };
+        if state.open.len() == Self::OPEN {
+            state.open.pop_front();
+        }
+        state.open.push_back((question.clone(), Instant::now()));
+        question
+    }
+
+    fn answered_by(&self, packet: &[u8]) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let answers = |question: &[u8]| matches_dns_probe(packet, question) || matches_ping(packet, question);
+        let Some(at) = state.open.iter().position(|(question, _)| answers(question)) else { return false };
+        let (_, asked) = state.open.remove(at).expect("it was just found");
+        state.learn(asked.elapsed());
+        true
+    }
+
+    fn patience(&self) -> Duration {
+        (self.state.lock().unwrap().answer_time * Self::PATIENCE).min(Self::MOST_PATIENCE)
+    }
+}
+
+struct Receiver {
+    tunn: Arc<Mutex<Box<Tunn>>>,
+    wire: Arc<Wire>,
+    path: Arc<Path>,
+    questions: Arc<Questions>,
+    inbound_tx: mpsc::Sender<Vec<u8>>,
+    received: Arc<AtomicU64>,
+}
+
+impl Receiver {
+    async fn run(&self, sock: Arc<UdpSocket>) {
+        let mut buf = vec![0u8; MAX_PACKET];
+        let mut tmp = vec![0u8; MAX_PACKET];
+        let mut transient_errors = 0u32;
+        loop {
+            match sock.recv(&mut buf).await {
+                Ok(n) => {
+                    transient_errors = 0;
+                    let mut tunn = self.tunn.lock().await;
+                    if self.wire.begins_session(&buf[..n]) && !self.path.takes_session(&buf[..n]) {
+                        continue;
+                    }
+                    let opened = self.wire.open(&mut tunn, &mut buf[..n], &mut tmp);
+                    if !matches!(opened, TunnResult::Err(_)) {
+                        self.received.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match opened {
+                        TunnResult::Done => {
+                            self.path.answered(&sock);
+                        }
+                        TunnResult::Err(e) => {
+                            log::trace!("decapsulate error: {e:?}");
+                        }
+                        TunnResult::WriteToNetwork(pkt) => {
+                            self.path.answered(&sock);
+                            let pkt_vec = self.wire.seal(pkt);
+                            drop(tunn);
+                            let _ = sock.send(&pkt_vec).await;
+                        }
+                        TunnResult::WriteToTunnelV4(pkt, _)
+                        | TunnResult::WriteToTunnelV6(pkt, _) => {
+                            self.path.answered(&sock);
+                            if self.questions.answered_by(pkt) {
+                                continue;
+                            }
+                            let pkt_vec = pkt.to_vec();
+                            drop(tunn);
+                            let _ = self.inbound_tx.send(pkt_vec).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if is_transient_socket_error(&e) {
+                        transient_errors += 1;
+                        if transient_errors > MAX_TRANSIENT_RECV_ERRORS {
+                            log::error!(
+                                "recv error: {e}; giving up after {transient_errors} consecutive transient failures"
+                            );
+                            break;
+                        }
+                        log::debug!(
+                            "transient recv error: {e}; keeping the tunnel and retrying"
+                        );
+                        tokio::time::sleep(TRANSIENT_RECV_BACKOFF).await;
+                        continue;
+                    }
+                    log::error!("recv error: {e}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+const ASK_AFTER: Duration = Duration::from_millis(750);
+const ASK_AGAIN_AFTER: Duration = Duration::from_millis(450);
+const NEW_PORT_AFTER: Duration = Duration::from_millis(1_250);
+const HELLO_AFTER: Duration = Duration::from_millis(700);
+const NEXT_PORT_AFTER: Duration = Duration::from_millis(550);
+const NEW_PORTS: usize = 6;
+const SLOW_PACE: u32 = 4;
+
+struct Keeper {
+    receiver: Arc<Receiver>,
+    peer: SocketAddr,
+    profile: Arc<AetherNoizeConfig>,
+    silence: Option<Instant>,
+    turn: Option<Instant>,
+    asked: Instant,
+    opened: usize,
+    greeted: bool,
+    hello: bool,
+    newest_first: bool,
+    ticked: Instant,
+    ports: Vec<(Arc<UdpSocket>, TaskGuard)>,
+}
+
+impl Keeper {
+    const GAP: Duration = Duration::from_secs(2);
+
+    fn new(receiver: Arc<Receiver>, peer: SocketAddr, profile: Arc<AetherNoizeConfig>) -> Self {
+        Self {
+            receiver, peer, profile, silence: None, turn: None, asked: Instant::now(), opened: 0, greeted: false,
+            hello: false, newest_first: false, ticked: Instant::now(), ports: Vec::new(),
+        }
+    }
+
+    async fn tick(&mut self, buffer: &mut [u8]) {
+        let silence = self.receiver.path.0.lock().unwrap().asked;
+        if silence != self.silence {
+            (self.silence, self.turn, self.opened, self.hello) = (silence, None, 0, false);
+        }
+        if std::mem::replace(&mut self.ticked, Instant::now()).elapsed() > Self::GAP {
+            self.turn = None;
+        }
+        let Some(since) = silence else { return };
+        let Some(turn) = self.turn else {
+            if since.elapsed() >= ASK_AFTER {
+                self.turn = Some(Instant::now());
+                self.ask(buffer).await;
+            }
+            return;
+        };
+        let pace = if self.opened < NEW_PORTS { 1 } else { SLOW_PACE };
+        let greets = self.opened > 0 && !self.greeted;
+        let wait = if greets { HELLO_AFTER } else if self.opened > 0 { NEXT_PORT_AFTER } else { NEW_PORT_AFTER };
+        let patience = if self.hello { Duration::ZERO } else { self.receiver.questions.patience() };
+        if turn.elapsed() < (wait * pace).max(patience) {
+            if self.asked.elapsed() >= ASK_AGAIN_AFTER * pace {
+                self.ask(buffer).await;
+            }
+            return;
+        }
+        self.turn = Some(Instant::now());
+        if !greets {
+            match open_port(self.peer).await {
+                Ok(sock) => self.search_on(Arc::new(sock)).await,
+                Err(e) => log::debug!("[wg] no new port: {e}"),
+            }
+        }
+        self.ask(buffer).await;
+        let lost = self.opened > 0 && !self.greeted && self.receiver.tunn.lock().await.stats().0.is_none();
+        if greets || lost {
+            (self.greeted, self.hello) = (true, true);
+            self.greet(buffer).await;
+        }
+    }
+
+    fn newest(&self) -> Option<Arc<UdpSocket>> {
+        self.ports.last().filter(|_| self.opened > 0).map(|(sock, _)| sock.clone())
+    }
+
+    async fn ask(&mut self, buffer: &mut [u8]) {
+        self.asked = Instant::now();
+        self.newest_first = !self.newest_first;
+        let Receiver { tunn, wire, path, questions, .. } = &*self.receiver;
+        for number in 0..4 {
+            let newest = (number < 2) == self.newest_first;
+            let mut tunn = tunn.lock().await;
+            let Some(sock) = (if newest { self.newest() } else { Some(path.sock()) }) else { continue };
+            if let Err(e) = send_dataplane_probe(&sock, &mut tunn, wire, &questions.next(), buffer).await {
+                log::trace!("[wg] question not sent: {e}");
+            }
+        }
+    }
+
+    async fn search_on(&mut self, sock: Arc<UdpSocket>) {
+        aethernoize::apply_obfuscation(&sock, self.peer, &self.profile).await;
+        let present = {
+            let mut state = self.receiver.path.0.lock().unwrap();
+            if state.asked != self.silence {
+                return;
+            }
+            state.searching = true;
+            state.sock.clone()
+        };
+        self.opened += 1;
+        self.greeted = false;
+        log::debug!("[wg] {} is silent; trying a new port ({}/{NEW_PORTS})", self.peer, self.opened);
+        let (receiver, listening) = (self.receiver.clone(), sock.clone());
+        let task = tokio::spawn(async move { receiver.run(listening).await });
+        if self.ports.len() == NEW_PORTS {
+            let old = self.ports.iter().position(|(port, _)| !Arc::ptr_eq(port, &present)).unwrap_or(0);
+            self.ports.remove(old);
+        }
+        self.ports.push((sock, TaskGuard(vec![task.abort_handle()])));
+    }
+
+    async fn greet(&self, buffer: &mut [u8]) {
+        let Some(sock) = self.newest() else { return };
+        let mut tunn = self.receiver.tunn.lock().await;
+        if !self.receiver.path.0.lock().unwrap().searching {
+            return;
+        }
+        if let TunnResult::WriteToNetwork(hello) = tunn.format_handshake_initiation(buffer, true) {
+            self.receiver.path.greets(hello);
+            let mut hello = self.receiver.wire.seal(hello);
+            hello[1..5].fill(0);
+            let _ = sock.send(&hello).await;
+        }
+    }
 }
 
 impl WgTunnel {
     pub async fn new(cfg: WgConfig, inbound_tx: mpsc::Sender<Vec<u8>>) -> Result<Self> {
-        let bind_addr = if cfg.peer_endpoint.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-
-        let sock = UdpSocket::bind(bind_addr).await?;
-        crate::platform::protect_socket(&sock)?;
-        sock.connect(cfg.peer_endpoint).await?;
+        let sock = open_port(cfg.peer_endpoint).await?;
 
         let local_secret = StaticSecret::from(cfg.local_private_key);
         let peer_public = PublicKey::from(cfg.peer_public_key);
@@ -146,7 +564,7 @@ impl WgTunnel {
             inbound_tx,
             obf_sent: Arc::new(Mutex::new(false)),
             aethernoize: cfg.aethernoize.clone(),
-            client_id: cfg.client_id,
+            wire: Wire::new(cfg.client_id, &cfg.aethernoize),
             local_ipv4: cfg.local_ipv4,
         })
     }
@@ -164,96 +582,49 @@ impl WgTunnel {
             inbound_tx,
             obf_sent: Arc::new(Mutex::new(true)),
             aethernoize,
-            client_id: session.client_id,
+            wire: session.wire,
             local_ipv4,
         }
     }
 
     pub async fn run(self, mut outbound_rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
-        let sock_r = self.sock.clone();
-        let sock_w = self.sock.clone();
-        let sock_t = self.sock.clone();
-        let sock_h = self.sock.clone();
-        let tunn_r = self.tunn.clone();
+        let sock = self.sock.clone();
+        let path = Path::new(self.sock.clone());
+        let path_w = path.clone();
+        let path_t = path.clone();
+        let path_h = path.clone();
         let tunn_w = self.tunn.clone();
         let tunn_t = self.tunn.clone();
         let tunn_h = self.tunn.clone();
-        let inbound_tx = self.inbound_tx.clone();
         let obf_sent = self.obf_sent.clone();
         let post_hs_junk_sent = Arc::new(AtomicBool::new(false));
         let aethernoize = self.aethernoize.clone();
         let aethernoize_t = self.aethernoize.clone();
-        let client_id = self.client_id;
-        let client_id_h = self.client_id;
+        let wire_w = self.wire.clone();
+        let wire_t = self.wire.clone();
+        let wire_h = self.wire.clone();
         let peer = self.peer;
         let local_ipv4 = self.local_ipv4;
 
-        let last_valid_rx: Arc<StdMutex<Instant>> = Arc::new(StdMutex::new(Instant::now()));
-        let last_valid_rx_r = last_valid_rx.clone();
-        let last_valid_rx_h = last_valid_rx.clone();
+        let started = Instant::now();
+        let received = Arc::new(AtomicU64::new(0));
+        let received_h = received.clone();
+        let questions = Questions::new(local_ipv4);
+        let receiver = Arc::new(Receiver {
+            tunn: self.tunn.clone(), wire: self.wire.clone(), path, questions: questions.clone(),
+            inbound_tx: self.inbound_tx.clone(), received,
+        });
+        let mut keeper =
+            self.wire.tag.is_some().then(|| Keeper::new(receiver.clone(), peer, self.aethernoize.clone()));
 
         let recv_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_PACKET];
-            let mut tmp = vec![0u8; MAX_PACKET];
-            let mut transient_errors = 0u32;
-            loop {
-                match sock_r.recv(&mut buf).await {
-                    Ok(n) => {
-                        transient_errors = 0;
-                        strip_client_id(&mut buf[..n]);
-                        let mut tunn = tunn_r.lock().await;
-                        match tunn.decapsulate(None, &buf[..n], &mut tmp) {
-                            TunnResult::Done => {
-                                *last_valid_rx_r.lock().unwrap() = Instant::now();
-                            }
-                            TunnResult::Err(e) => {
-                                log::trace!("decapsulate error: {e:?}");
-                            }
-                            TunnResult::WriteToNetwork(pkt) => {
-                                *last_valid_rx_r.lock().unwrap() = Instant::now();
-                                let mut pkt_vec = pkt.to_vec();
-                                inject_client_id(&mut pkt_vec, &client_id);
-                                drop(tunn);
-                                let _ = sock_r.send(&pkt_vec).await;
-                            }
-                            TunnResult::WriteToTunnelV4(pkt, _)
-                            | TunnResult::WriteToTunnelV6(pkt, _) => {
-                                *last_valid_rx_r.lock().unwrap() = Instant::now();
-                                let pkt_vec = pkt.to_vec();
-                                drop(tunn);
-                                let _ = inbound_tx.send(pkt_vec).await;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if is_transient_socket_error(&e) {
-                            transient_errors += 1;
-                            if transient_errors > MAX_TRANSIENT_RECV_ERRORS {
-                                log::error!(
-                                    "recv error: {e}; giving up after {transient_errors} consecutive transient failures"
-                                );
-                                break;
-                            }
-                            log::debug!(
-                                "transient recv error: {e}; keeping the tunnel and retrying"
-                            );
-                            tokio::time::sleep(TRANSIENT_RECV_BACKOFF).await;
-                            continue;
-                        }
-                        log::error!("recv error: {e}");
-                        break;
-                    }
-                }
+            receiver.run(sock.clone()).await;
+            if !Arc::ptr_eq(&receiver.path.sock(), &sock) {
+                std::future::pending::<()>().await;
             }
         });
 
         let send_task = tokio::spawn(async move {
-            // Hoisted out of the loop deliberately. This used to be allocated
-            // per packet: a 64 KiB zeroed allocation for every single outbound
-            // datagram, which at any real throughput is thousands of 64 KiB
-            // allocations per second and the largest avoidable CPU cost in the
-            // data path. `encapsulate` overwrites what it uses and returns a
-            // subslice, so reusing one buffer is equivalent.
             let mut out_buf = vec![0u8; MAX_PACKET];
             while let Some(ip_packet) = outbound_rx.recv().await {
                 let mut tunn = tunn_w.lock().await;
@@ -264,13 +635,13 @@ impl WgTunnel {
                         log::trace!("encapsulate error: {e:?}");
                     }
                     TunnResult::WriteToNetwork(pkt) => {
-                        let mut pkt_vec = pkt.to_vec();
-                        inject_client_id(&mut pkt_vec, &client_id);
+                        let pkt_vec = wire_w.seal(pkt);
                         drop(tunn);
+                        let sock_w = path_w.sock_to_ask();
 
                         {
                             let mut sent = obf_sent.lock().await;
-                            if !*sent && aethernoize.is_enabled() {
+                            if !*sent {
                                 *sent = true;
                                 drop(sent);
                                 aethernoize::apply_obfuscation(&sock_w, peer, &aethernoize).await;
@@ -301,18 +672,17 @@ impl WgTunnel {
 
         let timer_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(TIMER_TICK);
-            // One buffer for the task's whole life, not one per tick. The tick is
-            // 250ms and almost every tick has nothing to send, so this was 14,400
-            // pointless 64 KiB allocations an hour for a tunnel just sitting there
-            // — pure battery cost with no work behind it.
             let mut tmp = vec![0u8; MAX_PACKET];
             loop {
                 interval.tick().await;
+                if let Some(keeper) = &mut keeper {
+                    keeper.tick(&mut tmp).await;
+                }
                 let mut tunn = tunn_t.lock().await;
                 if let TunnResult::WriteToNetwork(pkt) = tunn.update_timers(&mut tmp) {
-                    let mut pkt_vec = pkt.to_vec();
-                    inject_client_id(&mut pkt_vec, &client_id);
+                    let pkt_vec = wire_t.seal(pkt);
                     drop(tunn);
+                    let sock_t = path_t.sock();
 
                     if aethernoize_t.is_enabled() {
                         let sock_j = sock_t.clone();
@@ -331,18 +701,15 @@ impl WgTunnel {
         let stale_timeout = wg_stale_timeout();
         let health_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(WG_HEALTHCHECK_INTERVAL);
-            if DIRECT_CORE {
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            }
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut awake = Awake::new(Instant::now());
             let mut outstanding = None;
             let mut last_tick = Instant::now();
-            let probe = build_dataplane_probe(local_ipv4);
             let mut out_buf = vec![0u8; MAX_PACKET];
             loop {
                 interval.tick().await;
 
-                let idle = last_valid_rx_h.lock().unwrap().elapsed();
-                // A long suspension is not evidence that the peer failed. Require an unanswered probe.
+                let idle = path_h.idle();
                 let expired = if DIRECT_CORE {
                     let now = Instant::now();
                     if now.duration_since(last_tick) > WG_HEALTHCHECK_INTERVAL * 2 {
@@ -357,21 +724,24 @@ impl WgTunnel {
                     let failed = outstanding.is_some_and(|sent| now.duration_since(sent) >= stale_timeout);
                     outstanding.get_or_insert(now);
                     failed
-                } else { idle >= stale_timeout };
+                } else { awake.tick(Instant::now()) >= stale_timeout && idle >= stale_timeout };
                 if expired {
                     log::warn!(
                         "[wg] no valid data from peer {} in {:?}; tunnel considered dead",
                         peer,
                         idle
                     );
-                    return Err::<(), AetherError>(AetherError::Other(
-                        "wireguard tunnel stale: no valid data from peer".into(),
-                    ));
+                    return Err::<(), AetherError>(AetherError::Other(format!(
+                        "tunnel stale: no valid data from peer {peer} for {} s; it lived {} s and received {} packets",
+                        idle.as_secs(),
+                        started.elapsed().as_secs(),
+                        received_h.load(Ordering::Relaxed),
+                    )));
                 }
 
                 let mut tunn = tunn_h.lock().await;
                 if let Err(e) =
-                    send_dataplane_probe(&sock_h, &mut tunn, &client_id_h, &probe, &mut out_buf)
+                    send_dataplane_probe(&path_h.sock_to_ask(), &mut tunn, &wire_h, &questions.next(), &mut out_buf)
                         .await
                 {
                     log::trace!("[wg] health probe send failed: {e}");
@@ -388,15 +758,15 @@ impl WgTunnel {
 
         let result = tokio::select! {
             _ = recv_task => {
-                log::info!("wireguard recv task ended");
+                log::info!("tunnel receive task ended");
                 Ok(())
             }
             _ = send_task => {
-                log::info!("wireguard send task ended");
+                log::info!("tunnel send task ended");
                 Ok(())
             }
             _ = timer_task => {
-                log::info!("wireguard timer task ended");
+                log::info!("tunnel timer task ended");
                 Ok(())
             }
             r = health_task => {
@@ -413,6 +783,25 @@ impl WgTunnel {
 }
 
 const WG_HEALTHCHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+struct Awake {
+    since: Instant,
+    last: Instant,
+}
+
+impl Awake {
+    fn new(now: Instant) -> Self {
+        Self { since: now, last: now }
+    }
+
+    fn tick(&mut self, now: Instant) -> Duration {
+        if now.duration_since(self.last) > WG_HEALTHCHECK_INTERVAL * 2 {
+            self.since = now;
+        }
+        self.last = now;
+        now.duration_since(self.since)
+    }
+}
 
 fn wg_stale_timeout() -> Duration {
     let secs = std::env::var("AETHER_WG_STALE_SECS")
@@ -457,6 +846,10 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 }
 
 fn build_dataplane_probe(src: Ipv4Addr) -> Vec<u8> {
+    build_dns_probe_to(src, Ipv4Addr::new(9, 9, 9, 9))
+}
+
+fn build_dns_probe_to(src: Ipv4Addr, resolver: Ipv4Addr) -> Vec<u8> {
     let dns = build_dns_query();
     let udp_len = 8 + dns.len();
     let total_len = 20 + udp_len;
@@ -471,7 +864,7 @@ fn build_dataplane_probe(src: Ipv4Addr) -> Vec<u8> {
     pkt.push(17);
     pkt.extend_from_slice(&[0x00, 0x00]);
     pkt.extend_from_slice(&src.octets());
-    pkt.extend_from_slice(&Ipv4Addr::new(8, 8, 8, 8).octets());
+    pkt.extend_from_slice(&resolver.octets());
     let csum = ipv4_checksum(&pkt[0..20]);
     pkt[10..12].copy_from_slice(&csum.to_be_bytes());
     let sport: u16 = rand::thread_rng().gen_range(20000..60000);
@@ -486,15 +879,13 @@ fn build_dataplane_probe(src: Ipv4Addr) -> Vec<u8> {
 async fn send_dataplane_probe(
     sock: &UdpSocket,
     tunn: &mut Tunn,
-    client_id: &[u8; 3],
+    wire: &Wire,
     probe: &[u8],
     out_buf: &mut [u8],
 ) -> Result<()> {
     match tunn.encapsulate(probe, out_buf) {
         TunnResult::WriteToNetwork(pkt) => {
-            let mut v = pkt.to_vec();
-            inject_client_id(&mut v, client_id);
-            sock.send(&v).await?;
+            sock.send(&wire.seal(pkt)).await?;
         }
         TunnResult::Err(e) => {
             return Err(AetherError::Other(format!("dataplane encap: {e:?}")));
@@ -504,36 +895,20 @@ async fn send_dataplane_probe(
     Ok(())
 }
 
+const PROBE_RESOLVERS: [Ipv4Addr; 4] = [
+    Ipv4Addr::new(9, 9, 9, 9),
+    Ipv4Addr::new(208, 67, 222, 222),
+    Ipv4Addr::new(94, 140, 14, 14),
+    Ipv4Addr::new(8, 8, 8, 8),
+];
+
 const DATAPLANE_REQUIRED_SUCCESSES: u32 = 2;
 const DATAPLANE_PROBE_GAP: Duration = Duration::from_millis(600);
 
-/// Inner packet sizes tried during validation, largest first.
-///
-/// The small DNS probe proves *a* path exists. It does not prove the path can
-/// carry a full-size packet, and on Hamrah-e-Aval those are different facts: a
-/// ~70-byte probe round-trips while a 1200-byte one is dropped silently. So
-/// validation passed, the core reported connected, and every real TLS flow died
-/// — a TLS ClientHello is near the top of this ladder, not the bottom.
-///
-/// The largest size that round-trips becomes the inner MTU hint, which the TUN
-/// bridge uses to clamp TCP MSS. That is what turns "detected as broken" into
-/// "works anyway": an endpoint that only carries 800-byte packets is still a
-/// usable tunnel once we stop trying to push 1280-byte ones through it.
 const PROBE_LADDER: &[usize] = &[1200, 1000, 800, 576];
 
-/// Per-size budget during the ladder walk. Two sends fit in this window.
-///
-/// Sized so the whole ladder plus the small-probe stage fits inside
-/// `wg_tunnel_validate_timeout()`; otherwise the deadline would cut the walk
-/// short and every endpoint would end up on the floor clamp regardless of what
-/// it can really carry.
 const LADDER_STEP_BUDGET: Duration = Duration::from_millis(1_200);
 
-/// Inner MTU proven to cross the live tunnel, published for the TUN bridge.
-///
-/// Written once per successful validation, read by [crate::tun::bridge] to size
-/// its MSS clamp. Conservative default so a path we never measured still gets a
-/// clamp rather than none.
 pub static INNER_MTU_HINT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1200);
 
@@ -561,20 +936,23 @@ fn icmp_checksum(body: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// A full-size ICMP echo to 8.8.8.8, padded to `total_len` bytes of IPv4 packet.
-///
-/// ICMP rather than another DNS query: an echo reply comes back the same size
-/// it went out, so one round-trip tests a full-size packet in *both*
-/// directions. A padded DNS query only tests the outbound leg.
 fn build_large_probe(src: Ipv4Addr, total_len: usize) -> Vec<u8> {
+    let sequence = if DIRECT_CORE { total_len.max(60) as u16 } else { 1 };
+    build_echo(src, Ipv4Addr::new(8, 8, 8, 8), LARGE_PROBE_ID, sequence, total_len)
+}
+
+fn build_ping(src: Ipv4Addr, target: Ipv4Addr) -> Vec<u8> {
+    build_echo(src, target, rand::random(), rand::random(), 84)
+}
+
+fn build_echo(src: Ipv4Addr, target: Ipv4Addr, id: u16, sequence: u16, total_len: usize) -> Vec<u8> {
     let total_len = total_len.max(60);
     let payload_len = total_len - 20 - 8;
     let mut icmp = Vec::with_capacity(8 + payload_len);
     icmp.push(8); // echo request
     icmp.push(0);
     icmp.extend_from_slice(&[0x00, 0x00]); // checksum placeholder
-    icmp.extend_from_slice(&LARGE_PROBE_ID.to_be_bytes());
-    let sequence = if DIRECT_CORE { total_len as u16 } else { 1 };
+    icmp.extend_from_slice(&id.to_be_bytes());
     icmp.extend_from_slice(&sequence.to_be_bytes());
     // Deterministic filler: a fixed pattern keeps the packet incompressible
     // enough to be realistic without making the probe itself random.
@@ -597,7 +975,7 @@ fn build_large_probe(src: Ipv4Addr, total_len: usize) -> Vec<u8> {
     pkt.push(1); // ICMP
     pkt.extend_from_slice(&[0x00, 0x00]);
     pkt.extend_from_slice(&src.octets());
-    pkt.extend_from_slice(&Ipv4Addr::new(8, 8, 8, 8).octets());
+    pkt.extend_from_slice(&target.octets());
     let csum = ipv4_checksum(&pkt[0..20]);
     pkt[10..12].copy_from_slice(&csum.to_be_bytes());
     pkt.extend_from_slice(&icmp);
@@ -621,14 +999,20 @@ fn is_large_probe_reply(pkt: &[u8]) -> bool {
     icmp[0] == 0 && u16::from_be_bytes([icmp[4], icmp[5]]) == LARGE_PROBE_ID
 }
 
-// The handshake can release unrelated authenticated packets before the probe completes.
 fn matches_dns_probe(pkt: &[u8], query: &[u8]) -> bool {
-    if pkt.len() < 20 || pkt[0] >> 4 != 4 || pkt[9] != 17 { return false; }
+    if pkt.len() < 20 || pkt[0] >> 4 != 4 || pkt[9] != 17 || query[9] != 17 { return false; }
     let udp = usize::from(pkt[0] & 15) * 4;
     udp >= 20 && pkt.len() >= udp + 20
         && pkt[12..16] == query[16..20] && pkt[16..20] == query[12..16]
         && pkt[udp..udp + 2] == query[22..24] && pkt[udp + 2..udp + 4] == query[20..22]
         && pkt[udp + 8..udp + 10] == query[28..30] && pkt[udp + 10] & 0x80 != 0
+}
+
+fn matches_ping(pkt: &[u8], question: &[u8]) -> bool {
+    if pkt.len() < 28 || pkt[0] >> 4 != 4 || pkt[9] != 1 || question[9] != 1 { return false; }
+    let icmp = usize::from(pkt[0] & 15) * 4;
+    icmp >= 20 && pkt.len() >= icmp + 8 && pkt[icmp] == 0
+        && pkt[12..16] == question[16..20] && pkt[16..20] == question[12..16] && pkt[icmp + 4..icmp + 8] == question[24..28]
 }
 
 fn matches_size_probe(pkt: &[u8], size: usize, local: Ipv4Addr) -> bool {
@@ -641,31 +1025,23 @@ fn matches_size_probe(pkt: &[u8], size: usize, local: Ipv4Addr) -> bool {
         && u16::from_be_bytes([pkt[offset + 6], pkt[offset + 7]]) as usize == size
 }
 
-/// Proves the tunnel can carry traffic, and measures how big a packet it takes.
-///
-/// Stage 1 (small): a DNS query to 8.8.8.8, [DATAPLANE_REQUIRED_SUCCESSES]
-/// round-trips. Proves the crypto and the path work at all.
-///
-/// Stage 2 (ladder): ICMP echoes down [PROBE_LADDER], largest first, until one
-/// comes back. This is the stage that catches the Hamrah-e-Aval failure, where
-/// stage 1 passes and a full-size packet does not: the carrier lets the small
-/// UDP flow through and drops big encapsulated ones, so a handshake plus a small
-/// probe looked like a working tunnel while Telegram and every site stayed dark.
-///
-/// Rather than rejecting such an endpoint, the largest size that *did* cross is
-/// published as [inner_mtu_hint] and the tunnel is kept. The bridge then clamps
-/// MSS to it, so TCP never offers more than the path proved it can take. Only an
-/// endpoint where even the smallest rung fails is rejected — at that point
-/// nothing useful can cross and another endpoint is the right answer.
 async fn verify_dataplane(
     sock: &UdpSocket,
     tunn: &mut Tunn,
-    client_id: &[u8; 3],
+    wire: &Wire,
     local_ipv4: Ipv4Addr,
     start: Instant,
     deadline: Instant,
+    rotate_resolvers: bool,
 ) -> Result<(Duration, Option<usize>)> {
-    let small_probe = build_dataplane_probe(local_ipv4);
+    // Resolver rotation adapted from Aether ae36140e.
+    let mut resolvers = PROBE_RESOLVERS.into_iter().cycle();
+    let mut new_probe = || if rotate_resolvers {
+        build_dns_probe_to(local_ipv4, resolvers.next().unwrap())
+    } else {
+        build_dataplane_probe(local_ipv4)
+    };
+    let mut small_probe = new_probe();
     let mut out_buf = vec![0u8; MAX_PACKET];
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let mut tmp_buf = vec![0u8; MAX_PACKET];
@@ -677,19 +1053,24 @@ async fn verify_dataplane(
     let mut large_probe: Vec<u8> = Vec::new();
     let mut rung_deadline = deadline;
     let mut last_probe_at = Instant::now();
-    send_dataplane_probe(sock, tunn, client_id, &small_probe, &mut out_buf).await?;
+    let small_deadline = if DIRECT_CORE || rotate_resolvers {
+        deadline.min(last_probe_at + Duration::from_secs(3))
+    } else {
+        deadline
+    };
+    send_dataplane_probe(sock, tunn, wire, &small_probe, &mut out_buf).await?;
     let mut resend_at = last_probe_at + Duration::from_millis(700);
 
     loop {
         let now = Instant::now();
+        if (DIRECT_CORE || rotate_resolvers) && rung.is_none() && now >= small_deadline {
+            log::debug!("[wg] DNS probe did not answer; checking the session with HTTPS");
+            return Ok((start.elapsed(), None));
+        }
         if now >= deadline {
             if rung.is_some() {
-                // Small packets crossed; no rung of the ladder did inside the
-                // budget. Keep the tunnel on the most conservative clamp we have
-                // rather than throwing away a path that demonstrably passes
-                // packets — the app's own verification still has the final say.
                 let floor = *PROBE_LADDER.last().unwrap_or(&576);
-                if DIRECT_CORE {
+                if DIRECT_CORE || rotate_resolvers {
                     return Ok((start.elapsed(), None));
                 }
                 INNER_MTU_HINT.store(floor, Ordering::Relaxed);
@@ -716,13 +1097,12 @@ async fn verify_dataplane(
                 large_probe = build_large_probe(local_ipv4, size);
                 rung_deadline = now + LADDER_STEP_BUDGET;
                 let _ =
-                    send_dataplane_probe(sock, tunn, client_id, &large_probe, &mut out_buf).await;
+                    send_dataplane_probe(sock, tunn, wire, &large_probe, &mut out_buf).await;
                 last_probe_at = now;
                 resend_at = now + Duration::from_millis(700);
                 continue;
             }
-            if DIRECT_CORE {
-                // ICMP can be filtered independently of TCP. No size was verified.
+            if DIRECT_CORE || rotate_resolvers {
                 return Ok((start.elapsed(), None));
             }
             // Ladder exhausted: fall through to the shared deadline arm above,
@@ -731,12 +1111,16 @@ async fn verify_dataplane(
         }
 
         if now >= resend_at {
+            if rung.is_none() && rotate_resolvers {
+                small_probe = new_probe();
+            }
             let probe: &[u8] = if rung.is_some() { &large_probe } else { &small_probe };
-            let _ = send_dataplane_probe(sock, tunn, client_id, probe, &mut out_buf).await;
+            let _ = send_dataplane_probe(sock, tunn, wire, probe, &mut out_buf).await;
             last_probe_at = now;
             resend_at = now + Duration::from_millis(700);
         }
-        let wait = deadline
+        let phase_deadline = if rung.is_some() { deadline } else { small_deadline };
+        let wait = phase_deadline
             .saturating_duration_since(now)
             .min(rung_deadline.saturating_duration_since(now))
             .min(resend_at.saturating_duration_since(now));
@@ -744,20 +1128,16 @@ async fn verify_dataplane(
         tokio::select! {
             r = sock.recv(&mut recv_buf) => {
                 let n = r?;
-                strip_client_id(&mut recv_buf[..n]);
-                match tunn.decapsulate(None, &recv_buf[..n], &mut tmp_buf) {
+                match wire.open(tunn, &mut recv_buf[..n], &mut tmp_buf) {
                     TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
                         if let Some(index) = rung {
-                            // Only the echo reply counts here. Anything else is
-                            // unrelated traffic and must not be mistaken for
-                            // proof that a full-size packet crossed.
-                            let valid = if DIRECT_CORE { matches_size_probe(pkt, PROBE_LADDER[index], local_ipv4) }
+                            let valid = if DIRECT_CORE || rotate_resolvers { matches_size_probe(pkt, PROBE_LADDER[index], local_ipv4) }
                                 else { is_large_probe_reply(pkt) };
                             if !valid {
                                 continue;
                             }
                             let size = PROBE_LADDER[index];
-                            if !DIRECT_CORE {
+                            if !DIRECT_CORE && !rotate_resolvers {
                                 INNER_MTU_HINT.store(size, Ordering::Relaxed);
                             }
                             let elapsed = start.elapsed();
@@ -776,7 +1156,7 @@ async fn verify_dataplane(
                             return Ok((elapsed, Some(size)));
                         }
 
-                        if DIRECT_CORE && !matches_dns_probe(pkt, &small_probe) { continue; }
+                        if (DIRECT_CORE || rotate_resolvers) && !matches_dns_probe(pkt, &small_probe) { continue; }
                         successes += 1;
                         log::debug!(
                             "[wg] dataplane round-trip {}/{} confirmed in {:?}",
@@ -790,20 +1170,21 @@ async fn verify_dataplane(
                             rung_deadline = next_at + LADDER_STEP_BUDGET;
                             log::debug!("[wg] small probes confirmed; testing {size} bytes");
                             let _ = send_dataplane_probe(
-                                sock, tunn, client_id, &large_probe, &mut out_buf,
+                                sock, tunn, wire, &large_probe, &mut out_buf,
                             ).await;
                         } else {
+                            if rotate_resolvers {
+                                small_probe = new_probe();
+                            }
                             let _ = send_dataplane_probe(
-                                sock, tunn, client_id, &small_probe, &mut out_buf,
+                                sock, tunn, wire, &small_probe, &mut out_buf,
                             ).await;
                         }
                         last_probe_at = next_at;
                         resend_at = next_at + Duration::from_millis(700);
                     }
                     TunnResult::WriteToNetwork(pkt) => {
-                        let mut v = pkt.to_vec();
-                        inject_client_id(&mut v, client_id);
-                        let _ = sock.send(&v).await;
+                        let _ = sock.send(&wire.seal(pkt)).await;
                     }
                     _ => {}
                 }
@@ -850,6 +1231,204 @@ pub async fn verify_endpoint_keep_session(
     timeout: Duration,
     keepalive: Option<u16>,
 ) -> Result<(Duration, EstablishedSession)> {
+    verify_endpoint_session(
+        peer, private_key, peer_public, client_id, local_ipv4,
+        aethernoize, data_check, timeout, keepalive, false, None,
+    ).await
+}
+
+pub async fn verify_endpoint_fresh_flows(
+    peer: SocketAddr,
+    private_key: [u8; 32],
+    peer_public: [u8; 32],
+    client_id: [u8; 3],
+    local_ipv4: Ipv4Addr,
+    aethernoize: &AetherNoizeConfig,
+    data_check: bool,
+    answer_within: Duration,
+    timeout: Duration,
+    keepalive: Option<u16>,
+) -> Result<(Duration, EstablishedSession)> {
+    let start = Instant::now();
+    let answered = AtomicBool::new(false);
+    let open_flow = || {
+        verify_endpoint_session(
+            peer, private_key, peer_public, client_id, local_ipv4,
+            aethernoize, data_check, timeout.saturating_sub(start.elapsed()), keepalive, false, Some(&answered),
+        )
+    };
+    let mut flows = FuturesUnordered::new();
+    flows.push(open_flow());
+    let mut openings = FRESH_FLOW_AT.into_iter().filter(|at| *at < answer_within);
+    let mut next = openings.next();
+    let mut failure = None;
+    loop {
+        let wait = next.unwrap_or(answer_within).saturating_sub(start.elapsed());
+        tokio::select! {
+            Some(result) = flows.next() => {
+                match result {
+                    Ok((_, session)) => return Ok((start.elapsed(), session)),
+                    Err(AetherError::SlowerFlow) => {}
+                    Err(error) => failure = Some(error),
+                }
+                if flows.is_empty() {
+                    return Err(failure.unwrap_or(AetherError::SlowerFlow));
+                }
+            }
+            _ = tokio::time::sleep(wait), if !answered.load(Ordering::Relaxed) => {
+                if answered.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if next.is_none() {
+                    return Err(AetherError::Other("verify timeout".into()));
+                }
+                log::info!("[*] no handshake with {peer} yet; trying a new source port as well");
+                flows.push(open_flow());
+                next = openings.next();
+            }
+        }
+    }
+}
+
+pub async fn session_answers(session: &EstablishedSession, local_ipv4: Ipv4Addr, limit: Duration) -> bool {
+    let mut tunn = session.tunn.lock().await;
+    let deadline = tokio::time::Instant::now() + limit;
+    let probe = build_dataplane_probe(local_ipv4);
+    let mut out_buf = vec![0u8; MAX_PACKET];
+    let mut recv_buf = vec![0u8; MAX_PACKET];
+    let mut tmp_buf = vec![0u8; MAX_PACKET];
+    while tokio::time::Instant::now() < deadline {
+        if send_dataplane_probe(&session.sock, &mut tunn, &session.wire, &probe, &mut out_buf).await.is_err() {
+            return false;
+        }
+        let resend_at = deadline.min(tokio::time::Instant::now() + Duration::from_millis(700));
+        while let Ok(received) = tokio::time::timeout_at(resend_at, session.sock.recv(&mut recv_buf)).await {
+            let Ok(n) = received else { return false };
+            match session.wire.open(&mut tunn, &mut recv_buf[..n], &mut tmp_buf) {
+                TunnResult::WriteToTunnelV4(packet, _) if matches_dns_probe(packet, &probe) => {
+                    let floor = *PROBE_LADDER.last().unwrap_or(&576);
+                    INNER_MTU_HINT.store(session.verified_ipv4_mtu.unwrap_or(floor), Ordering::Relaxed);
+                    return true;
+                }
+                TunnResult::WriteToNetwork(packet) => {
+                    let _ = session.sock.send(&session.wire.seal(packet)).await;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+const ENDURANCE_QUESTIONS: usize = 30;
+const ENDURANCE_GAP: Duration = Duration::from_millis(10);
+const ENDURANCE_LIMIT: Duration = Duration::from_secs(3);
+
+pub async fn session_endures(session: &EstablishedSession, local_ipv4: Ipv4Addr) -> bool {
+    use tokio::time::Instant;
+
+    let mut tunn = session.tunn.lock().await;
+    let mut resolvers = PROBE_RESOLVERS.into_iter().cycle();
+    let mut out_buf = vec![0u8; MAX_PACKET];
+    let mut recv_buf = vec![0u8; MAX_PACKET];
+    let mut tmp_buf = vec![0u8; MAX_PACKET];
+    let mut asked = 0usize;
+    let mut late: Vec<Vec<u8>> = Vec::new();
+    let mut next = Instant::now();
+    let mut deadline = None;
+    loop {
+        let now = Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return false;
+        }
+        if now >= next {
+            let probe = build_dns_probe_to(local_ipv4, resolvers.next().unwrap());
+            if let Err(e) = send_dataplane_probe(&session.sock, &mut tunn, &session.wire, &probe, &mut out_buf).await {
+                log::debug!("[wg] endurance question was not sent: {e}");
+            }
+            asked += 1;
+            next = now + if asked < ENDURANCE_QUESTIONS { ENDURANCE_GAP } else { Duration::from_millis(300) };
+            if asked > ENDURANCE_QUESTIONS {
+                deadline.get_or_insert(now + ENDURANCE_LIMIT);
+                late.push(probe);
+            }
+        }
+        let n = match tokio::time::timeout_at(next, session.sock.recv(&mut recv_buf)).await {
+            Err(_) => continue,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) if is_transient_socket_error(&e) => {
+                tokio::time::sleep(ENDURANCE_GAP).await;
+                continue;
+            }
+            Ok(Err(_)) => return false,
+        };
+        match session.wire.open(&mut tunn, &mut recv_buf[..n], &mut tmp_buf) {
+            TunnResult::WriteToTunnelV4(packet, _) if late.iter().any(|probe| matches_dns_probe(packet, probe)) => {
+                return true;
+            }
+            TunnResult::WriteToNetwork(packet) => {
+                let _ = session.sock.send(&session.wire.seal(packet)).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "direct-support")]
+pub async fn open_session_tunnel(
+    identity: &crate::account::Identity,
+    peer: SocketAddr,
+    mtu: usize,
+    limit: Duration,
+) -> std::result::Result<(crate::netstack::StackHandle, tokio::task::JoinHandle<Result<()>>), &'static str> {
+    let reason = |error: AetherError| error.short_reason();
+    let local_ipv4: Ipv4Addr = identity.ipv4.parse().map_err(|_| "closed")?;
+    let profile = AetherNoizeConfig::session();
+    let (_, session) = verify_endpoint_keep_session(
+        peer, identity.private_key_bytes().map_err(reason)?, identity.peer_public_key_bytes().map_err(reason)?,
+        identity.client_id, local_ipv4, &profile, true, limit, Some(20),
+    ).await.map_err(reason)?;
+    if !session_endures(&session, local_ipv4).await {
+        return Err("no_data");
+    }
+    let verified_mtu = session.verified_ipv4_mtu.or(Some(800));
+    let (outbound_tx, outbound_rx) = mpsc::channel(crate::sysprofile::channel_capacity());
+    let (inbound_tx, inbound_rx) = mpsc::channel(crate::sysprofile::channel_capacity());
+    let stack = crate::netstack::spawn_with_ipv4_mtu(
+        &identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx, verified_mtu,
+    ).map_err(reason)?;
+    let tunnel = WgTunnel::from_established(session, Arc::new(profile), inbound_tx, local_ipv4);
+    Ok((stack, tokio::spawn(tunnel.run(outbound_rx))))
+}
+
+#[cfg(feature = "pow")]
+pub(crate) async fn verify_forwarded_endpoint(
+    peer: SocketAddr,
+    identity: &crate::account::Identity,
+    local_ipv4: Ipv4Addr,
+    profile: &AetherNoizeConfig,
+    timeout: Duration,
+) -> Result<EstablishedSession> {
+    let (_, session) = verify_endpoint_session(
+        peer, identity.private_key_bytes()?, identity.peer_public_key_bytes()?,
+        identity.client_id, local_ipv4, profile, true, timeout, Some(25), true, None,
+    ).await?;
+    Ok(session)
+}
+
+async fn verify_endpoint_session(
+    peer: SocketAddr,
+    private_key: [u8; 32],
+    peer_public: [u8; 32],
+    client_id: [u8; 3],
+    local_ipv4: Ipv4Addr,
+    aethernoize: &AetherNoizeConfig,
+    data_check: bool,
+    timeout: Duration,
+    keepalive: Option<u16>,
+    rotate_resolvers: bool,
+    answered: Option<&AtomicBool>,
+) -> Result<(Duration, EstablishedSession)> {
     log::trace!(
         "[wg] verify {} obf={} data_check={}",
         peer,
@@ -857,21 +1436,13 @@ pub async fn verify_endpoint_keep_session(
         data_check
     );
 
-    let bind = if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock = UdpSocket::bind(bind).await?;
-    crate::platform::protect_socket(&sock)?;
-    sock.connect(peer).await?;
+    let sock = open_port(peer).await?;
 
     let start = Instant::now();
     let deadline = start + timeout;
 
-    if aethernoize.is_enabled() {
-        aethernoize::apply_obfuscation(&sock, peer, aethernoize).await;
-    }
+    aethernoize::apply_obfuscation(&sock, peer, aethernoize).await;
+    let wire = Wire::new(client_id, aethernoize);
 
     let local_secret = StaticSecret::from(private_key);
     let peer_pk = PublicKey::from(peer_public);
@@ -891,11 +1462,7 @@ pub async fn verify_endpoint_keep_session(
     let mut tmp_buf = vec![0u8; MAX_PACKET];
 
     let init_packet = match tunn.encapsulate(&[], &mut out_buf) {
-        TunnResult::WriteToNetwork(pkt) => {
-            let mut pkt_vec = pkt.to_vec();
-            inject_client_id(&mut pkt_vec, &client_id);
-            pkt_vec
-        }
+        TunnResult::WriteToNetwork(pkt) => wire.seal(pkt),
         other => {
             log::warn!("[wg] unexpected encap result: {:?}", other);
             return Err(AetherError::Other("handshake init failed".into()));
@@ -924,20 +1491,25 @@ pub async fn verify_endpoint_keep_session(
                 attempts += 1;
                 let n = r?;
                 log::trace!("[wg] recv {} bytes (attempt {})", n, attempts);
-                strip_client_id(&mut recv_buf[..n]);
 
-                match tunn.decapsulate(None, &recv_buf[..n], &mut tmp_buf) {
+                match wire.open(&mut tunn, &mut recv_buf[..n], &mut tmp_buf) {
                     TunnResult::Done => {
+                        if (DIRECT_CORE || rotate_resolvers) && tunn.stats().0.is_none() {
+                            continue;
+                        }
+                        if answered.is_some_and(|answered| answered.swap(true, Ordering::Relaxed)) {
+                            return Err(AetherError::SlowerFlow);
+                        }
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake done in {:?}", elapsed);
                         if data_check {
-                            let (dp_elapsed, verified_ipv4_mtu) = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
+                            let (dp_elapsed, verified_ipv4_mtu) = verify_dataplane(&sock, &mut tunn, &wire, local_ipv4, start, deadline, rotate_resolvers).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 verified_ipv4_mtu,
                                 tunn: Arc::new(Mutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
                                 peer,
-                                client_id,
+                                wire,
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
@@ -945,24 +1517,29 @@ pub async fn verify_endpoint_keep_session(
                             tunn: Arc::new(Mutex::new(Box::new(tunn))),
                             sock: Arc::new(sock),
                             peer,
-                            client_id,
+                            wire,
                         }));
                     }
                     TunnResult::WriteToNetwork(pkt) => {
-                        let mut pkt_vec = pkt.to_vec();
-                        inject_client_id(&mut pkt_vec, &client_id);
+                        if answered.is_some_and(|answered| answered.swap(true, Ordering::Relaxed)) {
+                            return Err(AetherError::SlowerFlow);
+                        }
+                        let pkt_vec = wire.seal(pkt);
                         log::trace!("[wg] sending response {} bytes", pkt_vec.len());
                         sock.send(&pkt_vec).await?;
+                        if (DIRECT_CORE || rotate_resolvers) && tunn.stats().0.is_none() {
+                            continue;
+                        }
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake success in {:?}", elapsed);
                         if data_check {
-                            let (dp_elapsed, verified_ipv4_mtu) = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
+                            let (dp_elapsed, verified_ipv4_mtu) = verify_dataplane(&sock, &mut tunn, &wire, local_ipv4, start, deadline, rotate_resolvers).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 verified_ipv4_mtu,
                                 tunn: Arc::new(Mutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
                                 peer,
-                                client_id,
+                                wire,
                             }));
                         }
                         return Ok((elapsed, EstablishedSession {
@@ -970,7 +1547,7 @@ pub async fn verify_endpoint_keep_session(
                             tunn: Arc::new(Mutex::new(Box::new(tunn))),
                             sock: Arc::new(sock),
                             peer,
-                            client_id,
+                            wire,
                         }));
                     }
                     TunnResult::Err(e) => {
@@ -982,6 +1559,9 @@ pub async fn verify_endpoint_keep_session(
                 }
             }
             _ = timer.tick() => {
+                if answered.is_some_and(|answered| answered.load(Ordering::Relaxed)) {
+                    return Err(AetherError::SlowerFlow);
+                }
                 if let Some(delay) = VERIFY_RETRY_DELAYS.get(retry_index) {
                     if start.elapsed() >= *delay {
                         retry_index += 1;
@@ -998,13 +1578,12 @@ pub async fn verify_endpoint_keep_session(
 
                 match tunn.update_timers(&mut out_buf) {
                     TunnResult::WriteToNetwork(pkt) => {
-                        let mut pkt_vec = pkt.to_vec();
-                        inject_client_id(&mut pkt_vec, &client_id);
+                        let pkt_vec = wire.seal(pkt);
                         log::trace!("[wg] timer generated {} byte handshake packet", pkt_vec.len());
                         sock.send(&pkt_vec).await?;
                     }
                     TunnResult::Err(e) => {
-                        return Err(AetherError::Other(format!("wireguard timer failed: {e:?}")));
+                        return Err(AetherError::Other(format!("handshake timer failed: {e:?}")));
                     }
                     _ => {}
                 }
@@ -1067,12 +1646,19 @@ pub fn wg_prefixes_v6() -> Vec<&'static str> {
     crate::prober::prioritize(WG_PREFIXES_V6, WG_ZT_PREFIXES_V6)
 }
 
+#[cfg(feature = "direct-support")]
+pub fn is_wireguard_gateway(ip: std::net::IpAddr) -> bool {
+    WG_PREFIXES_V4.iter().chain(WG_PREFIXES_V6)
+        .filter_map(|prefix| prefix.parse::<ipnet::IpNet>().ok())
+        .any(|prefix| prefix.contains(&ip))
+}
+
 pub fn wg_seeds_v4() -> Vec<&'static str> {
     crate::prober::prioritize(WG_SEEDS_V4, &["162.159.193.1"])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
 
@@ -1099,8 +1685,6 @@ mod tests {
         for &size in PROBE_LADDER {
             let pkt = build_large_probe(src, size);
             assert_eq!(pkt.len(), size, "probe for {size} came out {}", pkt.len());
-            // Total-length field must agree with the real length, or the peer
-            // drops it and the rung looks blocked when it is merely malformed.
             assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]) as usize, size);
             assert_eq!(pkt[9], 1, "must be ICMP");
             // Don't-fragment, so a too-big packet is dropped rather than split.
@@ -1296,5 +1880,669 @@ mod tests {
         assert_eq!(received.len(), 3);
         assert_eq!(received[0], received[1]);
         assert_eq!(received[1], received[2]);
+    }
+
+    const SERVER_TAG: [u8; 4] = [0x9a, 0x01, 0xfe, 0x33];
+
+    pub(crate) async fn warp_server(silent: usize, delay: Duration) -> (SocketAddr, [u8; 32]) {
+        warp_server_behind(silent, delay, false, usize::MAX).await
+    }
+
+    pub(crate) async fn warp_server_behind(
+        silent: usize, delay: Duration, session_form: bool, limit: usize,
+    ) -> (SocketAddr, [u8; 32]) {
+        warp_server_on(Line { silent, delay, session_form, ..Line::passing(move |_, packets| packets <= limit) }).await
+    }
+
+    struct Line {
+        silent: usize,
+        delay: Duration,
+        session_form: bool,
+        passes: Box<dyn Fn(usize, usize) -> bool + Send>,
+        one_session: bool,
+        stun: Arc<AtomicU64>,
+        unanswered: fn(&[u8]) -> bool,
+        later: Duration,
+        seen: Arc<Seen>,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        flows: AtomicU64,
+        later_hellos: AtomicU64,
+        inside: AtomicU64,
+        live: AtomicBool,
+    }
+
+    impl Line {
+        fn passing(passes: impl Fn(usize, usize) -> bool + Send + 'static) -> Self {
+            Self {
+                silent: 0, delay: Duration::ZERO, session_form: true, passes: Box::new(passes), one_session: false,
+                stun: Arc::default(), unanswered: |_| false, later: Duration::ZERO, seen: Arc::default(),
+            }
+        }
+    }
+
+    async fn warp_server_on(line: Line) -> (SocketAddr, [u8; 32]) {
+        let Line { silent, delay, session_form, passes, one_session, stun: all_stun, unanswered, later, seen } = line;
+        let secret = StaticSecret::from([5u8; 32]);
+        let public = PublicKey::from(&secret).to_bytes();
+        let client = PublicKey::from(&StaticSecret::from([7u8; 32]));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut flows: Vec<(SocketAddr, usize, usize)> = Vec::new();
+            let mut sessions: Vec<Tunn> = Vec::new();
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
+                let number = flows.iter().position(|flow| flow.0 == from).unwrap_or_else(|| {
+                    flows.push((from, 0, 0));
+                    seen.flows.fetch_add(1, Ordering::Relaxed);
+                    sessions.push(Tunn::new(secret.clone(), client, None, None, 1, None).unwrap());
+                    flows.len() - 1
+                });
+                let (_, packets, stun) = &mut flows[number];
+                let tunn = &mut sessions[if one_session { 0 } else { number }];
+                *packets += 1;
+                if !passes(number, *packets) {
+                    continue;
+                }
+                let mut n = n;
+                if session_form {
+                    if buf[..2] == [0, 1] && buf[4..8] == [0x21, 0x12, 0xa4, 0x42] {
+                        *stun += 1;
+                        all_stun.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let hello = buf[0] == 0xC1;
+                    if hello && number > 0 {
+                        seen.later_hellos.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let tag = if hello { [0; 4] } else { SERVER_TAG };
+                    if (hello && one_session && number > 0) || *stun < 2 || buf[0] & 0xF0 != 0xC0 || buf[1..5] != tag || (hello && n <= 148) {
+                        continue;
+                    }
+                    if hello {
+                        assert!(buf[132..148] != [0; 16], "an empty cookie field gives the hello away");
+                        n = 148;
+                    }
+                    buf[0] &= 0x0F;
+                    buf[1..4].fill(0);
+                    buf[4] = buf[7];
+                    buf[7] = 0;
+                } else {
+                    strip_client_id(&mut buf[..n]);
+                }
+                let mut reply = match tunn.decapsulate(None, &buf[..n], &mut out) {
+                    TunnResult::WriteToNetwork(reply) => reply.to_vec(),
+                    TunnResult::WriteToTunnelV4(packet, _) => {
+                        let mut packet = packet.to_vec();
+                        seen.inside.fetch_add(1, Ordering::Relaxed);
+                        if seen.live.load(Ordering::Relaxed) && unanswered(&packet) {
+                            continue;
+                        }
+                        packet[12..20].rotate_left(4);
+                        if packet[9] == 1 {
+                            packet[20] = 0;
+                        } else {
+                            packet[20..24].rotate_left(2);
+                            packet[30] |= 0x80;
+                        }
+                        match tunn.encapsulate(&packet, &mut out) {
+                            TunnResult::WriteToNetwork(reply) => reply.to_vec(),
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                strip_client_id(&mut reply);
+                *packets += 1;
+                if !passes(number, *packets) {
+                    continue;
+                }
+                if session_form {
+                    if reply[0] == 2 {
+                        reply.extend_from_slice(&[7; 40]);
+                        let _ = socket.send_to(&[0xCF; 48], from).await;
+                    }
+                    reply[7] = reply[4];
+                    reply[0] |= 0xC0;
+                    reply[1..5].copy_from_slice(&SERVER_TAG);
+                }
+                let socket = socket.clone();
+                let delay = if number > 0 { delay + later } else { delay };
+                if number >= silent {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = socket.send_to(&reply, from).await;
+                    });
+                }
+            }
+        });
+        (address, public)
+    }
+
+    async fn proven_session(peer: SocketAddr, public: [u8; 32], profile: &str) -> Result<EstablishedSession> {
+        verify_endpoint_keep_session(
+            peer, [7u8; 32], public, [1u8, 2, 3], "172.16.0.2".parse().unwrap(),
+            &aethernoize::from_profile(profile), true, Duration::from_secs(4), None,
+        )
+        .await
+        .map(|(_, session)| session)
+    }
+
+    #[tokio::test]
+    async fn the_session_form_connects_where_only_that_form_is_understood() {
+        let (peer, public) = warp_server_behind(0, Duration::ZERO, true, usize::MAX).await;
+        let session = proven_session(peer, public, aethernoize::SESSION_PROFILE).await.expect("a session");
+        assert_eq!(session.wire.tag.as_ref().unwrap().load(Ordering::Relaxed).to_be_bytes(), SERVER_TAG);
+        assert!(session_endures(&session, "172.16.0.2".parse().unwrap()).await);
+        assert!(proven_session(peer, public, "off").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_plain_form_still_connects_and_the_session_form_does_not_there() {
+        let (peer, public) = warp_server(0, Duration::from_millis(40)).await;
+        let session = proven_session(peer, public, "balanced").await.expect("a session");
+        assert!(session_endures(&session, "172.16.0.2".parse().unwrap()).await);
+        assert!(proven_session(peer, public, aethernoize::SESSION_PROFILE).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_the_line_cuts_after_35_packets_does_not_endure() {
+        let (peer, public) = warp_server_behind(0, Duration::ZERO, false, 35).await;
+        let session = proven_session(peer, public, "off").await.expect("the first packets pass");
+        let start = Instant::now();
+        assert!(!session_endures(&session, "172.16.0.2".parse().unwrap()).await);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    struct Running {
+        outbound: mpsc::Sender<Vec<u8>>,
+        inbound: mpsc::Receiver<Vec<u8>>,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl Running {
+        async fn on(line: Line) -> Self {
+            let (peer, public) = warp_server_on(line).await;
+            let profile = aethernoize::from_profile(aethernoize::SESSION_PROFILE);
+            let session = proven_session(peer, public, aethernoize::SESSION_PROFILE).await.expect("a session");
+            let (inbound_tx, inbound) = mpsc::channel(256);
+            let (outbound, outbound_rx) = mpsc::channel(256);
+            let tunnel = WgTunnel::from_established(session, Arc::new(profile), inbound_tx, "172.16.0.2".parse().unwrap());
+            Self { outbound, inbound, task: tokio::spawn(tunnel.run(outbound_rx)) }
+        }
+
+        async fn answers_after(&mut self) -> Duration {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(9) {
+                let question = build_dataplane_probe("172.16.0.2".parse().unwrap());
+                self.outbound.send(question.clone()).await.unwrap();
+                let until = tokio::time::Instant::now() + Duration::from_millis(300);
+                while let Ok(Some(answer)) = tokio::time::timeout_at(until, self.inbound.recv()).await {
+                    if matches_dns_probe(&answer, &question) {
+                        return start.elapsed();
+                    }
+                }
+            }
+            panic!("no answer; the tunnel has ended: {}", self.task.is_finished());
+        }
+
+        async fn reach_the_cut(&mut self) {
+            assert!(self.answers_after().await < Duration::from_millis(300));
+            for _ in 0..80 {
+                self.outbound.send(build_dataplane_probe("172.16.0.2".parse().unwrap())).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_the_line_cuts_goes_on_from_a_new_port() {
+        for one_session in [true, false] {
+            let line = Line { one_session, ..Line::passing(|flow, packets| flow > 0 || packets <= 120) };
+            let mut tunnel = Running::on(line).await;
+            let moves = port_moves();
+            tunnel.reach_the_cut().await;
+            let took = tunnel.answers_after().await;
+            assert!(port_moves() > moves);
+            assert!((1_000..4_500).contains(&took.as_millis()), "one session: {one_session}, {took:?}");
+            assert!(tunnel.answers_after().await < Duration::from_millis(300));
+            assert!(logged("goes on from a new port"));
+        }
+    }
+
+    fn logged(how: &str) -> bool {
+        let log = unsafe { std::ffi::CStr::from_ptr(crate::ffi::aether_last_log()) }.to_string_lossy().into_owned();
+        log.lines().any(|line| line.starts_with("WireGuard C6 kept alive: ") && line.ends_with(how))
+    }
+
+    #[test]
+    fn the_line_of_a_rescue_says_how_long_and_how() {
+        assert_eq!(
+            rescue_line(Duration::from_millis(2_140), true),
+            "WireGuard C6 kept alive: 2.1 s of silence, goes on from a new port"
+        );
+        assert_eq!(
+            rescue_line(Duration::from_millis(3_000), false),
+            "WireGuard C6 kept alive: 3.0 s of silence, the same port answers again"
+        );
+    }
+
+    fn paused_for(pause: Duration) -> impl Fn(usize) -> bool + Send {
+        let since = StdMutex::new(None::<Instant>);
+        move |packets| packets <= 120 || since.lock().unwrap().get_or_insert_with(Instant::now).elapsed() > pause
+    }
+
+    #[tokio::test]
+    async fn a_line_that_only_paused_keeps_the_port_that_answers() {
+        let passes = paused_for(Duration::from_millis(2_600));
+        let mut tunnel = Running::on(Line::passing(move |flow, packets| flow == 0 && passes(packets))).await;
+        tunnel.reach_the_cut().await;
+        assert!(tunnel.answers_after().await > Duration::from_millis(1_500));
+        for _ in 0..5 {
+            assert!(tunnel.answers_after().await < Duration::from_millis(300));
+        }
+        assert!(logged("the same port answers again"));
+    }
+
+    fn last_ack() -> Vec<u8> {
+        let mut packet = build_dns_probe_to("172.16.0.2".parse().unwrap(), Ipv4Addr::new(142, 250, 1, 1));
+        packet.truncate(40);
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[9] = 6;
+        packet[32..34].copy_from_slice(&[0x50, 0x10]);
+        packet
+    }
+
+    fn is_tcp(packet: &[u8]) -> bool {
+        packet[9] == 6
+    }
+
+    #[tokio::test]
+    async fn a_healthy_tunnel_stays_on_its_port_whatever_one_target_does() {
+        for silent in [[8u8, 8, 8, 8], [1, 1, 1, 1], [9, 9, 9, 9]] {
+            let unanswered: fn(&[u8]) -> bool = match silent[0] {
+                8 => |packet| is_tcp(packet) || packet[16..20] == [8, 8, 8, 8],
+                1 => |packet| is_tcp(packet) || packet[16..20] == [1, 1, 1, 1],
+                _ => |packet| is_tcp(packet) || packet[16..20] == [9, 9, 9, 9],
+            };
+            let line = Line { unanswered, delay: Duration::from_millis(60), ..Line::passing(|_, _| true) };
+            let seen = line.seen.clone();
+            let tunnel = Running::on(line).await;
+            seen.live.store(true, Ordering::Relaxed);
+            for _ in 0..4 {
+                tunnel.outbound.send(last_ack()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2_300)).await;
+            }
+            assert_eq!(seen.flows.load(Ordering::Relaxed), 1, "{silent:?} did not answer, and the tunnel left its port");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_keeps_its_own_questions_to_itself() {
+        let line = Line::passing(|_, _| true);
+        let seen = line.seen.clone();
+        let mut tunnel = Running::on(line).await;
+        let before = seen.inside.load(Ordering::Relaxed);
+        let packet = tokio::time::timeout(Duration::from_secs(7), tunnel.inbound.recv()).await;
+        assert!(packet.is_err(), "the network stack got {packet:?}");
+        let asked = seen.inside.load(Ordering::Relaxed) - before;
+        assert!(asked <= 4, "{asked} questions in 7 s of rest");
+    }
+
+    #[tokio::test]
+    async fn a_move_begins_no_new_session_where_the_server_takes_the_present_one() {
+        let line = Line { one_session: true, delay: Duration::from_millis(60), ..Line::passing(|flow, packets| flow > 0 || packets <= 120) };
+        let seen = line.seen.clone();
+        let mut tunnel = Running::on(line).await;
+        tunnel.reach_the_cut().await;
+        tunnel.answers_after().await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert!(tunnel.answers_after().await < Duration::from_millis(400));
+        assert_eq!(seen.flows.load(Ordering::Relaxed), 2);
+        assert_eq!(seen.later_hellos.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_late_session_of_another_port_is_not_used_on_the_port_that_answers() {
+        let seen = Arc::<Seen>::default();
+        let greeted = seen.clone();
+        let passes = move |flow, packets| flow > 0 || packets <= 120 || greeted.later_hellos.load(Ordering::Relaxed) > 0;
+        let line = Line { later: Duration::from_millis(1_500), seen: seen.clone(), ..Line::passing(passes) };
+        let mut tunnel = Running::on(line).await;
+        tunnel.reach_the_cut().await;
+        tunnel.answers_after().await;
+        assert!(seen.later_hellos.load(Ordering::Relaxed) > 0, "no hello was on its way");
+        for _ in 0..25 {
+            assert!(tunnel.answers_after().await < Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_line_reaches_a_server_that_forgot_the_session() {
+        let line = Line { delay: Duration::from_millis(700), ..Line::passing(|flow, packets| flow > 1 || (flow == 0 && packets <= 120)) };
+        let seen = line.seen.clone();
+        let mut tunnel = Running::on(line).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        for _ in 0..100 {
+            tunnel.outbound.send(build_dataplane_probe("172.16.0.2".parse().unwrap())).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        while tunnel.inbound.try_recv().is_ok() {}
+        let start = Instant::now();
+        loop {
+            assert!(!tunnel.task.is_finished(), "the tunnel ended after {:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_secs(8), "no data after {} ports", seen.flows.load(Ordering::Relaxed) - 1);
+            tunnel.outbound.send(build_dataplane_probe("172.16.0.2".parse().unwrap())).await.unwrap();
+            if tokio::time::timeout(Duration::from_millis(300), tunnel.inbound.recv()).await.is_ok() {
+                break;
+            }
+        }
+        assert!(seen.later_hellos.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_without_a_session_greets_at_once() {
+        let line = Line::passing(|flow, packets| flow > 0 || packets <= 120);
+        let seen = line.seen.clone();
+        let (peer, public) = warp_server_on(line).await;
+        let session = proven_session(peer, public, aethernoize::SESSION_PROFILE).await.expect("a session");
+        let (inbound_tx, _inbound) = mpsc::channel(256);
+        let keeper_of = |tunn: Tunn| {
+            let receiver = Receiver {
+                tunn: Arc::new(Mutex::new(Box::new(tunn))), wire: session.wire.clone(), path: Path::new(session.sock.clone()),
+                questions: Questions::new("172.16.0.2".parse().unwrap()), inbound_tx: inbound_tx.clone(), received: Arc::default(),
+            };
+            Keeper::new(Arc::new(receiver), peer, Arc::new(aethernoize::from_profile(aethernoize::SESSION_PROFILE)))
+        };
+        let fresh = Tunn::new(StaticSecret::from([7u8; 32]), PublicKey::from(public), None, None, 9, None).unwrap();
+        let mut keeper = keeper_of(fresh);
+        let mut buffer = vec![0u8; MAX_PACKET];
+        keeper.receiver.path.sock_to_ask();
+        let start = Instant::now();
+        while seen.later_hellos.load(Ordering::Relaxed) == 0 && start.elapsed() < Duration::from_secs(4) {
+            keeper.tick(&mut buffer).await;
+            tokio::time::sleep(TIMER_TICK).await;
+        }
+        assert!(start.elapsed() < Duration::from_millis(2_700), "{:?}", start.elapsed());
+        keeper.receiver.path.0.lock().unwrap().searching = false;
+        keeper.receiver.path.0.lock().unwrap().asked = None;
+        let opened = keeper.opened;
+        keeper.search_on(session.sock.clone()).await;
+        assert_eq!(keeper.opened, opened);
+        assert!(!keeper.receiver.path.0.lock().unwrap().searching);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_loses_many_packets_begins_no_new_session() {
+        let passes = |flow: usize, packets: usize| {
+            packets <= if flow == 0 { 60 } else { 3 } || ((packets + flow) as u32).wrapping_mul(2_654_435_761) % 10 >= 4
+        };
+        let line = Line { one_session: true, delay: Duration::from_millis(80), ..Line::passing(passes) };
+        let seen = line.seen.clone();
+        let mut tunnel = Running::on(line).await;
+        for _ in 0..60 {
+            tunnel.outbound.send(build_dataplane_probe("172.16.0.2".parse().unwrap())).await.unwrap();
+        }
+        for _ in 0..24 {
+            tunnel.outbound.send(build_dataplane_probe("172.16.0.2".parse().unwrap())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(seen.later_hellos.load(Ordering::Relaxed), 0);
+        assert!(!tunnel.task.is_finished());
+        assert!(tunnel.answers_after().await < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_greeting_counts_only_while_the_tunnel_searches() {
+        let path = Path::new(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let answer_to = |index: [u8; 4]| {
+            let mut packet = [0u8; HELLO_ANSWER_LEN];
+            packet[0] = SESSION_MARK | 2;
+            packet[8..12].copy_from_slice(&index);
+            packet
+        };
+        let hello_of = |index: [u8; 4]| {
+            let mut packet = [0u8; HELLO_LEN];
+            packet[4..8].copy_from_slice(&index);
+            packet
+        };
+        path.0.lock().unwrap().searching = true;
+        path.greets(&hello_of([1, 0, 0, 0]));
+        assert!(path.takes_session(&answer_to([1, 0, 0, 0])));
+        path.answered(&path.sock());
+        assert!(!path.takes_session(&answer_to([1, 0, 0, 0])));
+        assert!(path.takes_session(&answer_to([2, 0, 0, 0])), "the hello that comes every two minutes");
+        for index in 10..40 {
+            path.greets(&hello_of([index, 0, 0, 0]));
+        }
+        assert_eq!(path.0.lock().unwrap().greetings.len(), NEW_PORTS + 1);
+        assert!(!path.takes_session(&answer_to([39, 0, 0, 0])));
+    }
+
+    #[tokio::test]
+    async fn after_a_sleep_the_server_is_asked_before_a_hello() {
+        let line = Line { one_session: true, ..Line::passing(|flow, packets| flow > 0 || packets <= 60) };
+        let seen = line.seen.clone();
+        let (peer, public) = warp_server_on(line).await;
+        let session = proven_session(peer, public, aethernoize::SESSION_PROFILE).await.expect("a session");
+        let (inbound_tx, _inbound) = mpsc::channel(256);
+        let receiver = Receiver {
+            tunn: session.tunn.clone(), wire: session.wire.clone(), path: Path::new(session.sock.clone()),
+            questions: Questions::new("172.16.0.2".parse().unwrap()), inbound_tx, received: Arc::default(),
+        };
+        let mut keeper = Keeper::new(Arc::new(receiver), peer, Arc::new(aethernoize::from_profile(aethernoize::SESSION_PROFILE)));
+        let mut buffer = vec![0u8; MAX_PACKET];
+        keeper.receiver.path.sock_to_ask();
+        keeper.silence = keeper.receiver.path.0.lock().unwrap().asked;
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).expect("the computer runs longer than that");
+        keeper.search_on(Arc::new(open_port(peer).await.unwrap())).await;
+        (keeper.turn, keeper.ticked) = (Some(long_ago), long_ago);
+        for _ in 0..3 {
+            keeper.tick(&mut buffer).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seen.later_hellos.load(Ordering::Relaxed), 0);
+        assert!(!keeper.receiver.path.0.lock().unwrap().searching || keeper.turn.is_none(), "the present session was not asked first");
+    }
+
+    #[test]
+    fn time_asleep_is_no_silence_of_the_server() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut awake = Awake::new(start);
+        assert_eq!(awake.tick(at(3)), Duration::from_secs(3));
+        assert_eq!(awake.tick(at(6)), Duration::from_secs(6));
+        assert_eq!(awake.tick(at(3_600)), Duration::ZERO);
+        assert_eq!(awake.tick(at(3_603)), Duration::from_secs(3));
+        assert_eq!(awake.tick(at(3_611)), Duration::ZERO, "it slept again");
+    }
+
+    #[test]
+    fn an_answer_after_a_long_sleep_does_not_make_the_line_slow() {
+        let questions = Questions::new("172.16.0.2".parse().unwrap());
+        let question = build_ping("172.16.0.2".parse().unwrap(), Ipv4Addr::new(1, 1, 1, 1));
+        let mut answer = question.clone();
+        answer[12..20].rotate_left(4);
+        answer[20] = 0;
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).expect("the computer runs longer than that");
+        questions.state.lock().unwrap().open.push_back((question, long_ago));
+        assert!(questions.answered_by(&answer));
+        assert!(questions.state.lock().unwrap().answer_time < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_questions_know_their_answers_and_wait_longer_on_a_slow_line() {
+        let answer_to = |question: &[u8]| {
+            let mut packet = question.to_vec();
+            packet[12..20].rotate_left(4);
+            if packet[9] == 1 {
+                packet[20] = 0;
+            } else {
+                packet[20..24].rotate_left(2);
+                packet[30] |= 0x80;
+            }
+            packet
+        };
+        let questions = Questions::new("172.16.0.2".parse().unwrap());
+        assert_eq!(questions.patience(), Duration::ZERO);
+        let asked: Vec<_> = (0..4).map(|_| questions.next()).collect();
+        let targets: std::collections::HashSet<_> = asked.iter().map(|question| (question[9], question[16])).collect();
+        assert_eq!(targets.len(), 4, "every question has another target or kind");
+        for question in &asked {
+            assert!(!questions.answered_by(question), "a question is no answer");
+            assert!(questions.answered_by(&answer_to(question)));
+            assert!(!questions.answered_by(&answer_to(question)), "a second answer is not ours any more");
+        }
+        questions.next();
+        assert!(!questions.answered_by(&answer_to(&build_ping("172.16.0.2".parse().unwrap(), Ipv4Addr::new(1, 1, 1, 1)))));
+
+        let slow = questions.next();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(questions.answered_by(&answer_to(&slow)));
+        assert!((800..1_600).contains(&questions.patience().as_millis()), "{:?}", questions.patience());
+        for _ in 0..4 {
+            assert!(questions.answered_by(&answer_to(&questions.next())));
+        }
+        assert!(questions.patience() < Duration::from_millis(100), "{:?}", questions.patience());
+        for _ in 0..100 {
+            questions.next();
+        }
+        assert_eq!(questions.state.lock().unwrap().open.len(), Questions::OPEN);
+    }
+
+    #[tokio::test]
+    async fn stun_goes_out_only_at_the_beginning_of_a_port() {
+        let line = Line::passing(|_, _| true);
+        let stun = line.stun.clone();
+        let mut tunnel = Running::on(line).await;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(7) {
+            assert!(tunnel.answers_after().await < Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(stun.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_live_tunnel_keeps_the_session_form_and_says_why_it_ended() {
+        let local: Ipv4Addr = "172.16.0.2".parse().unwrap();
+        let Running { outbound: outbound_tx, inbound: mut inbound_rx, task: tunnel } =
+            Running::on(Line::passing(|flow, packets| flow == 0 && packets <= 120)).await;
+        let question = build_dataplane_probe(local);
+        outbound_tx.send(question.clone()).await.unwrap();
+        loop {
+            let answer = tokio::time::timeout(Duration::from_secs(2), inbound_rx.recv()).await.expect("an answer").unwrap();
+            if matches_dns_probe(&answer, &question) {
+                break;
+            }
+        }
+        for _ in 0..80 {
+            outbound_tx.send(build_dataplane_probe(local)).await.unwrap();
+        }
+        let drain = tokio::spawn(async move { while inbound_rx.recv().await.is_some() {} });
+        let ended = tokio::time::timeout(Duration::from_secs(40), tunnel).await.expect("the end").unwrap().unwrap_err().to_string();
+        drain.abort();
+        assert!(ended.contains("no valid data from peer") && ended.contains("received"), "{ended}");
+    }
+
+    #[cfg(feature = "direct-support")]
+    fn warp_identity(public: [u8; 32]) -> crate::account::Identity {
+        crate::account::Identity {
+            device_id: String::new(),
+            access_token: String::new(),
+            cert_pem: Vec::new(),
+            key_pem: Vec::new(),
+            cert_issued_at: 0,
+            ipv4: "172.16.0.2".into(),
+            ipv6: "2606:4700:110::2".into(),
+            wg_private_key: [7; 32],
+            wg_peer_public_key: public,
+            client_id: [1, 2, 3],
+            organization: String::new(),
+            gateway_proxy: String::new(),
+            assigned_endpoint: String::new(),
+            refused: false,
+        }
+    }
+
+    #[cfg(feature = "direct-support")]
+    #[tokio::test]
+    async fn direct_opens_a_tunnel_in_the_session_form_only_where_it_lasts() {
+        let limit = Duration::from_secs(5);
+        let (peer, public) = warp_server_behind(0, Duration::ZERO, true, usize::MAX).await;
+        let (stack, tunnel) = open_session_tunnel(&warp_identity(public), peer, 1200, limit).await.expect("a tunnel");
+        assert!(!tunnel.is_finished());
+        let (sender, mut receiver) = stack.open_udp().await.unwrap().into_split();
+        let mut question = build_dns_query();
+        question[2] |= 0x80;
+        sender.send_to("8.8.8.8:53".parse().unwrap(), question).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), receiver.recv()).await.expect("an answer").is_some());
+        tunnel.abort();
+
+        let (peer, public) = warp_server_behind(0, Duration::ZERO, true, 37).await;
+        assert_eq!(open_session_tunnel(&warp_identity(public), peer, 1200, limit).await.err(), Some("no_data"));
+        let (peer, public) = warp_server(0, Duration::ZERO).await;
+        let short = Duration::from_secs(1);
+        assert_eq!(open_session_tunnel(&warp_identity(public), peer, 1200, short).await.err(), Some("timeout"));
+    }
+
+    async fn verify_on_fresh_flows(
+        silent: usize, delay: Duration, answer_within: Duration, data_check: bool,
+    ) -> (bool, Duration) {
+        let (peer, public) = warp_server(silent, delay).await;
+        let start = Instant::now();
+        let result = verify_endpoint_fresh_flows(
+            peer, [7u8; 32], public, [1u8, 2, 3], "172.16.0.2".parse().unwrap(),
+            &aethernoize::from_profile("off"), data_check, answer_within, Duration::from_secs(10), None,
+        )
+        .await;
+        (result.is_ok(), start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_silent_flow_gives_way_to_a_new_port() {
+        let (connected, took) = verify_on_fresh_flows(2, Duration::ZERO, Duration::from_secs(10), false).await;
+        assert!(connected && took < Duration::from_secs(4), "connected={connected} after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_late_answer_of_an_earlier_flow_counts() {
+        let (connected, took) = verify_on_fresh_flows(0, Duration::from_millis(1_900), Duration::from_secs(10), false).await;
+        assert!(connected && took < Duration::from_millis(2_600), "connected={connected} after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_limit_for_the_answer_does_not_cut_the_data_check() {
+        let (connected, took) = verify_on_fresh_flows(0, Duration::from_millis(700), Duration::from_secs(1), true).await;
+        assert!(connected && took > Duration::from_secs(1), "connected={connected} after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_waited_is_checked_with_a_new_question() {
+        let (peer, public) = warp_server(0, Duration::from_millis(50)).await;
+        let local: Ipv4Addr = "172.16.0.2".parse().unwrap();
+        let (_, session) = verify_endpoint_keep_session(
+            peer, [7u8; 32], public, [1u8, 2, 3], local, &aethernoize::from_profile("off"), true, Duration::from_secs(5), None,
+        )
+        .await
+        .unwrap();
+        assert!(session_answers(&session, local, Duration::from_secs(2)).await);
+        assert!(session_answers(&session, local, Duration::from_secs(2)).await);
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        session.sock.connect(dead.local_addr().unwrap()).await.unwrap();
+        let start = Instant::now();
+        assert!(!session_answers(&session, local, Duration::from_secs(1)).await);
+        assert!(start.elapsed() < Duration::from_millis(1_500));
+    }
+
+    #[tokio::test]
+    async fn fresh_flows_end_with_the_time_limit() {
+        let (connected, took) = verify_on_fresh_flows(usize::MAX, Duration::ZERO, Duration::from_secs(2), false).await;
+        assert!(!connected && took < Duration::from_millis(2_800), "connected={connected} after {took:?}");
     }
 }

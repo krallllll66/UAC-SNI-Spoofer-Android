@@ -33,15 +33,6 @@ pub enum Event {
         tx: u64,
         rx: u64,
     },
-    /// The tunnel's own exit address, measured from inside the tunnel.
-    ///
-    /// Separate from `Status` because it arrives later than "connected" and can
-    /// arrive more than once (a reconnect re-measures).
-    ///
-    /// No country field: the core cannot determine one. DNS exposes the RIR
-    /// registration (US for all of Cloudflare) but not a geolocation database,
-    /// and those disagree — 104.28.214.161 is registered to ARIN/US and
-    /// geolocates to Tehran. The app resolves the country from this address.
     ExitIp {
         ip: String,
     },
@@ -65,9 +56,6 @@ static RUNNING: LazyLock<NativeCalls> = LazyLock::new(NativeCalls::default);
 static PREPARING: LazyLock<NativeCalls> = LazyLock::new(NativeCalls::default);
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// Upper bound for tearing down a native runtime after its main future ended.
-/// `Runtime::drop` waits forever for blocking tasks (for example a
-/// `getaddrinfo` behind `lookup_host` on a filtered network); this caps it.
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
 
 #[cfg_attr(feature = "pow", no_mangle)]
@@ -115,6 +103,8 @@ struct NativeStartOptions {
     #[cfg(feature = "direct-support")]
     direct_preferred_peer: Option<SocketAddr>,
     #[cfg(feature = "direct-support")]
+    direct_preferred_verified: bool,
+    #[cfg(feature = "direct-support")]
     direct_h2_sni: Option<String>,
     scan_mode: String,
     ip_scan: String,
@@ -124,6 +114,7 @@ struct NativeStartOptions {
     endpoint_cache_path: Option<String>,
     endpoint_discovery: String,
     masque_transport: String,
+    pow_masque_auto: bool,
     pow_h2_sni: Option<String>,
     pow_h2_network: Option<String>,
     #[serde(default)]
@@ -135,6 +126,8 @@ struct NativeStartOptions {
     log_level: Option<String>,
     perf_profile: Option<String>,
     h2_fragmentation: Option<bool>,
+    adaptive_shaping: bool,
+    shaping_memory_path: Option<String>,
     dns_servers: Option<String>,
     route_block: Option<String>,
     route_direct: Option<String>,
@@ -146,12 +139,6 @@ struct NativeStartOptions {
     access_email: Option<String>,
     gateway: bool,
     upstream_proxy: Option<String>,
-    /// `ip:port` for the HTTP CONNECT proxy, or empty/absent for none.
-    ///
-    /// Android-only channel for what the CLI reads from `AETHER_HTTP_PROXY`: a
-    /// process cannot set an environment variable on itself before the library is
-    /// already loaded and running, so LAN sharing on the WARP transports had no way
-    /// to ask for the HTTP listener at all before this field existed.
     http_proxy: Option<String>,
     #[serde(default = "default_true")]
     scan_once: bool,
@@ -160,19 +147,18 @@ struct NativeStartOptions {
     renew_masque: bool,
     #[serde(default)]
     quic_tuned: bool,
-    /// HTTP/2 speed options. Missing keys keep the defaults (all on).
     #[serde(default = "default_true")]
     h2_large_windows: bool,
     #[serde(default = "default_true")]
     h2_socket_tuning: bool,
     #[serde(default = "default_true")]
     h2_speed_pick: bool,
-    /// MASQUE HTTP/2 TLS fingerprint. Missing = "default" (the old hello).
     #[serde(default)]
     h2_fingerprint: Option<String>,
-    /// `ip_scan` is the user's IP setting rather than the recipe's choice.
     #[serde(default)]
     ip_scan_strict: bool,
+    #[serde(default)]
+    opener_recipe: Option<String>,
 }
 
 impl Default for NativeStartOptions {
@@ -189,6 +175,8 @@ impl Default for NativeStartOptions {
             #[cfg(feature = "direct-support")]
             direct_preferred_peer: None,
             #[cfg(feature = "direct-support")]
+            direct_preferred_verified: false,
+            #[cfg(feature = "direct-support")]
             direct_h2_sni: None,
             scan_mode: "balanced".into(),
             ip_scan: "v4".into(),
@@ -198,6 +186,7 @@ impl Default for NativeStartOptions {
             endpoint_cache_path: None,
             endpoint_discovery: "cache".into(),
             masque_transport: "h3".into(),
+            pow_masque_auto: false,
             pow_h2_sni: None,
             pow_h2_network: None,
             pow_h2_candidates: Vec::new(),
@@ -208,6 +197,8 @@ impl Default for NativeStartOptions {
             log_level: None,
             perf_profile: None,
             h2_fragmentation: None,
+            adaptive_shaping: false,
+            shaping_memory_path: None,
             dns_servers: None,
             route_block: None,
             route_direct: None,
@@ -229,6 +220,7 @@ impl Default for NativeStartOptions {
             h2_speed_pick: true,
             h2_fingerprint: None,
             ip_scan_strict: false,
+            opener_recipe: None,
         }
     }
 }
@@ -257,6 +249,7 @@ impl TryFrom<NativeStartOptions> for StartOptions {
         {
             options.direct_retry_skip_ip = value.direct_retry_skip_ip;
             options.direct_preferred_peer = value.direct_preferred_peer;
+            options.direct_preferred_verified = value.direct_preferred_verified;
             options.direct_h2_sni = value.direct_h2_sni;
         }
         options.scan_mode = ScanMode::parse(&value.scan_mode);
@@ -271,6 +264,7 @@ impl TryFrom<NativeStartOptions> for StartOptions {
             .filter(|path| !path.trim().is_empty());
         options.endpoint_discovery = EndpointDiscovery::parse(&value.endpoint_discovery);
         options.masque_transport = MasqueTransport::parse(&value.masque_transport);
+        options.pow_masque_auto = value.pow_masque_auto;
         options.pow_h2_sni = value.pow_h2_sni;
         options.pow_h2_network = value.pow_h2_network;
         options.pow_h2_candidates = value.pow_h2_candidates;
@@ -283,6 +277,8 @@ impl TryFrom<NativeStartOptions> for StartOptions {
             .perf_profile
             .filter(|profile| !profile.trim().is_empty());
         options.h2_fragmentation = value.h2_fragmentation;
+        options.adaptive_shaping = value.adaptive_shaping;
+        options.shaping_memory_path = value.shaping_memory_path.filter(|path| !path.trim().is_empty());
         options.dns_servers = value.dns_servers.filter(|value| !value.trim().is_empty());
         options.route_block = value.route_block.filter(|value| !value.trim().is_empty());
         options.route_direct = value.route_direct.filter(|value| !value.trim().is_empty());
@@ -311,6 +307,10 @@ impl TryFrom<NativeStartOptions> for StartOptions {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "default".into());
         options.ip_scan_strict = value.ip_scan_strict;
+        options.opener_recipe = value.opener_recipe.filter(|recipe| !recipe.trim().is_empty());
+        if let Some(recipe) = &options.opener_recipe {
+            crate::opener::parse(recipe).map_err(|reason| format!("opener_recipe: {reason}"))?;
+        }
         options.http_proxy = match value.http_proxy.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(raw) => Some(parse_address("http_proxy", raw)?),
@@ -445,7 +445,6 @@ impl NativeCalls {
             if state.active == 0 {
                 return false;
             }
-            // Later calls take the new generation when registering under this lock.
             state.generation = state.generation.wrapping_add(1);
         }
         self.cancelled.notify_waiters();
@@ -492,24 +491,19 @@ impl RunningGuard {
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        // Clear readiness before dropping the call and publishing the slot as idle.
         READY.store(false, Ordering::Release);
     }
 }
 
 fn report_session_start() {
     READY.store(false, Ordering::Release);
+    crate::h2_transport::POW_IDLE.store(false, Ordering::Relaxed);
     set_last_error("");
     clear_logs();
     emit_status("starting", None);
     record_log("Native tunnel started");
 }
 
-/// Starts Aether on the calling thread from a UTF-8 JSON configuration.
-///
-/// Returns 0 when the tunnel exits normally, -1 for invalid input, -2 for a
-/// runtime/tunnel error, and -3 if a panic was contained at the FFI boundary.
-/// The Android caller must invoke this on a worker thread.
 #[cfg_attr(feature = "pow", no_mangle)]
 pub unsafe extern "C" fn aether_start_json(json: *const c_char) -> i32 {
     unsafe { aether_start_json_inner(json, None) }
@@ -529,7 +523,6 @@ unsafe fn aether_start_json_inner(json: *const c_char, tun_fd: Option<i32>) -> i
     unsafe { run_session(json, tun_fd, "Aether", crate::start) }
 }
 
-/// The caller owns a valid NUL-terminated UTF-8 configuration until this call returns.
 pub unsafe fn run_session<F>(
     json: *const c_char,
     tun_fd: Option<i32>,
@@ -579,7 +572,6 @@ where
                 },
             }
         });
-        // Bounded teardown: never let a stuck blocking task keep RUNNING set.
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
         code
     }));
@@ -642,7 +634,9 @@ pub unsafe extern "C" fn aether_prepare_json(json: *const c_char) -> i32 {
                     "gateway_proxy": gateway_proxy,
                     "organization": organization,
                     "h3_experimental": options.masque_transport == MasqueTransport::H3Experimental,
+                    "h3_stun": cfg!(feature = "pow") && options.masque_transport == MasqueTransport::H3Stun,
                     "h3_over_h2": options.masque_transport == MasqueTransport::H3OverH2,
+                    "xhope": cfg!(feature = "pow") && options.masque_transport == MasqueTransport::XHope,
                 }));
                 0
             }
@@ -779,7 +773,6 @@ pub extern "C" fn aether_last_log() -> *const c_char {
     thread_local! {
         static SNAPSHOT: RefCell<CString> = RefCell::new(CString::default());
     }
-    // JNI copies the pointer after this call returns, while other threads can append logs.
     SNAPSHOT.with(|snapshot| {
         snapshot.replace(LAST_LOG.lock().unwrap().clone());
         snapshot.borrow().as_ptr()
@@ -802,10 +795,26 @@ pub extern "C" fn aether_stop() -> i32 {
     i32::from(RUNNING.cancel_active())
 }
 
-/// Aborts an in-flight `aether_prepare_json` (key race, certificate renewal).
-/// `aether_stop` only reaches a RUNNING tunnel, and prepare runs before that,
-/// so a disconnect during key/cert work used to wait for it to finish.
-/// Returns 1 if a prepare was in flight, else 0.
+#[cfg(feature = "pow")]
+#[no_mangle]
+pub extern "C" fn aether_next_auto_route() -> i32 {
+    i32::from(READY.load(Ordering::Acquire) && crate::app::pow_auto::request_next_route())
+}
+
+#[cfg(feature = "pow")]
+#[no_mangle]
+pub extern "C" fn aether_confirm_auto_route() {
+    if READY.load(Ordering::Acquire) {
+        crate::app::pow_auto::confirm_route();
+    }
+}
+
+#[cfg(feature = "pow")]
+#[no_mangle]
+pub extern "C" fn aether_set_idle(idle: i32) {
+    crate::h2_transport::POW_IDLE.store(idle != 0, Ordering::Relaxed);
+}
+
 #[cfg_attr(feature = "pow", no_mangle)]
 pub extern "C" fn aether_cancel_prepare() -> i32 {
     i32::from(PREPARING.cancel_active())
@@ -850,6 +859,17 @@ mod tests {
         assert_eq!(next.wait_cancelled().now_or_never(), None);
     }
 
+    #[cfg(feature = "pow")]
+    #[test]
+    fn every_session_start_leaves_idle_mode() {
+        aether_set_idle(1);
+        report_session_start();
+        assert!(!crate::h2_transport::pow_idle());
+        aether_set_idle(1);
+        aether_set_idle(0);
+        assert!(!crate::h2_transport::pow_idle());
+    }
+
     #[test]
     fn a_new_prepare_preserves_cancellation_of_an_earlier_prepare() {
         let first = PREPARING.begin();
@@ -877,6 +897,7 @@ mod tests {
             MasqueTransport::H3Experimental
         );
         assert_eq!(MasqueTransport::parse("h3"), MasqueTransport::H3);
+        assert_eq!(MasqueTransport::parse("h3-stun"), MasqueTransport::H3Stun);
         assert_eq!(MasqueTransport::parse("h2"), MasqueTransport::H2);
         assert_eq!(MasqueTransport::parse("h3-over-h2"), MasqueTransport::H3OverH2);
     }
@@ -915,6 +936,31 @@ mod tests {
         assert_eq!(options.route_block.as_deref(), Some("ads.example"));
         assert_eq!(options.team.as_deref(), Some("acme"));
         assert!(options.gateway);
+        assert!(!options.adaptive_shaping);
+    }
+
+    #[test]
+    fn adaptive_shaping_is_off_unless_asked_for() {
+        let native: NativeStartOptions = serde_json::from_str(
+            r#"{"config_path":"aether.toml","adaptive_shaping":true,"shaping_memory_path":"shape/net.txt"}"#,
+        )
+        .unwrap();
+        let options = StartOptions::try_from(native).unwrap();
+        assert!(options.adaptive_shaping);
+        assert_eq!(options.shaping_memory_path.as_deref(), Some("shape/net.txt"));
+    }
+
+    #[test]
+    fn an_opener_is_taken_whole_and_a_broken_one_stops_the_start() {
+        let read = |recipe: &str| {
+            let text = serde_json::json!({ "config_path": "aether.toml", "opener_recipe": recipe }).to_string();
+            StartOptions::try_from(serde_json::from_str::<NativeStartOptions>(&text).unwrap())
+        };
+        assert_eq!(read("hex: 00 {r12}\nhex: 01").unwrap().opener_recipe.as_deref(), Some("hex: 00 {r12}\nhex: 01"));
+        assert_eq!(read("  ").unwrap().opener_recipe, None);
+        assert!(read("hex: 0").err().expect("an odd digit").contains("opener"));
+        let without: NativeStartOptions = serde_json::from_str(r#"{"config_path":"aether.toml"}"#).unwrap();
+        assert_eq!(StartOptions::try_from(without).unwrap().opener_recipe, None);
     }
 
     #[test]

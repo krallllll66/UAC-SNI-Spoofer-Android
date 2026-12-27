@@ -34,7 +34,6 @@ internal object ThemeTokenCodec {
                 default.also { json.put(key, if (it.isSpecified) it.toArgb() else JSONObject.NULL) }
             }
 
-        // Storage keys survive R8 and missing fields use the selected base theme's defaults.
         fun transfer(base: NeonTokens): NeonTokens = base.copy(
             bgTop = value("bgTop", base.bgTop),
             bgMid = value("bgMid", base.bgMid),

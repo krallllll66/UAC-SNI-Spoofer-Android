@@ -2,7 +2,6 @@ package com.uacspoofer.mobile.vpn
 
 import java.util.Locale
 
-/** One reading of the notification traffic line: totals and per-second speeds. */
 data class NotificationTraffic(
     val downloadBytes: Long = 0L,
     val uploadBytes: Long = 0L,
@@ -10,14 +9,6 @@ data class NotificationTraffic(
     val uploadBytesPerSecond: Long = 0L,
 )
 
-/**
- * Turns raw counters into the live line of the VPN notification.
- *
- * The tunnel's own counters (TunStats) are used when the engine reports them.
- * When they stay at zero (proxy mode has no TUN), the app's own byte counters
- * from android.net.TrafficStats are used instead, counted from the moment the
- * meter started. Once the tunnel counters move, the meter sticks with them.
- */
 class NotificationTrafficMeter {
     private var useTun = false
     private var uidBaseRx = -1L
@@ -41,10 +32,6 @@ class NotificationTrafficMeter {
         last = NotificationTraffic()
     }
 
-    /**
-     * @param tun tunnel counters (upload = txBytes, download = rxBytes, as in TrafficStatsStore)
-     * @param uidRx / uidTx the app's TrafficStats counters, or a negative value when unsupported
-     */
     @Synchronized
     fun sample(tun: TunStats, uidRx: Long, uidTx: Long, nowMs: Long): NotificationTraffic {
         if (uidBaseRx < 0L && uidRx >= 0L) uidBaseRx = uidRx
@@ -75,10 +62,8 @@ class NotificationTrafficMeter {
     }
 
     companion object {
-        /** Compact one-line representation with download and upload rates. */
         fun liveLine(t: NotificationTraffic): String = "${downText(t, true)}   ${upText(t, true)}"
 
-        /** Totals only, for the paused state. */
         fun totalsLine(t: NotificationTraffic): String = "${downText(t, false)}   ${upText(t, false)}"
 
         fun downText(t: NotificationTraffic, withSpeed: Boolean): String = sideText(
@@ -101,7 +86,6 @@ class NotificationTrafficMeter {
             return "$arrow $total | ${compact(bytesPerSecond.toDouble(), SPEED_UNITS)}"
         }
 
-        /** Keep the numeric part compact without dropping the unit. */
         private fun compact(value: Double, units: Array<String>): String {
             var amount = value.coerceAtLeast(0.0)
             var unit = 0

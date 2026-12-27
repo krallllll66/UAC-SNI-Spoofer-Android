@@ -22,7 +22,6 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Local test activity included only in the opt-in lab APK. */
 class PowMasqueDiagnosticActivity : ComponentActivity() {
     private val interrupted = AtomicBoolean()
 

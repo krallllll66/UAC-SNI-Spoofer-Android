@@ -45,6 +45,7 @@ class DirectEngineStore private constructor(context: Context) {
             .remove("wireGuardOverDirect")
             .putBoolean(UNLOCKED_CONNECTION_METHOD, v.wireGuardOverDirect)
             .putString(KEY_MASQUE_H2_SNI, v.masqueH2Sni)
+            .putBoolean(KEY_ADAPTIVE_SHAPING, v.adaptiveShaping)
             .remove("scanRangesByLatency")
             .putString("scanMode", v.scanMode.id)
             .putBoolean("strictDns", v.strictDns)
@@ -91,6 +92,7 @@ class DirectEngineStore private constructor(context: Context) {
             openRung = (com.uacspoofer.mobile.BuildConfig.OPENRUNG_TEST || com.uacspoofer.mobile.BuildConfig.DEBUG) && b("openRung", d.openRung),
             wireGuardOverDirect = b(UNLOCKED_CONNECTION_METHOD, d.wireGuardOverDirect),
             masqueH2Sni = s(KEY_MASQUE_H2_SNI, d.masqueH2Sni),
+            adaptiveShaping = b(KEY_ADAPTIVE_SHAPING, d.adaptiveShaping),
             scanMode = DirectScanMode.fromStored(prefs.getString("scanMode", null), b("scanRangesByLatency", false)),
             strictDns = b("strictDns", d.strictDns),
             learnRoutes = b("learnRoutes", d.learnRoutes),
@@ -125,7 +127,7 @@ class DirectEngineStore private constructor(context: Context) {
     companion object {
         private const val PREFS = "engine_direct_v2"
         private const val KEY_MASQUE_H2_SNI = "masqueH2Sni"
-        // Only choices made after the connection menu became hidden may override the default.
+        private const val KEY_ADAPTIVE_SHAPING = "adaptiveShaping"
         private const val UNLOCKED_CONNECTION_METHOD = "unlockedWireGuardOverDirect"
         @Volatile private var instance: DirectEngineStore? = null
         fun get(context: Context): DirectEngineStore = instance ?: synchronized(this) {

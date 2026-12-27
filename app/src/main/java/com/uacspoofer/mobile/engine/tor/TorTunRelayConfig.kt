@@ -17,8 +17,6 @@ internal object TorTunRelayConfig {
         blockUdp: Boolean = true,
         bigBuffers: Boolean = false,
     ): String {
-        // Tor SOCKS has no UDP ASSOCIATE: with blockUdp the dead UDP sessions are freed in 1 s
-        // instead of 15 s so QUIC apps fall back to TCP sooner and hev holds fewer sessions.
         val udpTimeout = if (blockUdp) UDP_BLOCKED_TIMEOUT_MS else UDP_TIMEOUT_MS
         val safeMtu = mtu.coerceIn(1280, 1500)
         val safePort = socksPort.coerceIn(1024, 65_535)

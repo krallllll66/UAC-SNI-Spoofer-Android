@@ -363,7 +363,6 @@ int main(int argc, char *argv[]) {
         _exit(0);
     }
 
-    // Keep the peer FD open until the backend stops so HEV's TUN loop never sees EOF.
     close(ready[0]);
     socks_fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(socks_fd >= 0);

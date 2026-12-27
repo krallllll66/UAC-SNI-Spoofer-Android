@@ -10,7 +10,6 @@ import android.content.Context
 import com.uacspoofer.mobile.vpn.NetworkFingerprintResolver
 import org.json.JSONObject
 
-/** Private, expiring route hints. Never stores hostnames, destinations or payload. */
 internal class DirectPathMemory(context: Context) {
     private val networks = NetworkFingerprintResolver(context)
     private val prefs = context.getSharedPreferences("direct_path_memory", Context.MODE_PRIVATE)

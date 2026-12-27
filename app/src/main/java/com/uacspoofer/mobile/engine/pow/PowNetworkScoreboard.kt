@@ -4,18 +4,14 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 
-/**
- * Level B: Per-network scoreboard isolated to PoW.
- * Key = networkType + (operator/carrier) — stored inside PowEngineStore prefs,
- * never touches XRAY or Tor stores. Keeps outerProtocol + strategy winner per
- * physical network so reconnect on the same WiFi/cell is instant.
- */
 internal object PowNetworkScoreboard {
     private const val KEY_PREFIX_OUTER = "pow_net_outer_"
     private const val KEY_PREFIX_STRATEGY = "pow_net_strat_"
     private const val KEY_PREFIX_STRAT_SHAPE = "pow_net_strat_shape_"
     private const val KEY_PREFIX_RTT = "pow_net_rtt_"
-    private const val KEY_PREFIX_REGION = "pow_net_region_"
+    private const val KEY_PREFIX_REGION = "pow_verified_region_"
+    private const val LEGACY_REGION_PREFIX = "pow_net_region_"
+    private const val REGION_TTL_MS = 24 * 60 * 60 * 1_000L
     private const val KEY_PREFIX_STRAT_RTT = "pow_net_srtt_"
 
     fun networkKey(context: Context): String {
@@ -89,7 +85,6 @@ internal object PowNetworkScoreboard {
         return prefs.getInt(KEY_PREFIX_STRATEGY + netKey, 0).coerceIn(0, (ladderSize - 1).coerceAtLeast(0))
     }
 
-    /** Path RTT measured with a given Psiphon strategy on this network. */
     fun saveStrategyRtt(prefs: android.content.SharedPreferences, netKey: String, strategy: String, rttMs: Long) {
         if (rttMs <= 0L || strategy.isBlank()) return
         prefs.edit().putLong(KEY_PREFIX_STRAT_RTT + strategy + "_" + netKey, rttMs).apply()
@@ -104,15 +99,19 @@ internal object PowNetworkScoreboard {
         if (rtt > 0L) name to rtt else null
     }.toMap()
 
-    /** Psiphon exit country that connected on this network (Automatic only). */
-    fun saveRegion(prefs: android.content.SharedPreferences, netKey: String, region: String) {
-        val clean = region.trim().uppercase()
-        if (clean.length != 2) return
-        prefs.edit().putString(KEY_PREFIX_REGION + netKey, clean).apply()
+    fun saveRegion(prefs: android.content.SharedPreferences, netKey: String, region: String, nowMs: Long) {
+        val clean = PowRegions.egressRegion(region) ?: return
+        prefs.edit().putString(KEY_PREFIX_REGION + netKey, "$nowMs:$clean").apply()
     }
 
-    fun loadRegion(prefs: android.content.SharedPreferences, netKey: String): String? =
-        prefs.getString(KEY_PREFIX_REGION + netKey, null)?.takeIf { it.length == 2 }
+    fun loadRegion(prefs: android.content.SharedPreferences, netKey: String, nowMs: Long): String? =
+        recentRegion(prefs.getString(KEY_PREFIX_REGION + netKey, null), nowMs)
+
+    internal fun recentRegion(record: String?, nowMs: Long): String? {
+        val timestamp = record?.substringBefore(':')?.toLongOrNull() ?: return null
+        if (timestamp <= 0L || timestamp > nowMs || nowMs - timestamp >= REGION_TTL_MS) return null
+        return PowRegions.egressRegion(record.substringAfter(':', ""))
+    }
 
     fun loadRttMs(prefs: android.content.SharedPreferences, netKey: String): Long? =
         runCatching { prefs.getLong(KEY_PREFIX_RTT + netKey, 0L) }.getOrNull()?.takeIf { it > 0L }
@@ -153,6 +152,7 @@ internal object PowNetworkScoreboard {
                 key.startsWith(KEY_PREFIX_STRAT_SHAPE) ||
                 key.startsWith(KEY_PREFIX_RTT) ||
                 key.startsWith(KEY_PREFIX_REGION) ||
+                key.startsWith(LEGACY_REGION_PREFIX) ||
                 key.startsWith(KEY_PREFIX_STRAT_RTT)
         }
         if (keys.isEmpty()) return 0

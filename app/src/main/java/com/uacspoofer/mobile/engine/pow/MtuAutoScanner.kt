@@ -6,18 +6,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-/**
- * User-triggered MTU scan for the PoW tunnel settings sheet.
- * Walks 1500 → 1000 (step 10), also hits the exact path budget and 1280,
- * and picks the largest value that fits. Unknown path → recommended 1280.
- */
 object MtuAutoScanner {
-    /** Allowed manual / scanned values persisted in PoW settings. */
     const val MIN_SAVED = 1_000
     const val MAX_SAVED = 1_500
     const val SCAN_STEP = 10
 
-    /** Typical VPN encapsulation overhead (WARP / MASQUE / Psiphon). */
     private const val VPN_OVERHEAD = 80
     private const val TRY_DELAY_MS = 45L
 
@@ -36,19 +29,11 @@ object MtuAutoScanner {
         cm.getLinkProperties(network)?.mtu ?: 0
     }.getOrDefault(0)
 
-    /**
-     * Path budget = underlying link MTU minus VPN overhead.
-     * When the link MTU is unknown, budget stays at the recommended 1280.
-     */
     fun pathBudget(networkMtu: Int): Int = when (networkMtu) {
         in 576..9_000 -> (networkMtu - VPN_OVERHEAD).coerceIn(MIN_SAVED, MAX_SAVED)
         else -> PowTunRelayConfig.DEFAULT_MTU
     }
 
-    /**
-     * Full sweep list: 1500, 1490, …, 1000, plus exact [budget] and 1280 if missing.
-     * Sorted largest-first so the first fit is the best MTU.
-     */
     fun sweepValues(budget: Int = MAX_SAVED): List<Int> {
         val values = linkedSetOf<Int>()
         var v = MAX_SAVED

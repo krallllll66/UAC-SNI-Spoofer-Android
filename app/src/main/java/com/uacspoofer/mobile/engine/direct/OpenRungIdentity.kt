@@ -31,7 +31,6 @@ internal data class OpenRungIdentityStatus(
     val serverName: String = "",
 )
 
-/** Stores display metadata. Bearer tokens and relay credentials stay in the broker session. */
 internal object OpenRungIdentity {
     private const val ALIAS = "uac.direct.openrung.identity.v1"
     val revision = MutableStateFlow(0L)

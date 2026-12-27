@@ -10,13 +10,6 @@ import com.uacspoofer.mobile.logging.LogSource
 import com.uacspoofer.mobile.settings.NetworkGuardSettings
 import java.io.FileDescriptor
 
-/**
- * Userspace TUN splice that sits in front of Xray / Tor tun2socks / PoW tun2socks.
- *
- * Cached flags are the only values the packet loop reads. SharedPreferences / DataStore
- * are never touched on the hot path — [applyFlags] updates the volatiles from the
- * service thread when settings change.
- */
 internal object TunPacketFilter {
     @Volatile
     var isSinkholeEnabled: Boolean = true
@@ -124,10 +117,6 @@ internal object TunPacketFilter {
         return thread
     }
 
-    /**
-     * Device → engine. IPv6 leak, QUIC, DNS sinkhole, and Anti-WebRTC run here
-     * before Xray / WARP / Tor. Cached volatiles only — no preference I/O.
-     */
     private fun forwardDeviceToEngine(tunFd: FileDescriptor, engineFd: FileDescriptor, bufferSize: Int) {
         val packet = ByteArray(bufferSize)
         val reply = ByteArray(bufferSize + 64)
@@ -190,6 +179,7 @@ internal object TunPacketFilter {
                         waitReadable(fd)
                         continue
                     }
+                    OsConstants.ENOBUFS, OsConstants.ENOMEM -> Thread.sleep(20L)
                     OsConstants.EPIPE, OsConstants.EBADF, OsConstants.ECONNRESET -> return null
                     else -> {
                         if (running) throw error
@@ -215,6 +205,7 @@ internal object TunPacketFilter {
                         waitWritable(fd)
                         continue
                     }
+                    OsConstants.EINVAL, OsConstants.ENOBUFS, OsConstants.ENOMEM, OsConstants.EIO -> return
                     OsConstants.EPIPE, OsConstants.EBADF, OsConstants.ECONNRESET -> return
                     else -> {
                         if (running) throw error

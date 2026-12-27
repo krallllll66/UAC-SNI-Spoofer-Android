@@ -32,8 +32,6 @@ if (-not (Test-Path (Join-Path $src ".git"))) {
 
 $lwip = Join-Path $src "third-part\lwip"
 
-# Backport eGavr's lwIP teardown (heiher/lwip #8 and #9) and the HEV call
-# (heiher/hev-socks5-tunnel #336), including failed tunnel initialization.
 if (-not (Select-String -Path (Join-Path $lwip "src\core\init.c") -SimpleMatch "lwip_fini(void)" -Quiet)) {
     & git -C $lwip apply (Join-Path $PSScriptRoot "patches\lwip-session-cleanup.patch")
     if ($LASTEXITCODE -ne 0) { throw "lwIP cleanup backport failed" }

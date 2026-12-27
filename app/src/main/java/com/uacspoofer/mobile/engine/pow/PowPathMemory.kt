@@ -9,17 +9,19 @@ internal data class PowLearnedPathSnapshot(
     val masqueLastPeer: String?,
     val wowLastPeer: String?,
     val masqueCachedGateways: List<String>,
+    val wireGuardLastPeer: String? = null,
 ) {
     val isEmpty: Boolean
         get() = globalOuter.isNullOrBlank() &&
             networks.isEmpty() &&
             masqueLastPeer.isNullOrBlank() &&
             wowLastPeer.isNullOrBlank() &&
+            wireGuardLastPeer.isNullOrBlank() &&
             masqueCachedGateways.isEmpty()
 
     fun summary(): String {
         val outer = globalOuter?.let(PowCoreConfig::outerLabel)
-        val peer = masqueLastPeer ?: wowLastPeer
+        val peer = if (globalOuter == "wireguard") wireGuardLastPeer else masqueLastPeer ?: wowLastPeer
         return when {
             outer != null && peer != null -> "$outer · $peer"
             outer != null -> outer
@@ -55,6 +57,7 @@ internal object PowPathMemory {
                 masqueLastPeer = parseTomlPeer(readText(PowCoreConfig.lastconnPath(app))),
                 wowLastPeer = parseTomlPeer(readText(PowCoreConfig.goolLastconnPath(app))),
                 masqueCachedGateways = parseMasqueGateways(readText(PowCoreConfig.masqueCachePath(app))),
+                wireGuardLastPeer = parseTomlPeer(readText(PowCoreConfig.wireGuardLastconnPath(app))),
             )
         }.getOrElse { PowLearnedPathSnapshot.EMPTY }
     }
@@ -66,7 +69,7 @@ internal object PowPathMemory {
             .remove("psiphon_winning_strategy_chained")
             .remove("psiphon_winning_strategy_chained_shape")
         editor.apply()
-        val files = PowCoreConfig.forgetPathMemory(context)
+        val files = PowCoreConfig.forgetPathMemory(context) + PowCoreConfig.forgetShaping(context, "pow")
         return scoreboard + files
     }
 

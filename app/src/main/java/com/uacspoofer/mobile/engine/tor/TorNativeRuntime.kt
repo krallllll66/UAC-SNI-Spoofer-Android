@@ -3,6 +3,8 @@ package com.uacspoofer.mobile.engine.tor
 import android.content.Context
 import android.os.Build
 import android.system.Os
+import com.uacspoofer.mobile.platform.NativePrograms
+import com.uacspoofer.mobile.platform.TorPlatform
 import java.io.File
 import java.util.zip.ZipFile
 
@@ -11,11 +13,6 @@ internal data class TorInstalledRuntime(
     val webtunnel: File,
 )
 
-/**
- * Prefer PackageManager-extracted JNI libs. App-copied files under filesDir cannot be
- * executed on Android 10+ (W^X); those copies are only a space-free fallback and must
- * still be launched through the system linker.
- */
 internal object TorNativeRuntime {
     fun install(context: Context): TorInstalledRuntime {
         val binDir = File(context.filesDir, "tor/bin").apply { mkdirs() }
@@ -26,8 +23,10 @@ internal object TorNativeRuntime {
     }
 
     private fun resolve(context: Context, nativeName: String, fallback: File): File {
-        val native = File(context.applicationInfo.nativeLibraryDir, nativeName)
-        if (native.isFile && native.length() > 0L && !native.absolutePath.any { it.isWhitespace() }) {
+        val native = NativePrograms.file(context, nativeName)
+        if (native.isFile && native.length() > 0L &&
+            (TorPlatform.SPACES_IN_PATHS || !native.absolutePath.any { it.isWhitespace() })
+        ) {
             return native
         }
         materialize(context, nativeName, native, fallback)

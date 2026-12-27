@@ -6,7 +6,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** Last Tor connect, shown on the Tor settings status card. */
 data class TorLastConnect(
     val atMillis: Long = 0L,
     val bridgeEndpoint: String = "",
@@ -22,7 +21,7 @@ data class TorLastConnect(
     }
 }
 
-class TorEngineStore private constructor(context: Context) {
+class TorEngineStore private constructor(context: Context) : TorBridgeMemory {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val mutableSettings = MutableStateFlow(read())
@@ -40,6 +39,7 @@ class TorEngineStore private constructor(context: Context) {
         val validated = settings.validated()
         prefs.edit()
             .putString(KEY_BRIDGES, validated.bridgeLines)
+            .putString(KEY_TRANSPORT_MODE, validated.transportMode)
             .putInt(KEY_SOCKS, validated.socksPort)
             .putInt(KEY_CONTROL, validated.controlPort)
             .putString(KEY_FRAGMENT_MODE, validated.fragmentMode)
@@ -59,6 +59,7 @@ class TorEngineStore private constructor(context: Context) {
             .putBoolean(KEY_LOGCAT, validated.logcatMirror)
             .putBoolean(KEY_DUAL_GUARDS, validated.dualGuards)
             .putBoolean(KEY_THROUGHPUT, validated.throughputScoring)
+            .putBoolean(KEY_RISEUP_EXIT, validated.riseupExit)
             .putBoolean(KEY_BIG_BUFFERS, validated.bigBuffers)
             .putBoolean(KEY_FAST_RELAYS, validated.fastRelays)
             .putBoolean(KEY_MULTI_CIRCUIT, validated.multiCircuit)
@@ -79,6 +80,13 @@ class TorEngineStore private constructor(context: Context) {
         prefs.edit().putString(lastGoodKey(networkKey), trimmed).apply()
     }
 
+    fun lastHandshakeMs(networkKey: String): Int = prefs.getInt("$KEY_LAST_HANDSHAKE:$networkKey", 0)
+
+    fun saveLastHandshakeMs(networkKey: String, millis: Int) {
+        if (networkKey.isBlank() || millis <= 0) return
+        prefs.edit().putInt("$KEY_LAST_HANDSHAKE:$networkKey", millis).apply()
+    }
+
     fun saveLastConnect(last: TorLastConnect) {
         prefs.edit()
             .putLong(KEY_LAST_AT, last.atMillis)
@@ -90,28 +98,27 @@ class TorEngineStore private constructor(context: Context) {
         mutableLast.value = last
     }
 
-    /** PT refused TOR_PT_PROXY once: Auto fragment skips the local proxy from now on. */
     var ptProxyUnsupported: Boolean
         get() = prefs.getBoolean(KEY_PT_PROXY_UNSUPPORTED, false)
         set(value) { prefs.edit().putBoolean(KEY_PT_PROXY_UNSUPPORTED, value).apply() }
 
-    var refreshedBridges: String
+    override var refreshedBridges: String
         get() = prefs.getString(KEY_REFRESHED, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_REFRESHED, value).apply() }
 
 
-    /** Cached fast middle relays (comma-separated $FP) and when they were picked. */
     var fastRelayList: String
         get() = prefs.getString(KEY_FAST_RELAY_LIST, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_FAST_RELAY_LIST, value).putLong(KEY_FAST_RELAY_AT, System.currentTimeMillis()).apply() }
     val fastRelayAt: Long get() = prefs.getLong(KEY_FAST_RELAY_AT, 0L)
 
-    var lastRefreshAt: Long
+    override var lastRefreshAt: Long
         get() = prefs.getLong(KEY_REFRESHED_AT, 0L)
         set(value) { prefs.edit().putLong(KEY_REFRESHED_AT, value).apply() }
 
     private fun read(): TorEngineSettings = TorEngineSettings(
         bridgeLines = prefs.getString(KEY_BRIDGES, "").orEmpty(),
+        transportMode = prefs.getString(KEY_TRANSPORT_MODE, TorEngineSettings.TRANSPORT_AUTO).orEmpty(),
         socksPort = prefs.getInt(KEY_SOCKS, TorEngineSettings.SOCKS_PORT),
         controlPort = prefs.getInt(KEY_CONTROL, TorEngineSettings.CONTROL_PORT),
         fragmentMode = prefs.getString(KEY_FRAGMENT_MODE, null)
@@ -127,11 +134,12 @@ class TorEngineStore private constructor(context: Context) {
         singleProcess = prefs.getBoolean(KEY_SINGLE_PROCESS, true),
         stageTimeouts = prefs.getBoolean(KEY_STAGE_TIMEOUTS, true),
         watchdog = prefs.getBoolean(KEY_WATCHDOG, true),
-        bridgeRefresh = prefs.getBoolean(KEY_BRIDGE_REFRESH, false),
+        bridgeRefresh = prefs.getBoolean(KEY_BRIDGE_REFRESH, true),
         bridgeRefreshUrl = prefs.getString(KEY_BRIDGE_REFRESH_URL, "").orEmpty(),
         logcatMirror = prefs.getBoolean(KEY_LOGCAT, true),
         dualGuards = prefs.getBoolean(KEY_DUAL_GUARDS, true),
         throughputScoring = prefs.getBoolean(KEY_THROUGHPUT, true),
+        riseupExit = prefs.getBoolean(KEY_RISEUP_EXIT, false),
         bigBuffers = prefs.getBoolean(KEY_BIG_BUFFERS, true),
         fastRelays = prefs.getBoolean(KEY_FAST_RELAYS, true),
         multiCircuit = prefs.getBoolean(KEY_MULTI_CIRCUIT, true),
@@ -152,6 +160,8 @@ class TorEngineStore private constructor(context: Context) {
     companion object {
         internal const val PREFS = "tor_engine_v1"
         private const val KEY_BRIDGES = "bridge_lines"
+        private const val KEY_LAST_HANDSHAKE = "last_handshake_ms"
+        private const val KEY_TRANSPORT_MODE = "transport_mode"
         private const val KEY_SOCKS = "socks_port"
         private const val KEY_CONTROL = "control_port"
         private const val KEY_FRAGMENT = "fragment_enabled"
@@ -172,6 +182,7 @@ class TorEngineStore private constructor(context: Context) {
         private const val KEY_LOGCAT = "logcat_mirror"
         private const val KEY_DUAL_GUARDS = "dual_guards"
         private const val KEY_THROUGHPUT = "throughput_scoring"
+        private const val KEY_RISEUP_EXIT = "riseup_exit"
         private const val KEY_BIG_BUFFERS = "big_buffers"
         private const val KEY_FAST_RELAYS = "fast_relays"
         private const val KEY_MULTI_CIRCUIT = "multi_circuit"

@@ -110,15 +110,12 @@ pub struct FragmentingStream<S> {
     cfg: FragmentConfig,
     fragmenting: bool,
     pending_delay: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// OOB desync of the first write (see `crate::oob`).
     oob: OobState,
 }
 
 enum OobState {
     Off,
-    /// Next non-trivial write is the ClientHello: send its desync prefix.
     Prefix(crate::oob::OobMethod, String),
-    /// Prefix sent; wait, then send `buf[resume..]` normally.
     Pause(Pin<Box<tokio::time::Sleep>>, usize),
 }
 
@@ -133,7 +130,6 @@ impl<S> FragmentingStream<S> {
         }
     }
 
-    /// The first write goes out with an OOB desync `method`; no fragmenting.
     pub fn with_oob(mut self, method: crate::oob::OobMethod, sni_host: &str) -> Self {
         self.oob = OobState::Prefix(method, sni_host.to_string());
         self.fragmenting = false;
@@ -188,7 +184,6 @@ where
             }
         }
         if let OobState::Pause(sleep, resume) = &mut this.oob {
-            // The caller retries the same hello buffer until bytes are taken.
             if sleep.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
             }
@@ -197,8 +192,6 @@ where
             return match Pin::new(&mut this.inner).poll_write(cx, &buf[resume..]) {
                 Poll::Ready(Ok(n)) => Poll::Ready(Ok(resume + n)),
                 Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                // Bytes before `resume` already left; report them. With
-                // resume 0 nothing was taken yet: the retry writes normally.
                 Poll::Pending if resume > 0 => Poll::Ready(Ok(resume)),
                 Poll::Pending => Poll::Pending,
             };

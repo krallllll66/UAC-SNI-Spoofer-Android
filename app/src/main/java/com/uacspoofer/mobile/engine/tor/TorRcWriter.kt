@@ -12,8 +12,8 @@ internal object TorRcWriter {
         noticeLog: File? = null,
         geoIpFile: File? = null,
         geoIp6File: File? = null,
-        fragmentProxyPort: Int = 0,
         hashedControlPassword: String = "",
+        slowLine: Boolean = false,
     ): String {
         val validated = settings.validated()
         val execTokens = pluginExecTokens
@@ -25,7 +25,6 @@ internal object TorRcWriter {
             appendLine("DataDirectory ${dataDirectory.absolutePath}")
             appendLine("RunAsDaemon 0")
             appendLine("ClientOnly 1")
-            // Warm start: keep consensus / microdescs / guard state on disk.
             appendLine("AvoidDiskWrites 0")
             if (geoIpFile != null) {
                 appendLine("GeoIPFile ${geoIpFile.absolutePath}")
@@ -46,7 +45,7 @@ internal object TorRcWriter {
             appendLine("DormantCanceledByStartup 1")
             appendLine("DormantClientTimeout $DORMANT_MINUTES minutes")
             appendLine("LearnCircuitBuildTimeout 1")
-            appendLine("CircuitBuildTimeout 30")
+            appendLine("CircuitBuildTimeout ${if (slowLine) 30 else 12}")
             appendLine("KeepalivePeriod 60")
             appendLine("ConfluxEnabled 1")
             if (validated.reducedPadding) {
@@ -56,12 +55,7 @@ internal object TorRcWriter {
             appendLine("FetchDirInfoExtraEarly 1")
             appendLine("FetchUselessDescriptors 0")
             appendLine("DownloadExtraInfo 0")
-            if (validated.fragmentEnabled) {
-                appendLine(
-                    "# uac-webtunnel-fragment mode=${validated.fragmentMode} packet=${validated.fragmentPacket} " +
-                        "length=${validated.fragmentLength} delay=${validated.fragmentDelayMs} proxy=$fragmentProxyPort",
-                )
-            }
+            appendLine("__ReloadTorrcOnSIGHUP 0")
             exitLines(validated).forEach(::appendLine)
             if (bridges.isNotEmpty()) {
                 val plugin = webtunnelPlugin
@@ -76,17 +70,22 @@ internal object TorRcWriter {
                     appendLine("NumPrimaryGuards 2")
                     appendLine("ConfluxClientUX throughput")
                 }
-                if (fragmentProxyPort > 0) {
-                    // Reaches the PT as TOR_PT_PROXY; only the WebTunnel HTTPS hop goes through it.
-                    appendLine("Socks5Proxy 127.0.0.1:$fragmentProxyPort")
-                }
-                appendLine("ClientTransportPlugin webtunnel exec ${tokens.joinToString(" ")}")
+                appendLine(
+                    "ClientTransportPlugin ${TorTransport.entries.joinToString(",") { it.id }} exec " +
+                        (tokens + pluginFlags(validated)).joinToString(" "),
+                )
                 bridges.forEach { bridge ->
                     appendLine(bridge.torrcLine())
                 }
             }
         }
     }
+
+    fun pluginFlags(settings: TorEngineSettings): List<String> = listOf(
+        "-frag=${settings.fragmentMode}",
+        "-fraglen=${settings.fragmentLength}",
+        "-fragdelay=${settings.fragmentDelayMs}",
+    )
 
     fun exitLines(settings: TorEngineSettings): List<String> {
         val exitCountry = settings.exitCountryCode

@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,6 +45,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -58,6 +61,10 @@ import com.uacspoofer.mobile.ui.theme.UacColors
 import com.uacspoofer.mobile.vpn.ConnectRescuePhase
 import com.uacspoofer.mobile.vpn.ConnectRescueSnapshot
 import com.uacspoofer.mobile.vpn.ConnectRescueStore
+import com.uacspoofer.mobile.vpn.EngineLadder
+import com.uacspoofer.mobile.vpn.EngineLadderPhase
+import com.uacspoofer.mobile.vpn.EngineLadderSnapshot
+import com.uacspoofer.mobile.vpn.EngineLadderStore
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -93,6 +100,102 @@ internal fun ConnectRescueOverlay(modifier: Modifier = Modifier) {
         ),
     ) {
         ConnectRescueCard(snapshot)
+    }
+}
+
+@Composable
+internal fun EngineLadderNotice(modifier: Modifier = Modifier) {
+    val notice by EngineLadderStore.notice.collectAsStateWithLifecycle()
+    LaunchedEffect(notice.id, notice.phase) {
+        if (notice.phase == EngineLadderPhase.REASON) {
+            delay(10_000L)
+            EngineLadderStore.clearIf(notice.id)
+        }
+    }
+    // The card keeps its last text while it goes out.
+    val visible = notice.phase == EngineLadderPhase.SWITCHING || notice.phase == EngineLadderPhase.REASON
+    val last = remember { arrayOfNulls<EngineLadderSnapshot>(1) }
+    if (visible) last[0] = notice
+    val shown = last[0] ?: notice
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = UacMotion.expandIn,
+        exit = UacMotion.collapseOut,
+    ) {
+        EngineLadderCard(shown)
+    }
+}
+
+@Composable
+private fun EngineLadderCard(notice: EngineLadderSnapshot) {
+    val localizedFont = homeLocalizedFont()
+    val accent = if (notice.phase == EngineLadderPhase.REASON) RescueLiveGreen else UacColors.ConnectingCyan
+    val text = if (notice.phase == EngineLadderPhase.REASON) {
+        homeText(
+            EngineLadder.reasonText(false, notice.from, notice.to),
+            EngineLadder.reasonText(true, notice.from, notice.to),
+        )
+    } else {
+        homeText(
+            EngineLadder.switchingText(false, notice.from, notice.to),
+            EngineLadder.switchingText(true, notice.from, notice.to),
+        )
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 22.dp)
+            .widthIn(max = 420.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.linearGradient(
+                        listOf(Color(0xF20A1623), Color(0xF00B1F2C), Color(0xF207131F)),
+                    ),
+                    RescueCardShape,
+                )
+                .border(1.dp, accent.copy(alpha = 0.34f), RescueCardShape)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Text(
+                text,
+                color = Color.White,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = localizedFont,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (notice.phase == EngineLadderPhase.SWITCHING && !notice.refused) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.dp, accent.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button, onClick = EngineLadderStore::refuse),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        homeText(EngineLadder.refuseText(false), EngineLadder.refuseText(true)),
+                        color = accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = localizedFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 

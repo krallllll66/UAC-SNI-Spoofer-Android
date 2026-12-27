@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,8 +10,13 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::masque::{self, CapsuleParser};
 use crate::noize::{self, NoizeConfig};
+use crate::opener::{self, StunOpener};
 use crate::tls::{self, TlsParams};
 use crate::{consts, error::AetherError, error::Result};
+
+#[path = "h3_rescue.rs"]
+mod rescue;
+use rescue::Rescue;
 
 pub const MAX_DATAGRAM_SIZE: usize = 1350;
 pub(crate) const H3_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,7 +48,6 @@ async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
 
 #[derive(Debug, Clone)]
 pub enum Control {
-    Migrate,
     Close,
 }
 
@@ -68,6 +71,7 @@ pub struct TunnelConfig {
     pub local_ipv4: Ipv4Addr,
     pub quiet: bool,
     pub experimental_h3: bool,
+    pub stun_opener: bool,
 }
 
 fn validation_timeout() -> Duration {
@@ -83,8 +87,6 @@ fn data_check_enabled_for(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true") | Some("yes") | Some("on"))
 }
 
-/// `AETHER_QUIC_TUNED=1`: BBRv2, paced sending and short DATAGRAM queues.
-/// Read once when a tunnel starts.
 fn quic_tuned_for(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1") | Some("true") | Some("on"))
 }
@@ -93,8 +95,6 @@ fn quic_tuned_enabled() -> bool {
     quic_tuned_for(std::env::var("AETHER_QUIC_TUNED").ok().as_deref())
 }
 
-/// Packets quiche releases ahead of their pacing time (`SendInfo::at`) are
-/// held here until due. Off: everything goes out at once, as before.
 struct Pacer {
     enabled: bool,
     held: Vec<u8>,
@@ -102,7 +102,6 @@ struct Pacer {
     held_info: Option<quiche::SendInfo>,
 }
 
-/// Sending this close to the release time is fine; tokio timers are 1ms.
 const PACING_GRANULARITY: Duration = Duration::from_millis(1);
 
 impl Pacer {
@@ -115,7 +114,6 @@ impl Pacer {
         }
     }
 
-    /// When the held packet is due, if one is waiting.
     fn due(&self) -> Option<Instant> {
         self.held_info.as_ref().map(|info| info.at)
     }
@@ -138,17 +136,6 @@ fn data_check_enabled() -> bool {
 
 const DATA_PROBE_REQUIRED_SUCCESSES: u32 = 2;
 
-/// How many packets one `select!` wake-up may move in a single direction.
-///
-/// The loop used to move exactly one packet per wake-up, then run the whole
-/// tail — `poll_h3`, `drain_datagrams`, `flush` — for that one packet. At
-/// 100 Mbps a 1350-byte path carries roughly 9 000 packets/second, so the tail
-/// ran 9 000 times a second and `flush` allocated a fresh 1350-byte buffer each
-/// time. Draining what is already queued before running the tail amortises it.
-///
-/// Bounded, not unbounded: an unbounded drain would let a fast download hold the
-/// loop indefinitely and starve the timeout branch, which is how the connection
-/// loses its loss-detection timers.
 const PACKET_BATCH: usize = 32;
 
 pub struct Channels {
@@ -197,8 +184,21 @@ impl Internals {
 pub(crate) type NetPacket = (SocketAddr, SocketAddr, Vec<u8>);
 
 enum Network {
-    Native(HashMap<SocketAddr, Arc<UdpSocket>>),
+    Native {
+        sock: Arc<UdpSocket>,
+        stun: Option<StunOpener>,
+        rescue: Option<Rescue>,
+    },
     Carried(crate::h3_carrier::CarrierSocket),
+}
+
+impl Network {
+    fn rescue(&mut self) -> Option<&mut Rescue> {
+        match self {
+            Self::Native { rescue, .. } => rescue.as_mut(),
+            Self::Carried(_) => None,
+        }
+    }
 }
 
 fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
@@ -239,6 +239,8 @@ fn spawn_reader(
     local: SocketAddr,
     tx: mpsc::Sender<NetPacket>,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(windows)]
+    crate::platform::ignore_icmp_errors(&*sock);
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         loop {
@@ -263,7 +265,6 @@ fn carried_path(
     peer: SocketAddr,
     tx: mpsc::Sender<NetPacket>,
 ) -> Result<(SocketAddr, Network)> {
-    // quiche needs a stable path identifier. The carrier owns the actual UDP port.
     let local = bind_addr_for(&peer);
     Ok((local, Network::Carried(carrier.open(peer, local, tx)?)))
 }
@@ -279,14 +280,35 @@ pub async fn run(
 
 pub(crate) async fn run_with_carrier(
     cfg: TunnelConfig,
-    mut internals: Internals,
+    internals: Internals,
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
     ready_tx: Option<oneshot::Sender<()>>,
     carrier: Option<crate::h3_carrier::Carrier>,
 ) -> Result<()> {
+    let publish_ready = !cfg.experimental_h3 && !cfg.stun_opener;
+    run_session(cfg, internals, addr_tx, ready_tx, carrier, publish_ready).await
+}
+
+#[cfg(any(feature = "pow", feature = "direct-support"))]
+pub(crate) async fn run_unpublished(
+    cfg: TunnelConfig,
+    internals: Internals,
+    addr_tx: mpsc::Sender<AssignedAddr>,
+    ready_tx: oneshot::Sender<()>,
+) -> Result<()> {
+    run_session(cfg, internals, Some(addr_tx), Some(ready_tx), None, false).await
+}
+
+async fn run_session(
+    cfg: TunnelConfig,
+    mut internals: Internals,
+    addr_tx: Option<mpsc::Sender<AssignedAddr>>,
+    ready_tx: Option<oneshot::Sender<()>>,
+    carrier: Option<crate::h3_carrier::Carrier>,
+    publish_ready: bool,
+) -> Result<()> {
     let peer = cfg.peer;
     let quiet = cfg.quiet;
-    // Experimental H3 checks real traffic on the live netstack after CONNECT-IP.
     let data_check = !cfg.experimental_h3 && data_check_enabled();
     let tuned = quic_tuned_enabled();
     let mut pacer = Pacer::new(tuned);
@@ -304,13 +326,20 @@ pub(crate) async fn run_with_carrier(
         carried_path(carrier, peer, net_tx.clone())?
     } else {
         let sock = bind_udp_fast(bind_addr_for(&peer)).await?;
+        #[cfg(windows)]
+        crate::underlay::bind(&sock, peer.ip())?;
         if cfg.experimental_h3 {
             sock.connect(peer).await?;
         }
         let local = sock.local_addr()?;
         let sock = Arc::new(sock);
         readers.push(spawn_reader(sock.clone(), local, net_tx.clone()));
-        (local, Network::Native(HashMap::from([(local, sock)])))
+        let network = Network::Native {
+            sock,
+            stun: cfg.stun_opener.then(StunOpener::new),
+            rescue: cfg.stun_opener.then(|| Rescue::new(net_tx.clone())),
+        };
+        (local, network)
     };
 
     let mut config = tls::build_config(&TlsParams {
@@ -352,12 +381,15 @@ pub(crate) async fn run_with_carrier(
     let mut established_ever = false;
     let mut ech_retried = false;
 
-    if let Network::Native(sockets) = &network {
-        noize::pre_handshake(&sockets[&local], peer, &cfg.noize).await;
+    if let Network::Native { sock, stun, .. } = &mut network {
+        if let Some(stun) = stun {
+            stun.open(sock, peer).await;
+        }
+        noize::pre_handshake(sock, peer, &cfg.noize).await;
     }
 
     let mut send_buf = vec![0u8; MAX_DATAGRAM_SIZE];
-    flush(&mut conn, &network, &mut send_buf, &mut pacer).await?;
+    flush(&mut conn, &mut network, &mut send_buf, &mut pacer).await?;
 
     let mut out_buf = vec![0u8; 65535];
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
@@ -388,20 +420,8 @@ pub(crate) async fn run_with_carrier(
         }
 
         let timeout = conn.timeout();
+        let rescue_due = network.rescue().and_then(|rescue| rescue.due());
 
-        // NOT `biased`. With biased polling tokio takes the first ready arm in
-        // declaration order, and `net_rx` is never empty during a download — so
-        // the arms below it (device traffic out, and `conn.on_timeout()`) were
-        // never polled at all. Two things broke as a result:
-        //
-        //   * the device's own TCP ACKs could not leave the phone, so every
-        //     download collapsed to a stall-and-recover crawl;
-        //   * QUIC loss detection never ran, so a lost packet was only noticed
-        //     when the peer happened to retransmit.
-        //
-        // Unbiased polling starts at a random arm each time, so every arm makes
-        // progress. `PACKET_BATCH` is what keeps that efficient: each arm drains
-        // a bounded burst per wake-up instead of one packet.
         tokio::select! {
             _ = keepalive_interval.tick() => {
                 if conn.is_established() {
@@ -411,6 +431,9 @@ pub(crate) async fn run_with_carrier(
                     if let Err(e) = conn.send_ack_eliciting() {
                         log::debug!("keepalive ping failed: {e}");
                     }
+                    if let Some(rescue) = network.rescue().filter(|_| ready_fired) {
+                        rescue.asked(&conn);
+                    }
                 }
             }
 
@@ -418,7 +441,7 @@ pub(crate) async fn run_with_carrier(
                 log_h3_path(peer, "timeout", &conn);
                 let stage = if established_ever { "B CONNECT-IP" } else { "A QUIC handshake" };
                 let _ = conn.close(false, 0, b"startup timeout");
-                let _ = flush(&mut conn, &network, &mut send_buf, &mut pacer).await;
+                let _ = flush(&mut conn, &mut network, &mut send_buf, &mut pacer).await;
                 return Err(AetherError::Masque(format!("{stage}: timed out after {H3_STAGE_TIMEOUT:?}")));
             }
 
@@ -435,30 +458,25 @@ pub(crate) async fn run_with_carrier(
                 }
             }
 
-            Some((to_local, from, mut data)) = net_rx.recv() => {
+            _ = sleep_until_opt(rescue_due), if rescue_due.is_some() => {
+                if let Some(rescue) = network.rescue() {
+                    rescue.step(&mut conn, peer, &mut send_buf).await;
+                }
+            }
+
+            Some(packet) = net_rx.recv() => {
                 if log::log_enabled!(log::Level::Trace) {
+                    let (_, from, data) = &packet;
                     let mut hdr_buf = data.clone();
                     if let Ok(hdr) = quiche::Header::from_slice(&mut hdr_buf, quiche::MAX_CONN_ID_LEN) {
                         log::trace!("recv {} bytes type={:?} version=0x{:x} from {}", data.len(), hdr.ty, hdr.version, from);
                     }
                 }
-                let info = quiche::RecvInfo { from, to: to_local };
-                if let Err(e) = conn.recv(&mut data, info) {
-                    log::trace!("recv error: {e}");
-                }
+                take_in(&mut conn, &mut network, local, packet);
 
-                // Drain whatever else the socket reader already has queued before
-                // falling through to poll_h3/drain_datagrams/flush. Under load the
-                // channel is never empty, so without this the expensive tail runs
-                // once per received packet.
                 for _ in 1..PACKET_BATCH {
                     match net_rx.try_recv() {
-                        Ok((to_local, from, mut data)) => {
-                            let info = quiche::RecvInfo { from, to: to_local };
-                            if let Err(e) = conn.recv(&mut data, info) {
-                                log::trace!("recv error: {e}");
-                            }
-                        }
+                        Ok(packet) => take_in(&mut conn, &mut network, local, packet),
                         Err(_) => break,
                     }
                 }
@@ -466,13 +484,6 @@ pub(crate) async fn run_with_carrier(
 
             ctrl = internals.ctrl_rx.recv(), if ctrl_open => {
                 match ctrl {
-                    Some(Control::Migrate) => {
-                        if let Network::Native(sockets) = &mut network {
-                            if let Err(e) = do_migrate(&mut conn, peer, sockets, &net_tx, &mut readers).await {
-                                log::warn!("migration failed: {e}");
-                            }
-                        }
-                    }
                     Some(Control::Close) => {
                         ctrl_open = false;
                         let _ = conn.close(true, 0x00, b"bye");
@@ -487,39 +498,21 @@ pub(crate) async fn run_with_carrier(
             pkt = internals.outbound_rx.recv(), if outbound_open => {
                 match pkt {
                     Some(ip_packet) => {
-                        // Only carry device traffic once the edge has accepted the
-                        // CONNECT-IP request. Before that the packets are
-                        // undeliverable *and* actively harmful:
-                        //
-                        // Android brings the TUN up before the tunnel exists, so by
-                        // the time this connection is dialled the kernel already
-                        // holds seconds of the whole device's traffic. The instant
-                        // `req_stream` became Some, that entire backlog used to be
-                        // encoded into QUIC DATAGRAMs on a brand-new connection
-                        // whose congestion window is still at its initial value —
-                        // starving the very CONNECT-IP request whose response we
-                        // are waiting for. Field log: the same gateway answered a
-                        // 2-second pre-flight verify, then the real tunnel sat for
-                        // the full 30s startup timeout and only connected on the
-                        // retry, when the backlog had already been drained.
-                        //
-                        // Keep draining the channel so the TUN reader never blocks;
-                        // just do not hand the packets to QUIC yet.
+                        let mut handed_over = false;
                         match (req_stream, ready_fired) {
                             (Some(sid), true) => match masque::encode_ip_datagram(sid, &ip_packet) {
-                                Ok(framed) => {
-                                    if let Err(e) = conn.dgram_send(&framed) {
-                                        log::trace!("dgram_send: {e}");
-                                    }
-                                }
+                                Ok(framed) => match conn.dgram_send(&framed) {
+                                    Ok(()) => handed_over = true,
+                                    Err(e) => log::trace!("dgram_send: {e}"),
+                                },
                                 Err(e) => log::trace!("encap: {e}"),
                             },
                             _ => predelivery_drops += 1,
                         }
+                        if let Some(rescue) = network.rescue().filter(|_| handed_over) {
+                            rescue.asked(&conn);
+                        }
 
-                        // Same batching as the inbound arm: during an upload the
-                        // TUN reader keeps this channel full, and one packet per
-                        // wake-up is what made the upload direction slow.
                         if let (Some(sid), true) = (req_stream, ready_fired) {
                             for _ in 1..PACKET_BATCH {
                                 match internals.outbound_rx.try_recv() {
@@ -548,7 +541,6 @@ pub(crate) async fn run_with_carrier(
                 conn.on_timeout();
             }
 
-            // Tuned only: a paced packet is due; flush below sends it.
             _ = sleep_until_opt(pacer.due()), if pacer.due().is_some() => {}
         }
 
@@ -587,6 +579,14 @@ pub(crate) async fn run_with_carrier(
             log_or_debug(quiet, format!("connect-ip request sent on stream {sid}"));
             req_stream = Some(sid);
             h3_conn = Some(h3c);
+            if network.rescue().is_some() {
+                while conn.scids_left() > 0 {
+                    let id = random_scid();
+                    if conn.new_scid(&quiche::ConnectionId::from_ref(&id), rand::random(), false).is_err() {
+                        break;
+                    }
+                }
+            }
 
             if data_check {
                 validate_deadline = Some(Instant::now() + validation_timeout());
@@ -619,7 +619,7 @@ pub(crate) async fn run_with_carrier(
         }
         if connect_ip_ok && !data_check && !ready_fired {
             ready_fired = true;
-            if !cfg.experimental_h3 {
+            if publish_ready {
                 crate::ffi::mark_ready();
             }
             if predelivery_drops > 0 {
@@ -651,7 +651,9 @@ pub(crate) async fn run_with_carrier(
             if validate_successes >= DATA_PROBE_REQUIRED_SUCCESSES {
                 ready_fired = true;
                 validate_deadline = None;
-                crate::ffi::mark_ready();
+                if publish_ready {
+                    crate::ffi::mark_ready();
+                }
                 if predelivery_drops > 0 {
                     log_or_debug(
                         quiet,
@@ -671,7 +673,7 @@ pub(crate) async fn run_with_carrier(
             }
         }
 
-        flush(&mut conn, &network, &mut send_buf, &mut pacer).await?;
+        flush(&mut conn, &mut network, &mut send_buf, &mut pacer).await?;
 
         if conn.is_closed() {
             if !established_ever && !ech_retried && current_ech.is_some() {
@@ -693,9 +695,8 @@ pub(crate) async fn run_with_carrier(
                     h3_conn = None;
                     req_stream = None;
                     capsules = CapsuleParser::new();
-                    // A packet held for the old connection must not leak out.
                     pacer.held_info = None;
-                    flush(&mut conn, &network, &mut send_buf, &mut pacer).await?;
+                    flush(&mut conn, &mut network, &mut send_buf, &mut pacer).await?;
                     continue;
                 }
             }
@@ -923,22 +924,18 @@ fn drain_datagrams(
     delivered
 }
 
-/// Drain quiche's send queue onto the wire.
-///
-/// The scratch buffer is caller-owned on purpose. This runs once per loop
-/// iteration — thousands of times a second on a fast tunnel — and allocating a
-/// fresh 1350-byte `Vec` each call put a hot allocation directly in the data
-/// path.
 async fn send_packet(
-    network: &Network,
+    network: &mut Network,
     data: &[u8],
     send_info: &quiche::SendInfo,
 ) -> Result<()> {
     match network {
-        Network::Native(sockets) => {
-            if let Some(sock) = sockets.get(&send_info.from).or_else(|| sockets.values().next()) {
-                sock.send_to(data, send_info.to).await?;
+        Network::Native { sock, stun, rescue } => {
+            let sock = rescue.as_ref().and_then(Rescue::port).unwrap_or(sock);
+            if let Some(stun) = stun {
+                stun.before_packet(sock, send_info.to).await;
             }
+            sock.send_to(data, send_info.to).await?;
         }
         Network::Carried(socket) => {
             socket.send(send_info.to, data).await?;
@@ -949,7 +946,7 @@ async fn send_packet(
 
 async fn flush(
     conn: &mut quiche::Connection,
-    network: &Network,
+    network: &mut Network,
     out: &mut [u8],
     pacer: &mut Pacer,
 ) -> Result<()> {
@@ -969,13 +966,9 @@ async fn flush(
     Ok(())
 }
 
-/// Tuned flush: honours `SendInfo::at`. A packet whose release time is still
-/// ahead is parked in the pacer and the main loop wakes when it is due, so
-/// receiving and timers keep running in the meantime. Nothing new is built
-/// while a packet is parked, which is what spreads a burst over time.
 async fn flush_paced(
     conn: &mut quiche::Connection,
-    network: &Network,
+    network: &mut Network,
     out: &mut [u8],
     pacer: &mut Pacer,
 ) -> Result<()> {
@@ -1005,29 +998,17 @@ async fn flush_paced(
     Ok(())
 }
 
-async fn do_migrate(
-    conn: &mut quiche::Connection,
-    peer: SocketAddr,
-    sockets: &mut HashMap<SocketAddr, Arc<UdpSocket>>,
-    net_tx: &mpsc::Sender<NetPacket>,
-    readers: &mut ReaderGuard,
-) -> Result<()> {
-    if conn.available_dcids() == 0 {
-        return Err(AetherError::Other("no spare dcids for migration".into()));
+fn take_in(conn: &mut quiche::Connection, network: &mut Network, local: SocketAddr, (to, from, mut data): NetPacket) {
+    let rescue = network.rescue();
+    let before = rescue.as_ref().filter(|rescue| rescue.searching()).map(|_| conn.stats().recv);
+    if let Err(e) = conn.recv(&mut data, quiche::RecvInfo { from, to: local }) {
+        log::trace!("recv error: {e}");
     }
-
-    let new_sock = bind_udp_fast(bind_addr_for(&peer)).await?;
-    let new_local = new_sock.local_addr()?;
-    let new_sock = Arc::new(new_sock);
-
-    sockets.insert(new_local, new_sock.clone());
-    readers.push(spawn_reader(new_sock, new_local, net_tx.clone()));
-
-    conn.probe_path(new_local, peer)?;
-    let seq = conn.migrate_source(new_local)?;
-    log::info!("migrated to local {new_local} (path seq {seq})");
-
-    Ok(())
+    if let Some(rescue) = rescue {
+        if before.map_or(true, |before| conn.stats().recv != before) && rescue.heard(to) {
+            let _ = conn.send_ack_eliciting();
+        }
+    }
 }
 
 pub fn default_authority() -> &'static str {
@@ -1058,12 +1039,27 @@ pub struct VerifyParams {
 }
 
 pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
+    verify_masque_inner(p, data_check_enabled(), false).await
+}
+
+#[cfg(feature = "pow")]
+pub(crate) async fn verify_masque_data_with_stun(p: &VerifyParams) -> Result<Duration> {
+    verify_masque_inner(p, true, true).await
+}
+
+async fn verify_masque_inner(
+    p: &VerifyParams,
+    data_check: bool,
+    stun_opener: bool,
+) -> Result<Duration> {
     let bind: SocketAddr = if p.peer.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
         "[::]:0".parse().unwrap()
     };
     let sock = bind_udp_fast(bind).await?;
+    #[cfg(windows)]
+    crate::underlay::bind(&sock, p.peer.ip())?;
     sock.connect(p.peer).await?;
     let local = sock.local_addr()?;
 
@@ -1087,7 +1083,6 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let mut h3_conn: Option<h3::Connection> = None;
     let mut req_stream: Option<u64> = None;
 
-    let data_check = data_check_enabled();
     let probe_packet = masque::build_dns_probe_packet(p.local_ipv4);
     let mut connect_ip_ok = false;
     let mut last_probe = Instant::now();
@@ -1097,6 +1092,9 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let start = Instant::now();
     let deadline = start + p.timeout;
 
+    if stun_opener {
+        opener::send_stun(&sock, p.peer).await;
+    }
     noize::pre_handshake(&sock, p.peer, &p.noize).await;
 
     flush_connected(&mut conn, &sock).await?;
@@ -1105,11 +1103,6 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
 
     loop {
         if Instant::now() >= deadline {
-            // Say where the timeout happened. A timeout during the handshake
-            // means UDP/443 to this address is being dropped; a timeout after the
-            // connect-ip request means the gateway completed TLS, read our
-            // certificate and then never answered the CONNECT. The old flat
-            // "verify timeout" could not tell those apart.
             return Err(AetherError::Other(format!(
                 "verify timeout {}",
                 verify_stage(&conn, req_stream.is_some())
@@ -1241,15 +1234,6 @@ fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-/// Names the TLS alert carried inside a QUIC CRYPTO_ERROR code.
-///
-/// RFC 9001 §4.8 maps a TLS alert onto transport error code `0x100 + alert`, so
-/// the alert number is the only part of a certificate rejection that reaches us.
-/// Naming them is what makes the log actionable, because they diagnose
-/// completely different problems: `certificate_expired` means the WARP device
-/// registration needs refreshing, `unknown_ca` means the peer is not the gateway
-/// we think it is, and `handshake_failure` usually means the ClientHello never
-/// arrived intact.
 fn tls_alert_name(alert: u64) -> Option<&'static str> {
     Some(match alert {
         40 => "handshake_failure",
@@ -1297,25 +1281,8 @@ fn describe_connection_error(err: &quiche::ConnectionError) -> String {
     text
 }
 
-/// The `verify_stage` marker meaning "QUIC and TLS both completed and the
-/// connect-ip request was sent".
-///
-/// Public because `is_identity_rejection` in the dialler keys off it: on the QUIC
-/// path an authorization refusal arrives as a `CONNECTION_CLOSE` carrying TLS
-/// alert 49, with no `:status` to parse, and the *stage* is what separates that
-/// from a certificate rejected during the handshake. Sharing the constant keeps
-/// the two in step — a reworded message here would otherwise silently stop the
-/// classifier from recognising a refused identity.
 pub const CONNECT_STAGE_AFTER_REQUEST: &str = "after the connect-ip request, before any :status";
 
-/// How far the verify attempt got before it stopped.
-///
-/// The stage is the diagnostically valuable half. "Never established" means the
-/// QUIC handshake itself did not complete — UDP/443 to this address is being
-/// dropped or mangled. "After the connect-ip request" means QUIC and TLS both
-/// succeeded, the gateway read our client certificate, and it then refused or
-/// abandoned the CONNECT — a completely different problem with a completely
-/// different fix.
 fn verify_stage(conn: &quiche::Connection, connect_sent: bool) -> &'static str {
     if !conn.is_established() {
         "during the QUIC handshake"
@@ -1326,13 +1293,6 @@ fn verify_stage(conn: &quiche::Connection, connect_sent: bool) -> &'static str {
     }
 }
 
-/// Why a verify connection closed, in a form worth putting in a field log.
-///
-/// Replaces the flat `closed before data-plane confirmation`, which collapsed
-/// every one of these causes into one sentence and so could not distinguish a
-/// rejected certificate from a blocked UDP path. Both appeared identically in the
-/// Iranian logs across a hundred consecutive gateways, which made the logs
-/// unusable for deciding what to fix.
 fn verify_close_reason(conn: &quiche::Connection, connect_sent: bool) -> String {
     let stage = verify_stage(conn, connect_sent);
 
@@ -1352,20 +1312,6 @@ fn verify_close_reason(conn: &quiche::Connection, connect_sent: bool) -> String 
     format!("closed {stage}: {cause}")
 }
 
-/// End a verify connection politely instead of just dropping the socket.
-///
-/// `verify_masque` proves a gateway will serve CONNECT-IP, then the caller dials
-/// the *same* gateway again for the real tunnel. Both connections present the
-/// same client certificate, and CONNECT-IP assigns the client an IP address per
-/// session — so an abandoned verify session is not free. Without a
-/// CONNECTION_CLOSE the edge cannot know we are gone and keeps that session (and
-/// its address assignment) alive until its own idle timeout, which is the same
-/// order of magnitude as the dead air seen in the field log between a successful
-/// verify and a tunnel that never received its `:status 200`.
-///
-/// Sending CONNECTION_CLOSE costs one datagram and removes that whole class of
-/// failure. Errors are ignored on purpose: we are leaving either way, and the
-/// verdict for the caller has already been decided.
 async fn close_verify(conn: &mut quiche::Connection, sock: &UdpSocket) {
     let _ = conn.close(true, 0x00, b"verify-done");
     let _ = flush_connected(conn, sock).await;
@@ -1388,6 +1334,274 @@ async fn flush_connected(conn: &mut quiche::Connection, sock: &UdpSocket) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn an_icmp_error_does_not_stop_the_reader() {
+        let sock = Arc::new(bind_udp_fast("127.0.0.1:0".parse().unwrap()).await.unwrap());
+        let local = sock.local_addr().unwrap();
+        let closed = {
+            let gone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            gone.local_addr().unwrap()
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let reader = spawn_reader(sock.clone(), local, tx);
+        sock.send_to(b"nobody listens here", closed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let edge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        edge.send_to(b"answer", local).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(received.unwrap().expect("the reader ended").2, b"answer");
+        reader.abort();
+    }
+
+    #[cfg(feature = "pow")]
+    #[tokio::test]
+    async fn stun_opens_both_the_probe_and_live_quic_socket() {
+        async fn expect_stun_then_quic(socket: &UdpSocket) {
+            let mut packet = [0; MAX_DATAGRAM_SIZE];
+            let mut sources = Vec::new();
+            for _ in 0..2 {
+                let (len, from) = socket.recv_from(&mut packet).await.unwrap();
+                assert_eq!(&packet[..2], &[0x00, 0x01]);
+                assert_eq!(&packet[4..8], &[0x21, 0x12, 0xa4, 0x42]);
+                assert_eq!(usize::from(u16::from_be_bytes([packet[2], packet[3]])) + 20, len);
+                sources.push(from);
+            }
+            let (len, from) = socket.recv_from(&mut packet).await.unwrap();
+            assert!(sources.iter().all(|source| *source == from));
+            let header = quiche::Header::from_slice(&mut packet[..len], quiche::MAX_CONN_ID_LEN).unwrap();
+            assert_eq!(header.ty, quiche::Type::Initial);
+        }
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = receiver.local_addr().unwrap();
+        let keys = crate::account::generate_masque_keypair().unwrap();
+        let params = VerifyParams {
+            peer,
+            sni: default_sni().into(),
+            authority: default_authority().into(),
+            path: default_path().into(),
+            cert_pem: keys.cert_pem,
+            key_pem: keys.key_pem,
+            ech_config_list: None,
+            noize: NoizeConfig::off(),
+            tls_curve_preset: crate::TlsCurvePreset::Chrome,
+            timeout: Duration::from_secs(10),
+            local_ipv4: Ipv4Addr::LOCALHOST,
+        };
+        let check = tokio::time::timeout(Duration::from_secs(5), expect_stun_then_quic(&receiver));
+        tokio::select! {
+            result = check => result.expect("probe opener did not reach UDP receiver"),
+            result = verify_masque_data_with_stun(&params) => panic!("probe exited early: {result:?}"),
+        }
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = TunnelConfig {
+            peer: receiver.local_addr().unwrap(),
+            sni: params.sni,
+            authority: params.authority,
+            path: params.path,
+            cert_pem: params.cert_pem,
+            key_pem: params.key_pem,
+            ech_config_list: params.ech_config_list,
+            noize: params.noize,
+            tls_curve_preset: params.tls_curve_preset,
+            local_ipv4: params.local_ipv4,
+            quiet: true,
+            experimental_h3: false,
+            stun_opener: true,
+        };
+        let (_channels, internals) = channels();
+        let check = tokio::time::timeout(Duration::from_secs(5), expect_stun_then_quic(&receiver));
+        tokio::select! {
+            result = check => result.expect("live opener did not reach UDP receiver"),
+            result = run(cfg, internals, None, None) => panic!("tunnel exited early: {result:?}"),
+        }
+    }
+
+    #[derive(Default)]
+    struct Line {
+        silent: AtomicUsize,
+        ports: Mutex<Vec<SocketAddr>>,
+    }
+
+    impl Line {
+        fn passes(&self, port: SocketAddr) -> bool {
+            let at = self.ports.lock().unwrap().iter().position(|known| *known == port);
+            at.is_some_and(|at| at >= self.silent.load(Ordering::Relaxed))
+        }
+
+        fn opened(&self) -> usize {
+            self.ports.lock().unwrap().len()
+        }
+    }
+
+    async fn echo_server(socket: UdpSocket, line: Arc<Line>, keys: crate::account::MasqueKeyPair) {
+        let local = socket.local_addr().unwrap();
+        let mut config = tls::build_config(&TlsParams {
+            cert_pem: &keys.cert_pem, key_pem: &keys.key_pem, curve_preset: crate::TlsCurvePreset::Chrome,
+            pin_endpoint: false, expected_pins: &[],
+        }).unwrap();
+        let (mut buf, mut out) = (vec![0; 65535], vec![0; MAX_DATAGRAM_SIZE]);
+        let mut session: Option<(quiche::Connection, Option<h3::Connection>)> = None;
+        loop {
+            let timeout = session.as_ref().and_then(|(conn, _)| conn.timeout()).unwrap_or(Duration::from_secs(60));
+            match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
+                Err(_) => session.iter_mut().for_each(|(conn, _)| conn.on_timeout()),
+                Ok(received) => {
+                    let (len, from) = received.unwrap();
+                    if buf[..2] == [0, 1] && buf[4..8] == [0x21, 0x12, 0xa4, 0x42] {
+                        let mut ports = line.ports.lock().unwrap();
+                        if !ports.contains(&from) {
+                            ports.push(from);
+                        }
+                        continue;
+                    }
+                    if !line.passes(from) {
+                        continue;
+                    }
+                    let (conn, _) = session.get_or_insert_with(|| {
+                        let id = random_scid();
+                        (quiche::accept(&quiche::ConnectionId::from_ref(&id), None, local, from, &mut config).unwrap(), None)
+                    });
+                    let _ = conn.recv(&mut buf[..len], quiche::RecvInfo { from, to: local });
+                }
+            }
+            let Some((conn, web)) = &mut session else { continue };
+            if conn.is_established() && web.is_none() {
+                *web = Some(h3::Connection::with_transport(conn, &h3::Config::new().unwrap()).unwrap());
+            }
+            if let Some(web) = web {
+                while let Ok((stream, event)) = web.poll(conn) {
+                    if matches!(event, h3::Event::Headers { .. }) {
+                        web.send_response(conn, stream, &[h3::Header::new(b":status", b"200")], false).unwrap();
+                    }
+                }
+            }
+            while let Ok(len) = conn.dgram_recv(&mut buf) {
+                let _ = conn.dgram_send(&buf[..len]);
+            }
+            while let Ok((len, info)) = conn.send(&mut out) {
+                if line.passes(info.to) {
+                    socket.send_to(&out[..len], info.to).await.unwrap();
+                }
+            }
+        }
+    }
+
+    struct Tunnel {
+        line: Arc<Line>,
+        channels: Channels,
+        task: tokio::task::JoinHandle<Result<()>>,
+        _server: ReaderGuard,
+    }
+
+    impl Tunnel {
+        async fn open() -> Self {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (peer, line) = (socket.local_addr().unwrap(), Arc::new(Line::default()));
+            let mut server = ReaderGuard::default();
+            server.push(tokio::spawn(echo_server(socket, line.clone(), crate::account::generate_masque_keypair().unwrap())));
+            let keys = crate::account::generate_masque_keypair().unwrap();
+            let cfg = TunnelConfig {
+                peer, sni: default_sni().into(), authority: default_authority().into(), path: default_path().into(),
+                cert_pem: keys.cert_pem, key_pem: keys.key_pem, ech_config_list: None, noize: NoizeConfig::off(),
+                tls_curve_preset: crate::TlsCurvePreset::Chrome, local_ipv4: Ipv4Addr::LOCALHOST,
+                quiet: true, experimental_h3: false, stun_opener: true,
+            };
+            let (channels, internals) = channels();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let task = tokio::spawn(run(cfg, internals, None, Some(ready_tx)));
+            tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("the tunnel opens").unwrap();
+            Self { line, channels, task, _server: server }
+        }
+
+        async fn answered_within(&mut self, limit: Duration) -> bool {
+            while self.channels.inbound_rx.try_recv().is_ok() {}
+            let mut packet = vec![0x45u8; 60];
+            let end = Instant::now() + limit;
+            while Instant::now() < end {
+                packet[1] = packet[1].wrapping_add(1);
+                self.channels.outbound_tx.send(packet.clone()).await.expect("the tunnel lives");
+                if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(100), self.channels.inbound_rx.recv()).await {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    impl Drop for Tunnel {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_h3_session_goes_on_from_a_new_port_when_its_flow_goes_silent() {
+        let mut tunnel = Tunnel::open().await;
+        assert!(tunnel.answered_within(Duration::from_secs(2)).await);
+        assert_eq!(tunnel.line.opened(), 1);
+
+        tunnel.line.silent.store(1, Ordering::Relaxed);
+        assert!(tunnel.answered_within(Duration::from_secs(4)).await, "the session stayed silent");
+        assert!(!tunnel.task.is_finished());
+        assert!(tunnel.line.opened() >= 2);
+        for _ in 0..5 {
+            assert!(tunnel.answered_within(Duration::from_millis(500)).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_ports_are_tried_until_one_gets_through() {
+        let mut tunnel = Tunnel::open().await;
+        assert!(tunnel.answered_within(Duration::from_secs(2)).await);
+        tunnel.line.silent.store(3, Ordering::Relaxed);
+        assert!(tunnel.answered_within(Duration::from_secs(5)).await, "the session stayed silent");
+        assert!(tunnel.line.opened() >= 4);
+    }
+
+    #[tokio::test]
+    async fn a_session_is_moved_only_once() {
+        let mut tunnel = Tunnel::open().await;
+        assert!(tunnel.answered_within(Duration::from_secs(2)).await);
+        tunnel.line.silent.store(1, Ordering::Relaxed);
+        assert!(tunnel.answered_within(Duration::from_secs(4)).await);
+        let opened = tunnel.line.opened();
+        tunnel.line.silent.store(opened, Ordering::Relaxed);
+        assert!(!tunnel.answered_within(Duration::from_secs(4)).await);
+        assert_eq!(tunnel.line.opened(), opened);
+        assert!(!tunnel.task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn a_quiet_or_healthy_session_opens_no_port() {
+        let mut tunnel = Tunnel::open().await;
+        assert!(tunnel.answered_within(Duration::from_secs(2)).await);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for _ in 0..10 {
+            assert!(tunnel.answered_within(Duration::from_secs(1)).await);
+        }
+        assert_eq!(tunnel.line.opened(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_only_paused_keeps_its_port_and_its_rescue() {
+        let mut tunnel = Tunnel::open().await;
+        assert!(tunnel.answered_within(Duration::from_secs(2)).await);
+        tunnel.line.silent.store(usize::MAX, Ordering::Relaxed);
+        assert!(!tunnel.answered_within(Duration::from_secs(6)).await);
+        let opened = tunnel.line.opened();
+        assert!((2..=7).contains(&opened), "{opened} ports");
+        tunnel.line.silent.store(0, Ordering::Relaxed);
+        assert!(tunnel.answered_within(Duration::from_secs(4)).await);
+        assert_eq!(tunnel.line.opened(), opened);
+        tunnel.line.silent.store(opened, Ordering::Relaxed);
+        assert!(tunnel.answered_within(Duration::from_secs(5)).await, "no second search");
+    }
 
     #[tokio::test]
     async fn carrier_preserves_repeated_quic_sized_datagrams_and_filters_the_peer() {
@@ -1407,12 +1621,12 @@ mod tests {
             let stray = server.open_udp().await.unwrap();
             let peer = "10.8.0.3:49152".parse().unwrap();
             let (tx, mut rx) = mpsc::channel(4);
-            let (local, network) = carried_path(&client, peer, tx).unwrap();
+            let (local, mut network) = carried_path(&client, peer, tx).unwrap();
             let mut info = quiche::SendInfo { from: local, to: peer, at: Instant::now() };
 
             for sequence in 0..64u8 {
                 let mut packet = vec![sequence; MAX_DATAGRAM_SIZE];
-                send_packet(&network, &packet, &info).await.unwrap();
+                send_packet(&mut network, &packet, &info).await.unwrap();
                 let (client_addr, received) = peer_udp.from_stack.recv().await.unwrap();
                 assert_eq!(received, packet);
                 stray.send_to(client_addr, vec![0xa5]).await.unwrap();
@@ -1422,7 +1636,7 @@ mod tests {
             }
 
             info.to.set_port(49153);
-            assert!(send_packet(&network, b"wrong peer", &info).await.is_err());
+            assert!(send_packet(&mut network, b"wrong peer", &info).await.is_err());
         })
         .await
         .expect("carrier stalled or dropped a datagram");
@@ -1443,11 +1657,6 @@ mod tests {
         assert!(data_check_enabled_for(Some("true")));
     }
 
-    /// A CRYPTO_ERROR is decoded into the TLS alert it carries.
-    ///
-    /// This is the case the flat log message hid. `0x100 + 45` is
-    /// `certificate_expired` — the gateway telling us the WARP registration is
-    /// stale, which is a fix on our side and nothing to do with the network.
     #[test]
     fn a_crypto_error_names_the_tls_alert() {
         let err = quiche::ConnectionError {
@@ -1474,11 +1683,6 @@ mod tests {
         assert_eq!(describe_connection_error(&err), "TLS alert 99");
     }
 
-    /// A non-crypto transport error is reported as a transport code, not
-    /// misdecoded as an alert.
-    ///
-    /// Guards the `0x100..=0x1ff` range check: `0x2` is PROTOCOL_VIOLATION and
-    /// must not be rendered as "TLS alert".
     #[test]
     fn a_transport_error_is_not_mistaken_for_a_tls_alert() {
         let err = quiche::ConnectionError {
@@ -1490,10 +1694,6 @@ mod tests {
         assert_eq!(describe_connection_error(&err), "transport error 0x2");
     }
 
-    /// An application close is labelled as such.
-    ///
-    /// HTTP/3 error codes live in this space, so mislabelling them as transport
-    /// errors would point debugging at the wrong layer.
     #[test]
     fn an_application_error_is_labelled_as_application() {
         let err = quiche::ConnectionError {
@@ -1505,10 +1705,6 @@ mod tests {
         assert_eq!(describe_connection_error(&err), "application error 0x101");
     }
 
-    /// The reason phrase from the CONNECTION_CLOSE is appended when present.
-    ///
-    /// Cloudflare puts human-readable text here; it is the most direct statement
-    /// of why a gateway refused us and was previously discarded entirely.
     #[test]
     fn the_reason_phrase_is_included_when_the_gateway_sends_one() {
         let err = quiche::ConnectionError {
@@ -1538,10 +1734,6 @@ mod tests {
         );
     }
 
-    /// The alerts that change what we would do about a failure are all named.
-    ///
-    /// Each of these implies a different action: refresh the registration, stop
-    /// trusting the peer, or look at whether the ClientHello survived the path.
     #[test]
     fn the_diagnostically_important_alerts_are_named() {
         assert_eq!(tls_alert_name(45), Some("certificate_expired"));

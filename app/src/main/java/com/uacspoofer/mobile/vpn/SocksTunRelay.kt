@@ -20,7 +20,6 @@ import org.json.JSONObject
 internal class TunBackendStartException(message: String, cause: Throwable) :
     IllegalStateException(message, cause)
 
-/** The caller owns the descriptor until stop returns. Native backends only borrow it. */
 internal class SocksTunRelay {
     data class Config(
         val port: Int,
@@ -75,7 +74,6 @@ internal class SocksTunRelay {
                 TunBackend.ZEPTUN -> {
                     verifySocks(service, config.port)
                     val result = ZeptunNative.start(service, descriptor.fd, config.zeptunJson(descriptor.fd))
-                    // Android can tag the high byte of a native pointer, so its signed value may be negative.
                     check(result !in -255L..0L) { "Zeptun setup returned $result" }
                     handle = result
                     awaitZeptun()
