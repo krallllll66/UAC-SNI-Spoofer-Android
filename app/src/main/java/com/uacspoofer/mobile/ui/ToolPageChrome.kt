@@ -226,34 +226,9 @@ internal val ToolCardBrush: Brush
 
 /** Our Glass theme page art: faint violet/cyan glow and the big S logo behind frosted cards. */
 @Composable
-internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0.42f) {
-    val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
-    Box(
-        modifier = Modifier.fillMaxSize().drawBehind {
-            val c = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height * 0.46f)
-            val r = size.width * 1.0f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(pal.neonViolet.copy(alpha = 0.24f), pal.neonCyan.copy(alpha = 0.09f), Color.Transparent),
-                    center = c,
-                    radius = r,
-                ),
-                radius = r,
-                center = c,
-            )
-        },
-    )
-    // The S shield sits centred and fully inside the screen, faint behind the content.
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        androidx.compose.foundation.Image(
-            painter = androidx.compose.ui.res.painterResource(com.uacspoofer.mobile.R.drawable.glass_bg_logo),
-            contentDescription = null,
-            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxWidth(1.0f)
-                .graphicsLayer { alpha = logoAlpha; scaleX = 1.12f; scaleY = 1.12f; translationY = -size.height * 0.03f },
-        )
-    }
+internal fun BoxScope.GlassBackdropLayers(logoAlpha: Float = 0f) {
+    // Plain black like the home page: no logo, no glow.
+    Box(Modifier.fillMaxSize().background(Color(0xFF000000)))
 }
 
 /** Frosted card in our Glass theme; every other theme keeps its own fill and border. */
@@ -272,13 +247,13 @@ internal fun Modifier.glassPanel(
     val pal = com.uacspoofer.mobile.ui.theme.UacThemeState.palette
     return this
         .clip(shape)
-        .background(backing)
+        .background(backing.takeIf { it != Color.Transparent } ?: Color(0xB3101218))
         .background(
             Brush.linearGradient(
                 listOf(
-                    Color.White.copy(alpha = 0.17f),
-                    Color.White.copy(alpha = 0.06f),
-                    pal.neonCyan.copy(alpha = 0.10f),
+                    Color.White.copy(alpha = 0.075f),
+                    Color.White.copy(alpha = 0.035f),
+                    Color.White.copy(alpha = 0.045f),
                 ),
             ),
         )
@@ -289,7 +264,7 @@ internal fun Modifier.glassPanel(
                 if (emphasized) {
                     listOf(pal.neonCyan.copy(alpha = 0.95f), pal.neonViolet.copy(alpha = 0.95f))
                 } else {
-                    listOf(Color.White.copy(alpha = 0.55f), pal.neonCyan.copy(alpha = 0.45f), pal.neonViolet.copy(alpha = 0.55f))
+                    listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.10f), Color.White.copy(alpha = 0.16f))
                 },
             ),
             shape,

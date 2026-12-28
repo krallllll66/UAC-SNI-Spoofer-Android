@@ -584,6 +584,8 @@ fun MainScreen(
                         engineMode.isTor -> ({ connectFlowVisible = true })
                         engineMode.isPow -> ({ connectFlowVisible = true })
                         engineMode.isXray -> ({ connectFlowVisible = true })
+                        engineMode.isFoxy -> ({ connectFlowVisible = true })
+                        engineMode.isUrnetwork -> ({ connectFlowVisible = true })
                         else -> null
                     },
                     onRetry = onConnect,
@@ -609,6 +611,22 @@ fun MainScreen(
                 visible = connectFlowVisible && engineMode.isXray,
                 onDismissRequest = { connectFlowVisible = false },
             )
+            FoxyLiveFlowDialog(
+                visible = connectFlowVisible && engineMode.isFoxy,
+                onDismissRequest = { connectFlowVisible = false },
+            )
+            if (connectFlowVisible && engineMode.isUrnetwork) {
+                androidx.compose.ui.window.Dialog(onDismissRequest = { connectFlowVisible = false }) {
+                    Column(
+                        Modifier
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
+                            .background(Color(0xF2101722))
+                            .padding(14.dp),
+                    ) {
+                        UrnetworkConnectDetails(accent = UacColors.ConnectedGreen, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
             PowLivePathDialog(
                 visible = connectFlowVisible && engineMode.isPow,
                 onDismissRequest = { connectFlowVisible = false },
@@ -879,9 +897,6 @@ private fun HomeScreenContent(
     val context = LocalContext.current.applicationContext
     val engineStore = remember(context) { EngineModeStore.get(context) }
     val engineMode by engineStore.mode.collectAsStateWithLifecycle()
-    var detailsOpen by rememberSaveable { mutableStateOf(false) }
-    val hasDetails = (engineMode.isUrnetwork || engineMode.isFoxy) && state != ConnectionState.DISCONNECTED
-    LaunchedEffect(state) { if (state == ConnectionState.DISCONNECTED) detailsOpen = false }
     val guideStore = remember(context) { HomeGuideStore.get(context) }
     val drawerOpen = LocalDrawerOpen.current
     var engineSeen by remember { mutableStateOf(guideStore.engineSeen()) }
@@ -1005,7 +1020,7 @@ private fun HomeScreenContent(
                 accent = stateColors.accent,
                 compact = compact,
                 onMenuClick = onMenuClick,
-                engineToggleEnabled = true,
+                engineToggleEnabled = false,
                 onEngineLaidOut = {
                     engineLayout = it
                     enginesAt = homeLayout?.takeIf { home -> home.isAttached }?.localBoundingBoxOf(it, clipBounds = false)
@@ -1105,24 +1120,6 @@ private fun HomeScreenContent(
                                                 onClick = onPrimaryAction,
                                             )
                                         }
-                                        if (hasDetails) {
-                                            Box(
-                                                Modifier
-                                                    .align(Alignment.CenterEnd)
-                                                    .padding(end = 6.dp)
-                                                    .size(44.dp)
-                                                    .clip(androidx.compose.foundation.shape.CircleShape)
-                                                    .background(stateColors.accent.copy(alpha = 0.16f))
-                                                    .clickable { detailsOpen = true },
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(
-                                                    androidx.compose.material.icons.Icons.Filled.Info,
-                                                    contentDescription = null,
-                                                    tint = stateColors.accent,
-                                                )
-                                            }
-                                        }
                                         val (pauseX, pauseY) = homePausePlace(
                                             this@BoxWithConstraints.maxWidth,
                                             (this@BoxWithConstraints.maxHeight - grow).coerceAtLeast(0.dp),
@@ -1145,6 +1142,7 @@ private fun HomeScreenContent(
                                 }
                                 Spacer(Modifier.height(if (tight) 4.dp else if (compact) 7.dp else 11.dp))
                                 ConnectionStatus(state = state, accent = stateColors.accent, paused = paused)
+                                MethodChip(accent = stateColors.accent, onClick = onMethodClick)
                                 if (showProfileSelector) {
                                     Spacer(Modifier.height(if (tight) 2.dp else if (compact) 5.dp else 7.dp))
                                     SelectedProfileRow(
@@ -1212,27 +1210,6 @@ private fun HomeScreenContent(
                     .then(if (neonHome != null) Modifier.graphicsLayer { alpha = neonHome.waveAlpha } else Modifier)
                     .clip(RectangleShape),
             )
-        }
-        if (detailsOpen && hasDetails) {
-            androidx.compose.ui.window.Dialog(onDismissRequest = { detailsOpen = false }) {
-                Column(
-                    Modifier
-                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
-                        .background(Color(0xF2101722))
-                        .padding(14.dp),
-                ) {
-                    if (engineMode.isUrnetwork) {
-                        UrnetworkConnectDetails(accent = stateColors.accent, modifier = Modifier.fillMaxWidth())
-                    }
-                    if (engineMode.isFoxy) {
-                        FoxyConnectDetails(
-                            accent = stateColors.accent,
-                            connecting = state == ConnectionState.CONNECTING,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
         }
         with(LocalDensity.current) {
             val left = safeDrawingPadding.calculateLeftPadding(LayoutDirection.Ltr)

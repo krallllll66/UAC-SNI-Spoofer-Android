@@ -170,12 +170,6 @@ private fun drawerItemsFor(mode: EngineMode): List<DrawerItem> = buildList {
     if (PlatformFeatures.PER_APP_ROUTING) add(DrawerItem(DrawerDestination.APP_BYPASS, "App Bypass", Icons.Outlined.Block))
     if (PlatformFeatures.BATTERY_MANAGEMENT) add(DrawerItem(DrawerDestination.BATTERY, "Battery Management", Icons.Outlined.BatteryChargingFull))
     add(DrawerItem(DrawerDestination.SETTINGS, "General settings", Icons.Outlined.Settings))
-    add(DrawerItem(DrawerDestination.ADVANCED_SETTINGS, "Xray settings", Icons.Outlined.Tune))
-    add(DrawerItem(DrawerDestination.POW_SETTINGS, "PoW settings", Icons.Outlined.Tune))
-    add(DrawerItem(DrawerDestination.TOR_SETTINGS, "Tor settings", Icons.Outlined.Tune))
-    add(DrawerItem(DrawerDestination.DIRECT_SETTINGS, "Direct settings", Icons.Outlined.Tune))
-    add(DrawerItem(DrawerDestination.FOXY_SETTINGS, "Foxy settings", Icons.Outlined.Tune))
-    add(DrawerItem(DrawerDestination.URNETWORK_SETTINGS, "URnetwork settings", Icons.Outlined.Tune))
     // Support is always the last item, for every engine.
     add(DrawerItem(DrawerDestination.SUPPORT, "Support", Icons.Outlined.SupportAgent))
 }

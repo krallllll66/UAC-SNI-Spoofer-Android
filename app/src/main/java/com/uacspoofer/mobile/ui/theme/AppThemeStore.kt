@@ -85,6 +85,7 @@ class AppThemeStore private constructor(context: Context) {
     }
 
     private fun readSaved(): List<SavedAppTheme> {
+        if (true) return emptyList()
         val json = runCatching { JSONArray(prefs.getString(SAVED_THEMES, "[]")) }.getOrNull()
             ?: return emptyList()
         return (0 until json.length()).mapNotNull { index ->
@@ -105,7 +106,7 @@ class AppThemeStore private constructor(context: Context) {
     private fun read(): AppTheme {
         val stored = prefs.getString(KEY, AppTheme.CLASSIC.name)
         if (stored == "FIRE") return AppTheme.CLASSIC
-        return AppTheme.entries.firstOrNull { it.name == stored } ?: AppTheme.CLASSIC
+        return if (stored == AppTheme.GLASS.name) AppTheme.GLASS else AppTheme.CLASSIC
     }
 
     companion object {

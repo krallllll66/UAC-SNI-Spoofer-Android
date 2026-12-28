@@ -1451,7 +1451,7 @@ private fun AppThemeSettingsRow(themeEditorEnabled: Boolean, onEditTheme: () -> 
             .padding(horizontal = 12.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (base in AppTheme.entries) {
+        for (base in listOf(AppTheme.CLASSIC, AppTheme.GLASS)) {
             AppThemeChoice(
                 theme = base,
                 selected = theme == base && selectedId == null,
