@@ -1217,7 +1217,7 @@ private fun HomeScreenContent(
             val top = safeDrawingPadding.calculateTopPadding() + HomePauseEdge
             val leftmost = left + HomePauseEdge
             HomePauseLayer(
-                visible = homePauseShown(state),
+                visible = false,
                 paused = paused,
                 usual = pauseUsual?.let { homePauseCorner(it, enginesAt, ((left + right) / 2).toPx(), 4.dp.toPx()) },
                 room = Rect(
