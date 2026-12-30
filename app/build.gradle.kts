@@ -370,6 +370,7 @@ dependencies {
     implementation("com.facebook.fresco:animated-webp:3.6.0")
     implementation("com.facebook.fresco:webpsupport:3.6.0")
 
+    implementation("com.zaneschepke:amneziawg-android:2.1.13")
     implementation(composeBom)
     androidTestImplementation(composeBom)
 

@@ -61,6 +61,19 @@
             android:stopWithTask="true" />
 
         <service
+            android:name="org.amnezia.awg.backend.AbstractBackend$VpnService"
+            android:exported="false"
+            android:process=":awg"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".engine.method.awg.AwgHostService"
+            android:exported="false"
+            android:process=":awg" />
+        <service
             android:name=".vpn.UacVpnService"
             android:exported="false"
             android:foregroundServiceType="specialUse"

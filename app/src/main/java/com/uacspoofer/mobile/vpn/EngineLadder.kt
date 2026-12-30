@@ -22,7 +22,7 @@ internal object EngineLadder {
         EngineMode.UAC_DIRECT -> listOf(EngineMode.UAC_POW, EngineMode.TOR_WEBTUNNEL)
         EngineMode.XRAY_CF -> listOf(EngineMode.UAC_POW, EngineMode.UAC_DIRECT, EngineMode.TOR_WEBTUNNEL)
         EngineMode.TOR_WEBTUNNEL -> emptyList()
-        EngineMode.FOXY, EngineMode.URNETWORK -> emptyList()
+        EngineMode.FOXY, EngineMode.URNETWORK, EngineMode.AMNEZIA -> emptyList()
     }
 
     fun order(chosen: EngineMode, remembered: EngineMode?): List<EngineMode> {
@@ -116,6 +116,7 @@ internal object EngineLadder {
         EngineMode.UAC_DIRECT -> "Direct"
         EngineMode.FOXY -> "Foxy"
         EngineMode.URNETWORK -> "URnetwork"
+        EngineMode.AMNEZIA -> "Amnezia"
     }
 
     fun switchingText(persian: Boolean, from: EngineMode, to: EngineMode): String =
