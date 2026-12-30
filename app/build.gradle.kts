@@ -154,6 +154,7 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        freeCompilerArgs += "-Xskip-metadata-version-check"
     }
 
     testOptions {
@@ -462,6 +463,6 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
 
 configurations.all {
     resolutionStrategy {
-        force("androidx.core:core:1.15.0", "androidx.core:core-ktx:1.15.0", "org.jetbrains.kotlin:kotlin-stdlib:2.0.21", "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22", "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22")
+        force("androidx.core:core:1.15.0", "androidx.core:core-ktx:1.15.0", "org.jetbrains.kotlin:kotlin-stdlib:2.0.21", "com.squareup.okhttp3:okhttp:4.12.0", "com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0", "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22", "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22")
     }
 }
