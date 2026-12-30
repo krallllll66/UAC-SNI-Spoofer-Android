@@ -62,6 +62,7 @@ object LogExport {
         EngineMode.UAC_DIRECT -> "Engine 4 - SCD-COR Direct"
         EngineMode.FOXY -> "Engine 5 - Foxy"
         EngineMode.URNETWORK -> "Engine 6 - URnetwork"
+        EngineMode.AMNEZIA -> "Engine 7 - Amnezia"
     }
 
     fun writeTo(context: Context, uri: Uri, text: String): Boolean = runCatching {
