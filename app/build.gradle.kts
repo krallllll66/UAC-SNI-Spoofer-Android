@@ -459,3 +459,9 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
         }
     }
 }
+
+configurations.all {
+    resolutionStrategy {
+        force("androidx.core:core:1.15.0", "androidx.core:core-ktx:1.15.0")
+    }
+}
