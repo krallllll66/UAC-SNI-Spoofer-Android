@@ -1,41 +1,95 @@
-// Amnezia method page: own config (paste), what it does, and this method's own log.
+// Amnezia page: free server list (auto-refreshed), per-server test, countries, fastest.
 package com.uacspoofer.mobile.ui
 
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.border
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.uacspoofer.mobile.engine.method.AmneziaConfigs
-import com.uacspoofer.mobile.logging.AppLogRepository
-import com.uacspoofer.mobile.logging.LogSource
+import com.uacspoofer.mobile.engine.method.AmneziaServerStore
+import com.uacspoofer.mobile.engine.method.AmzServer
+import com.uacspoofer.mobile.engine.method.awg.AwgHostClient
 import com.uacspoofer.mobile.ui.theme.UacColors
 import com.uacspoofer.mobile.ui.theme.styleTokens
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
     val accent = styleTokens()?.gradientEnd ?: UacColors.ConnectingCyan
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var servers by remember { mutableStateOf(AmneziaServerStore.load(context)) }
+    var selected by remember { mutableStateOf(AmneziaServerStore.selected(context)) }
+    var query by remember { mutableStateOf("") }
+    var tab by remember { mutableStateOf(0) }
+    var cc by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf("") }
+    var job by remember { mutableStateOf<Job?>(null) }
+
+    fun refresh() {
+        if (job?.isActive == true) return
+        job = scope.launch {
+            busy = homeText("Updating servers…", "در حال دریافت سرورهای جدید…")
+            runCatching { servers = AmneziaServerStore.refresh(context) { } }
+            busy = ""
+        }
+    }
+
+    fun testList(list: List<AmzServer>) {
+        if (job?.isActive == true) { job?.cancel(); return }
+        if (AwgHostClient.stats(context)?.up == true) {
+            busy = homeText("Disconnect first to test", "برای تست ابتدا اتصال را قطع کنید")
+            return
+        }
+        job = scope.launch {
+            var n = 0
+            for (s in list) {
+                n++
+                busy = homeText("Testing $n / ${list.size}", "تست $n از ${list.size}")
+                val p = AmneziaServerStore.test(context, s)
+                servers = servers.map { if (it.id == s.id) it.copy(ping = p) else it }
+                AmneziaServerStore.save(context, servers)
+            }
+            busy = ""
+        }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    val countries = servers.groupBy { it.cc }.entries.sortedByDescending { it.value.size }
+    val shown = servers.filter { s ->
+        (tab == 0 || (tab == 1 && s.awg) || (tab == 2 && !s.awg)) &&
+            (cc == null || s.cc == cc) &&
+            (query.isBlank() || s.name.contains(query, ignoreCase = true))
+    }
+    val grouped = shown.groupBy { it.cc }.entries
+        .sortedBy { e -> e.value.minOf { if (it.ping >= 0) it.ping else Int.MAX_VALUE } }
+
     PowDirectional {
         ToolPageScaffold(
             accent = accent,
@@ -43,7 +97,7 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
             header = {
                 ToolPageHeader(
                     title = "Amnezia",
-                    subtitle = homeText("AmneziaWG and WireGuard", "امنزیا و وایرگارد"),
+                    subtitle = homeText("${servers.size} servers", "${servers.size} سرور"),
                     icon = Icons.Outlined.Shield,
                     accent = accent,
                     onMenuClick = onMenuClick,
@@ -51,72 +105,131 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                 )
             },
         ) {
-            item { ConfigCard() }
-            item { LogCard() }
+            item {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text(homeText("Search servers", "جستجوی سرور")) },
+                )
+            }
+            item {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AmzChip(homeText("All", "همه"), tab == 0, accent) { tab = 0 }
+                    AmzChip("AmneziaWG", tab == 1, accent) { tab = 1 }
+                    AmzChip("WireGuard", tab == 2, accent) { tab = 2 }
+                }
+            }
+            item {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AmzChip(homeText("All countries", "همه‌ی کشورها"), cc == null, accent) { cc = null }
+                    countries.forEach { (code, list) ->
+                        AmzChip("${AmneziaServerStore.flag(code)} $code · ${list.size}", cc == code, accent) { cc = code }
+                    }
+                }
+            }
+            item {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AmzChip(homeText("Test best", "تست بهترین‌ها"), false, accent) {
+                        testList(servers.filter { it.ping != -2 }.sortedByDescending { it.awg }.take(12))
+                    }
+                    AmzChip(homeText("Test all", "تست همه"), false, accent) { testList(servers) }
+                    AmzChip(homeText("Remove dead", "حذف مرده‌ها"), false, accent) {
+                        servers = servers.filter { it.ping != -2 }
+                        AmneziaServerStore.save(context, servers)
+                    }
+                    AmzChip(homeText("Refresh", "تازه‌سازی"), false, accent) { refresh() }
+                }
+            }
+            if (busy.isNotEmpty()) {
+                item { Text(busy, fontSize = 12.sp, color = UacColors.TextSecondary) }
+            }
+            item {
+                val fastest = servers.filter { it.ping >= 0 }.minByOrNull { it.ping }
+                Row(
+                    Modifier.fillMaxWidth().background(ToolCardBrush, ToolCardShape)
+                        .clickable { selected = null; AmneziaServerStore.select(context, null) }
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(homeText("Fastest server", "سریع‌ترین سرور"), fontSize = 15.sp, color = UacColors.TextPrimary)
+                        Text(
+                            if (selected == null) homeText("Automatic, by real latency", "خودکار، بر اساس دیلی واقعی")
+                            else homeText("Tap to switch to automatic", "برای حالت خودکار بزنید"),
+                            fontSize = 12.sp, color = UacColors.TextSecondary,
+                        )
+                    }
+                    Text(
+                        if (selected == null && fastest != null) "${fastest.ping} ms" else "",
+                        fontSize = 13.sp, color = accent,
+                    )
+                }
+            }
+            grouped.forEach { (code, list) ->
+                item(key = "h-$code") {
+                    Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("${AmneziaServerStore.flag(code)} $code", fontSize = 14.sp, color = UacColors.TextPrimary)
+                        Text(
+                            homeText("${list.size} servers", "${list.size} سرور"),
+                            fontSize = 12.sp, color = UacColors.TextSecondary,
+                        )
+                    }
+                }
+                items(list.sortedBy { if (it.ping >= 0) it.ping else Int.MAX_VALUE }, key = { it.id }) { s ->
+                    ServerRow(s, s.id == selected, accent) {
+                        selected = s.id
+                        AmneziaServerStore.select(context, s.id)
+                    }
+                }
+            }
+            if (servers.isEmpty() && busy.isEmpty()) {
+                item { Text(homeText("No servers yet. Check your connection and tap Refresh.", "هنوز سروری نیست. اینترنت را بررسی و «تازه‌سازی» را بزنید."), fontSize = 12.sp, color = UacColors.TextSecondary) }
+            }
         }
     }
 }
 
 @Composable
-private fun ConfigCard() {
-    val context = LocalContext.current.applicationContext
-    var text by remember { mutableStateOf(AmneziaConfigs.userConfig(context)) }
-    var saved by remember { mutableStateOf(false) }
-    Column(
-        Modifier.fillMaxWidth().background(ToolCardBrush, ToolCardShape).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+private fun ServerRow(s: AmzServer, isSelected: Boolean, accent: Color, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .background(ToolCardBrush, ToolCardShape)
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(homeText("Your own config", "کانفیگ شخصی"), fontSize = 15.sp, color = UacColors.TextPrimary)
-        Text(
-            homeText(
-                "Leave empty to use the free public servers. Paste an AmneziaWG/WireGuard .conf or a wireguard:// link to use your own.",
-                "خالی بگذارید تا از سرورهای رایگان داخل برنامه استفاده شود. برای کانفیگ خودتان، فایل .conf امنزیا/وایرگارد یا لینک wireguard:// را بچسبانید.",
-            ),
-            fontSize = 12.sp,
-            color = UacColors.TextSecondary,
-        )
-        OutlinedTextField(
-            value = text,
-            onValueChange = { text = it; saved = false },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 4,
-            maxLines = 8,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.let { text = it; saved = false }
-            }) { Text(homeText("Paste", "چسباندن")) }
-            OutlinedButton(onClick = { AmneziaConfigs.saveUserConfig(context, text); saved = true }) {
-                Text(if (saved) homeText("Saved", "ذخیره شد") else homeText("Save", "ذخیره"))
-            }
-            OutlinedButton(onClick = { text = ""; AmneziaConfigs.saveUserConfig(context, ""); saved = true }) {
-                Text(homeText("Use free servers", "سرورهای رایگان"))
-            }
+        Column(Modifier.weight(1f)) {
+            Text(
+                (if (isSelected) "✓ " else "") + s.name,
+                fontSize = 14.sp, maxLines = 1,
+                color = if (isSelected) accent else UacColors.TextPrimary,
+            )
+            Text(if (s.awg) "AmneziaWG" else "WireGuard", fontSize = 11.sp, color = UacColors.TextSecondary)
         }
+        val (txt, col) = when {
+            s.ping == -2 -> homeText("dead", "مرده") to Color(0xFFFF6B6B)
+            s.ping < 0 -> "—" to UacColors.TextSecondary
+            s.ping < 500 -> "${s.ping} ms" to Color(0xFF5BE49B)
+            s.ping < 1000 -> "${s.ping} ms" to Color(0xFFFFD54F)
+            else -> "${s.ping} ms" to Color(0xFFFFA040)
+        }
+        Text(txt, fontSize = 13.sp, color = col)
     }
 }
 
 @Composable
-private fun LogCard() {
-    var open by remember { mutableStateOf(false) }
-    val entries by AppLogRepository.entries.collectAsStateWithLifecycle()
-    val mine = entries.filter { it.source == LogSource.METHOD && it.message.startsWith("[amnezia]") }.takeLast(200).reversed()
-    Column(
-        Modifier.fillMaxWidth().background(ToolCardBrush, ToolCardShape).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(homeText("Amnezia log", "لاگ امنزیا"), fontSize = 15.sp, color = UacColors.TextPrimary)
-            OutlinedButton(onClick = { open = !open }) { Text(if (open) homeText("Hide", "بستن") else homeText("Show", "نمایش")) }
-        }
-        if (open) {
-            if (mine.isEmpty()) {
-                Text(homeText("Nothing yet", "هنوز چیزی ثبت نشده"), fontSize = 12.sp, color = UacColors.TextSecondary)
-            }
-            mine.forEach {
-                Text("${it.timestamp}  ${it.message.removePrefix("[amnezia] ")}", fontSize = 11.sp, color = UacColors.TextSecondary)
-            }
-        }
-    }
+private fun AmzChip(text: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    Text(
+        text,
+        fontSize = 13.sp,
+        color = if (selected) Color.White else UacColors.TextPrimary,
+        modifier = Modifier
+            .background(if (selected) accent.copy(alpha = 0.55f) else Color(0x22FFFFFF), RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+    )
 }

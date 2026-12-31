@@ -21,30 +21,34 @@ import java.util.zip.ZipInputStream
 class AmneziaRunner : MethodRunner {
 
     override suspend fun connect(context: Context, log: (String) -> Unit) = withContext(Dispatchers.IO) {
-        val candidates = AmneziaConfigs.load(context, log)
-        if (candidates.isEmpty()) error("هیچ کانفیگ امنزیا/وایرگارد پیدا نشد")
+        var list = AmneziaServerStore.load(context)
+        if (list.isEmpty()) list = AmneziaServerStore.refresh(context, log)
+        if (list.isEmpty()) error("هیچ سرور امنزیا/وایرگارد پیدا نشد")
+        val sel = AmneziaServerStore.selected(context)
+        val order = (list.filter { it.id == sel } +
+            list.filter { it.id != sel && it.ping >= 0 }.sortedBy { it.ping } +
+            list.filter { it.id != sel && it.ping == -1 }).take(MAX_TRIES)
+        if (order.isEmpty()) error("همه‌ی سرورها مرده‌اند؛ لیست را تازه کنید")
         var tried = 0
-        for (cfg in candidates) {
-            if (++tried > MAX_TRIES) break
-            log("تلاش $tried: ${cfg.endpointHost}:${cfg.endpointPort}" + if (cfg.hasAwg) " (AWG)" else "")
-            val ok = startOne(context, cfg, log)
-            if (ok) {
-                log("متصل شد: ${cfg.endpointHost}")
+        for (srv in order) {
+            tried++
+            log("تلاش $tried: ${srv.name}")
+            if (startOne(context, srv.conf, log)) {
+                log("متصل شد: ${srv.name}")
                 return@withContext
             }
             AwgHostClient.tunnel.call(context, AwgHostService.MSG_STOP, null, 4_000)
         }
-        error("هیچ‌کدام از کانفیگ‌ها وصل نشد")
+        error("هیچ‌کدام از سرورها وصل نشد")
     }
 
-    private suspend fun startOne(context: Context, cfg: WgConfig, log: (String) -> Unit): Boolean {
-        val data = Bundle().apply { putString(AwgHostService.KEY_CONFIG, cfg.toConf(obfuscate = !cfg.hasAwg)) }
+    private suspend fun startOne(context: Context, conf: String, log: (String) -> Unit): Boolean {
+        val data = Bundle().apply { putString(AwgHostService.KEY_CONFIG, conf) }
         val reply = AwgHostClient.tunnel.call(context, AwgHostService.MSG_START, data, 20_000)
         if (reply == null || !reply.getBoolean(AwgHostService.KEY_OK)) {
             log("شروع نشد: ${reply?.getString(AwgHostService.KEY_ERROR) ?: "میزبان پاسخ نداد"}")
             return false
         }
-        // Up means the interface exists; a handshake means the server really answered.
         repeat(HANDSHAKE_WAIT_S) {
             delay(1_000)
             val st = AwgHostClient.stats(context)
