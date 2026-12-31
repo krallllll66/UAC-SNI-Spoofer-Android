@@ -559,7 +559,7 @@ fun MainScreen(
                                 engineMode.isDirect -> homePowCountriesVisible = true
                                 engineMode.isFoxy -> selectedDestination = DrawerDestination.FOXY_SETTINGS
                                 engineMode.isUrnetwork -> selectedDestination = DrawerDestination.URNETWORK_SETTINGS
-                                engineMode.isMethod -> selectedDestination = if (engineMode == EngineMode.WARP) DrawerDestination.WARP_SETTINGS else DrawerDestination.AMNEZIA_SETTINGS
+                                engineMode.isMethod -> selectedDestination = if (engineMode == com.uacspoofer.mobile.engine.EngineMode.WARP) DrawerDestination.WARP_SETTINGS else DrawerDestination.AMNEZIA_SETTINGS
                                 else -> {
                                     val latestLibrary = profileStore.snapshot()
                                     homeConfigsLibrary = latestLibrary
