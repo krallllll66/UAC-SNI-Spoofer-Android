@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uacspoofer.mobile.engine.method.AmneziaServerStore
+import com.uacspoofer.mobile.engine.method.AmneziaSettings
 import com.uacspoofer.mobile.engine.method.AmzServer
 import com.uacspoofer.mobile.engine.method.awg.AwgHostClient
 import com.uacspoofer.mobile.ui.theme.UacColors
@@ -80,8 +82,15 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
             for (s in list) {
                 n++
                 busy = "$tTesting $n / ${list.size}  ${s.name}"
-                val p = AmneziaServerStore.test(context, s)
-                servers = servers.map { if (it.id == s.id) it.copy(ping = p) else it }
+                val r = AmneziaServerStore.test(context, s)
+                val p = r.ping
+                servers = servers.mapNotNull {
+                    if (it.id != s.id) it else {
+                        val f = if (p >= 0) 0 else it.fails + 1
+                        if (f >= 3 && AmneziaSettings.autoRemove(context) && !it.mine) null
+                        else it.copy(ping = p, fails = f, cc = r.cc ?: it.cc)
+                    }
+                }
                 AmneziaServerStore.save(context, servers)
                 lastLine = s.name + "  " + (if (p >= 0) "$p ms" else tDead)
                 progress = n.toFloat() / list.size
@@ -137,17 +146,20 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AmzChip(homeText("All countries", "همه‌ی کشورها"), cc == null, accent) { cc = null }
                     countries.forEach { (code, list) ->
-                        AmzChip("${AmneziaServerStore.flag(code)} $code · ${list.size}", cc == code, accent) { cc = code }
+                        AmzChip("${AmneziaServerStore.flag(code)} ${countryName(code)} · ${list.size}", cc == code, accent) { cc = code }
                     }
                 }
             }
             item {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (job?.isActive == true) {
+                        AmzChip(homeText("Stop", "توقف"), true, Color(0xFFFF6B6B)) { job?.cancel(); busy = ""; progress = -1f }
+                    }
                     AmzChip(homeText("Test best", "تست بهترین‌ها"), false, accent) {
                         testList(servers.filter { it.ping != -2 }.sortedByDescending { it.awg }.take(12))
                     }
                     if (cc != null) {
-                        AmzChip(homeText("Test ${AmneziaServerStore.flag(cc!!)} only", "تست فقط ${AmneziaServerStore.flag(cc!!)} ${cc}"), true, accent) {
+                        AmzChip(homeText("Test this country", "تست این کشور"), true, accent) {
                             testList(servers.filter { it.cc == cc })
                         }
                     }
@@ -173,24 +185,29 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                 }
             }
             item {
-                val fastest = servers.filter { it.ping >= 0 }.minByOrNull { it.ping }
+                val fastest = servers.filter { it.ping >= 0 && (cc == null || it.cc == cc) }.minByOrNull { it.ping }
+                val key = if (cc == null) null else "cc:$cc"
                 Row(
                     Modifier.fillMaxWidth().background(ToolCardBrush, ToolCardShape)
-                        .clickable { selected = null; AmneziaServerStore.select(context, null) }
+                        .clickable { selected = key; AmneziaServerStore.select(context, key) }
                         .padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(homeText("Fastest server", "سریع‌ترین سرور"), fontSize = 15.sp, color = UacColors.TextPrimary)
                         Text(
-                            if (selected == null) homeText("Automatic, by real latency", "خودکار، بر اساس دیلی واقعی")
-                            else homeText("Tap to switch to automatic", "برای حالت خودکار بزنید"),
+                            if (cc == null) homeText("Fastest server", "سریع‌ترین سرور")
+                            else homeText("Connect to the fastest in this country", "اتصال به سریع‌ترین سرور همین دسته") + " " + AmneziaServerStore.flag(cc!!),
+                            fontSize = 15.sp, color = UacColors.TextPrimary,
+                        )
+                        Text(
+                            if (selected == key) homeText("Automatic, by real latency", "خودکار، بر اساس دیلی واقعی")
+                            else homeText("Tap to choose", "برای انتخاب بزنید"),
                             fontSize = 12.sp, color = UacColors.TextSecondary,
                         )
                     }
                     Text(
-                        if (selected == null && fastest != null) "${fastest.ping} ms" else "",
+                        if (selected == key && fastest != null) "${fastest.ping} ms" else "",
                         fontSize = 13.sp, color = accent,
                     )
                 }
@@ -198,7 +215,7 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
             grouped.forEach { (code, list) ->
                 item(key = "h-$code") {
                     Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("${AmneziaServerStore.flag(code)} $code", fontSize = 14.sp, color = UacColors.TextPrimary)
+                        Text("${AmneziaServerStore.flag(code)} ${countryName(code)}", fontSize = 14.sp, color = UacColors.TextPrimary)
                         Text(
                             homeText("${list.size} servers", "${list.size} سرور"),
                             fontSize = 12.sp, color = UacColors.TextSecondary,
@@ -212,10 +229,39 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                     }
                 }
             }
+            item {
+                var obf by remember { mutableStateOf(AmneziaSettings.obfuscate(context)) }
+                var auto by remember { mutableStateOf(AmneziaSettings.autoRemove(context)) }
+                var next by remember { mutableStateOf(AmneziaSettings.tryNext(context)) }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+                    SwitchRow(homeText("Amnezia obfuscation", "مبهم‌سازی آمنزیا"), homeText("Extra packets hide the WireGuard handshake from filters", "بسته‌های اضافی، دست‌دادن وایرگارد را از فیلتر پنهان می‌کنند"), obf) { obf = it; AmneziaSettings.set(context, "obfuscate", it) }
+                    SwitchRow(homeText("Auto-remove dead servers", "حذف خودکار سرورهای مرده"), homeText("After 3 failed tests in a row", "بعد از ۳ تست ناموفق پشت سر هم"), auto) { auto = it; AmneziaSettings.set(context, "auto_remove", it) }
+                    SwitchRow(homeText("Try the next server on failure", "اگر سروری وصل نشد، سرور بعدی امتحان شود"), "", next) { next = it; AmneziaSettings.set(context, "try_next", it) }
+                    Text(homeText("A server's country is read from its name first; after a test the real exit country is measured and the server moves to it.", "کشور هر سرور اول از اسمش خوانده می‌شود. بعد از تست، کشور واقعی خروجی اندازه گرفته می‌شود و سرور به همان کشور منتقل می‌شود."), fontSize = 11.sp, color = UacColors.TextSecondary)
+                }
+            }
             if (servers.isEmpty() && busy.isEmpty()) {
                 item { Text(homeText("No servers yet. Check your connection and tap Refresh.", "هنوز سروری نیست. اینترنت را بررسی و «تازه‌سازی» را بزنید."), fontSize = 12.sp, color = UacColors.TextSecondary) }
             }
         }
+    }
+}
+
+private fun countryName(cc: String): String =
+    if (cc == "??") "نامشخص" else java.util.Locale("", cc).getDisplayCountry(java.util.Locale("fa")).ifBlank { cc }
+
+@Composable
+private fun SwitchRow(title: String, desc: String, value: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(ToolCardBrush, ToolCardShape).padding(14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, fontSize = 14.sp, color = UacColors.TextPrimary)
+            Text(desc, fontSize = 11.sp, color = UacColors.TextSecondary)
+        }
+        Switch(checked = value, onCheckedChange = onChange)
     }
 }
 

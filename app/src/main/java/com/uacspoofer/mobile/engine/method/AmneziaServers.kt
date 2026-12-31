@@ -25,7 +25,26 @@ data class AmzServer(
     val awg: Boolean,
     val ping: Int = -1,
     val mine: Boolean = false,
-)
+    val fails: Int = 0,
+) {
+    /** The config text; junk packets in front of a plain WireGuard handshake when [obfuscate] is on. */
+    fun confFor(obfuscate: Boolean): String =
+        if (obfuscate && !awg && !conf.contains("Jc =")) {
+            conf.replaceFirst("\n[Peer]", "\nJc = 4\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\n\n[Peer]")
+        } else conf
+}
+
+data class TestResult(val ping: Int, val cc: String?)
+
+/** Page switches. */
+object AmneziaSettings {
+    private const val PREFS = "method_amnezia"
+    private fun p(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    fun obfuscate(c: Context) = p(c).getBoolean("obfuscate", true)
+    fun autoRemove(c: Context) = p(c).getBoolean("auto_remove", true)
+    fun tryNext(c: Context) = p(c).getBoolean("try_next", true)
+    fun set(c: Context, key: String, v: Boolean) { p(c).edit().putBoolean(key, v).apply() }
+}
 
 /**
  * The Amnezia server list: fetched from public GitHub lists each time the page opens, saved on
@@ -54,7 +73,7 @@ object AmneziaServerStore {
             (0 until a.length()).map { i ->
                 val o = a.getJSONObject(i)
                 AmzServer(o.getString("id"), o.getString("name"), o.getString("cc"), o.getString("conf"),
-                    o.optBoolean("awg"), o.optInt("ping", -1), o.optBoolean("mine"))
+                    o.optBoolean("awg"), o.optInt("ping", -1), o.optBoolean("mine"), o.optInt("fails", 0))
             }
         }.getOrDefault(emptyList())
     }
@@ -63,7 +82,7 @@ object AmneziaServerStore {
         val a = JSONArray()
         list.forEach {
             a.put(JSONObject().put("id", it.id).put("name", it.name).put("cc", it.cc).put("conf", it.conf)
-                .put("awg", it.awg).put("ping", it.ping).put("mine", it.mine))
+                .put("awg", it.awg).put("ping", it.ping).put("mine", it.mine).put("fails", it.fails))
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_LIST, a.toString()).apply()
     }
@@ -151,25 +170,43 @@ object AmneziaServerStore {
         return null
     }
 
-    /** Real delay in ms through the AWG tunnel, or -2 when there is no handshake or no data comes back (fake or dead). */
-    suspend fun test(context: Context, s: AmzServer): Int = withContext(Dispatchers.IO) {
-        val data = Bundle().apply { putString(AwgHostService.KEY_CONFIG, s.conf) }
-        val reply = AwgHostClient.tunnel.call(context, AwgHostService.MSG_START, data, 15_000)
+    /** Real delay through the tunnel, plus the real exit country. ping is -2 for no handshake or no data (fake or dead). */
+    suspend fun test(context: Context, s: AmzServer): TestResult = withContext(Dispatchers.IO) {
+        val data = Bundle().apply { putString(AwgHostService.KEY_CONFIG, s.confFor(AmneziaSettings.obfuscate(context))) }
         var ping = -2
-        if (reply != null && reply.getBoolean(AwgHostService.KEY_OK)) {
-            var shaken = false
-            repeat(15) {
-                if (!shaken) {
-                    delay(400)
-                    val st = AwgHostClient.stats(context)
-                    if (st != null && st.up && st.handshakeAt > 0L) shaken = true
+        var cc: String? = null
+        try {
+            val reply = AwgHostClient.tunnel.call(context, AwgHostService.MSG_START, data, 15_000)
+            if (reply != null && reply.getBoolean(AwgHostService.KEY_OK)) {
+                var shaken = false
+                repeat(15) {
+                    if (!shaken) {
+                        delay(400)
+                        val st = AwgHostClient.stats(context)
+                        if (st != null && st.up && st.handshakeAt > 0L) shaken = true
+                    }
+                }
+                if (shaken) {
+                    ping = realDelay(4_000)?.toInt() ?: -2
+                    if (ping >= 0) cc = exitCountry()
                 }
             }
-            if (shaken) ping = realDelay(4_000)?.toInt() ?: -2
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { AwgHostClient.tunnel.call(context, AwgHostService.MSG_STOP, null, 4_000) }
+            }
         }
-        runCatching { AwgHostClient.tunnel.call(context, AwgHostService.MSG_STOP, null, 4_000) }
-        ping
+        TestResult(ping, cc)
     }
+
+    /** Country code of the address the internet sees (this app's traffic is inside the tunnel while testing). */
+    fun exitCountry(): String? = runCatching {
+        val c = URL("https://ipwho.is/").openConnection() as HttpsURLConnection
+        try {
+            c.connectTimeout = 5_000; c.readTimeout = 5_000
+            JSONObject(c.inputStream.use { String(it.readBytes()) }).optString("country_code").uppercase().takeIf { it.length == 2 }
+        } finally { c.disconnect() }
+    }.getOrNull()
 
     private fun parseText(text: String): List<AmzServer> {
         val res = ArrayList<AmzServer>()
@@ -199,7 +236,7 @@ object AmneziaServerStore {
     private fun make(c: WgConfig, rawName: String): AmzServer {
         val name = rawName.ifBlank { c.endpointHost }
         val id = "${c.endpointHost}:${c.endpointPort}:${c.publicKey.take(12)}"
-        return AmzServer(id, name, ccOf(name), c.toConf(obfuscate = !c.hasAwg), c.hasAwg)
+        return AmzServer(id, name, ccOf(name), c.toConf(obfuscate = false), c.hasAwg)
     }
 
     fun ccOf(name: String): String {

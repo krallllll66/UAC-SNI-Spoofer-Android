@@ -25,15 +25,17 @@ class AmneziaRunner : MethodRunner {
         if (list.isEmpty()) list = AmneziaServerStore.refresh(context, log)
         if (list.isEmpty()) error("هیچ سرور امنزیا/وایرگارد پیدا نشد")
         val sel = AmneziaServerStore.selected(context)
-        val order = (list.filter { it.id == sel } +
-            list.filter { it.id != sel && it.ping >= 0 }.sortedBy { it.ping } +
-            list.filter { it.id != sel && it.ping == -1 }).take(MAX_TRIES)
+        val byCountry = sel?.takeIf { it.startsWith("cc:") }?.removePrefix("cc:")
+        val order = (list.filter { it.id == sel || (byCountry != null && it.cc == byCountry && it.ping >= 0) }
+            .sortedBy { if (it.ping >= 0) it.ping else Int.MAX_VALUE } +
+            list.filter { it.id != sel && (byCountry == null || it.cc != byCountry) && it.ping >= 0 }.sortedBy { it.ping } +
+            list.filter { it.id != sel && it.ping == -1 }).distinctBy { it.id }.take(if (AmneziaSettings.tryNext(context)) MAX_TRIES else 1)
         if (order.isEmpty()) error("همه‌ی سرورها مرده‌اند؛ لیست را تازه کنید")
         var tried = 0
         for (srv in order) {
             tried++
             log("تلاش $tried: ${srv.name}")
-            if (startOne(context, srv.conf, log)) {
+            if (startOne(context, srv.confFor(AmneziaSettings.obfuscate(context)), log)) {
                 log("متصل شد: ${srv.name}")
                 return@withContext
             }
