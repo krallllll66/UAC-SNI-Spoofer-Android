@@ -110,6 +110,7 @@ internal fun EnginePickerScreen(onMenuClick: () -> Unit, onOpenSettings: (Drawer
                                 EngineMode.UAC_POW -> homeText("Automatic, tries many routes at once", "خودکار، چند مسیر را هم‌زمان امتحان می‌کند") to DrawerDestination.POW_SETTINGS
                                 EngineMode.UAC_DIRECT -> homeText("Direct lanes and WireGuard", "مسیرهای دایرکت و وایرگارد") to DrawerDestination.DIRECT_SETTINGS
                                 EngineMode.FOXY -> homeText("Account-based relay", "رله با حساب کاربری") to DrawerDestination.FOXY_SETTINGS
+                                EngineMode.WARP_PLUS -> homeText("WireGuard servers through a free WARP account", "سرورهای وایرگارد از داخل WARP رایگان") to DrawerDestination.WARP_PLUS_SETTINGS
                                 EngineMode.URNETWORK -> homeText("Provider network, account made for you", "شبکه ارائه‌دهندگان، حساب خودکار") to DrawerDestination.URNETWORK_SETTINGS
                             }
                             Row(

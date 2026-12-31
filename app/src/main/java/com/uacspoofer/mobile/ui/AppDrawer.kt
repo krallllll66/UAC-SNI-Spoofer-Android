@@ -117,6 +117,7 @@ internal enum class DrawerDestination {
     DIRECT_SETTINGS,
     FOXY_SETTINGS,
     URNETWORK_SETTINGS,
+    WARP_PLUS_SETTINGS,
     SUPPORT,
 }
 
@@ -139,15 +140,16 @@ private val DrawerDivider get() = if (UacThemeState.isNeon) UacColors.Divider el
 internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (this) {
     DrawerDestination.SNI_MAKER,
     DrawerDestination.ROUTE_SPEED_TEST -> mode.isXray
-    DrawerDestination.SNI_SCANNER -> !mode.isXray && !mode.isFoxy
-    DrawerDestination.CONFIGS -> !mode.isFoxy
+    DrawerDestination.SNI_SCANNER -> !mode.isXray && !mode.isFoxy && !mode.isMethod
+    DrawerDestination.CONFIGS -> !mode.isFoxy && !mode.isMethod
     // Every method's settings page is always reachable, connected or not, whatever method is selected.
     DrawerDestination.ADVANCED_SETTINGS,
     DrawerDestination.POW_SETTINGS,
     DrawerDestination.TOR_SETTINGS,
     DrawerDestination.DIRECT_SETTINGS,
     DrawerDestination.FOXY_SETTINGS,
-    DrawerDestination.URNETWORK_SETTINGS -> true
+    DrawerDestination.URNETWORK_SETTINGS,
+    DrawerDestination.WARP_PLUS_SETTINGS -> true
     DrawerDestination.APP_BYPASS -> PlatformFeatures.PER_APP_ROUTING
     DrawerDestination.BATTERY -> PlatformFeatures.BATTERY_MANAGEMENT
     else -> true
@@ -524,6 +526,7 @@ private fun DrawerNavItem(
                         DrawerDestination.DIRECT_SETTINGS -> "تنظیمات Direct"
                         DrawerDestination.FOXY_SETTINGS -> "تنظیمات Foxy"
                         DrawerDestination.URNETWORK_SETTINGS -> "تنظیمات URnetwork"
+                        DrawerDestination.WARP_PLUS_SETTINGS -> "تنظیمات WARP+"
                         DrawerDestination.SUPPORT -> "پشتیبانی"
                     },
                 ),

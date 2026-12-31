@@ -1377,6 +1377,80 @@ class UacVpnService : VpnService() {
         AppLogRepository.success(LogSource.URNETWORK, "URnetwork engine is active")
     }
 
+    @Volatile private var methodRunning: com.uacspoofer.mobile.engine.EngineMode? = null
+
+    /** Methods with their own tunnel (Amnezia...): the runner brings it up, the service owns the session. */
+    private suspend fun connectMethodEngine(token: Long, @Suppress("UNUSED_PARAMETER") settings: AdvancedSettingsData) {
+        coroutineContext.ensureActive()
+        if (token != generation.get()) throw CancellationException("stale connect generation")
+        val mode = activeEngine
+        activeEngine = mode
+        runCatching { torCoordinator.stop() }
+        runCatching { foxyCoordinator.stop() }
+        runCatching { powCoordinator.stop() }
+        runCatching { directCoordinator.stop() }
+        runCatching { urnetworkCoordinator.stop() }
+        runCatching { nativeTunEngine.stop() }
+        runCatching { proxyCore.stop() }
+        val ctx = applicationContext
+        val log = { line: String -> AppLogRepository.info(LogSource.METHOD, "[${mode.id}] $line") }
+        methodRunning = mode
+        val acc = withContext(Dispatchers.IO) {
+            com.uacspoofer.mobile.engine.method.WarpAccount.load(ctx) ?: run {
+                log("ساخت حساب رایگان WARP…")
+                com.uacspoofer.mobile.engine.method.WarpAccount.create(ctx).also { log("حساب WARP ساخته شد") }
+            }
+        }
+        var servers = com.uacspoofer.mobile.engine.method.AmneziaServerStore.load(ctx)
+        if (servers.isEmpty()) {
+            log("دریافت سرورها…")
+            servers = com.uacspoofer.mobile.engine.method.AmneziaServerStore.refresh(ctx, log)
+        }
+        val sel = com.uacspoofer.mobile.engine.method.AmneziaServerStore.selected(ctx)
+        val cc = sel?.takeIf { it.startsWith("cc:") }?.removePrefix("cc:")
+        val order = (servers.filter { it.id == sel || (cc != null && it.cc == cc && it.ping >= 0) }
+            .sortedBy { if (it.ping >= 0) it.ping else Int.MAX_VALUE } +
+            servers.filter { it.ping >= 0 }.sortedBy { it.ping } +
+            servers.filter { it.ping == -1 }.shuffled()).distinctBy { it.id }.take(8)
+        if (order.isEmpty()) throw java.io.IOException("سروری برای WARP+ پیدا نشد")
+        val tunSettings = settings.copy(connectionMode = CONNECTION_MODE_TUNNEL, tunMtu = 1280).validated()
+        var ep = com.uacspoofer.mobile.engine.method.WarpPlus.savedEndpoint(ctx)
+        var connected = false
+        loop@ for (srv in order) {
+            val wg = com.uacspoofer.mobile.engine.method.awg.WgConfig.parseConf(srv.conf) ?: continue
+            val attempts = when (srv.via) { 1 -> listOf(false); 2 -> listOf(true); else -> listOf(false, true) }
+            for (via in attempts) {
+                coroutineContext.ensureActive()
+                if (via && ep == null) ep = com.uacspoofer.mobile.engine.method.WarpPlus.ensureEndpoint(ctx, acc, log)
+                if (via && ep == null) continue
+                log("${srv.name} ${if (via) "(از راه WARP)" else "(مستقیم)"}")
+                val cfg = com.uacspoofer.mobile.engine.method.WarpPlus.config(acc, ep ?: ("162.159.192.1" to 2408), wg, via, tunSettings.tunMtu, 0)
+                val started = runCatching {
+                    runInterruptible { nativeTunEngine.startRaw(cfg) { establishTun(tunSettings) } }
+                }
+                if (started.isFailure) { log("شروع نشد: ${started.exceptionOrNull()?.message}"); runCatching { nativeTunEngine.stop() }; continue }
+                delay(1_200)
+                val ok = withContext(Dispatchers.IO) { com.uacspoofer.mobile.engine.method.AmneziaServerStore.realDelay(6_000) } != null
+                if (ok) { log("متصل شد"); connected = true; break@loop }
+                log("داده‌ای برنگشت")
+                runCatching { nativeTunEngine.stop() }
+            }
+        }
+        if (!connected) throw java.io.IOException("هیچ سروری از راه WARP+ وصل نشد")
+        coroutineContext.ensureActive()
+        if (token != generation.get()) throw CancellationException("stale connect generation")
+        resourcesActive = true
+        if (!ConnectionStateStore.markConnected()) {
+            cleanupRoute()
+            resourcesActive = false
+            return
+        }
+        runCatching { updateNotification(connected = true) }
+            .onFailure { Log.w(TAG, "connected notification update failed", it) }
+        onSessionUp()
+        AppLogRepository.success(LogSource.SERVICE, "${mode.id} method is active")
+    }
+
     private suspend fun connectEngine(
         token: Long,
         settings: AdvancedSettingsData,
@@ -1390,6 +1464,7 @@ class UacVpnService : VpnService() {
             activeEngine.isDirect -> connectDirectEngine(token, settings)
             activeEngine.isFoxy -> connectFoxyEngine(token, settings)
             activeEngine.isUrnetwork -> connectUrnetworkEngine(token, settings)
+            activeEngine.isMethod -> connectMethodEngine(token, settings)
             else -> if (!connectXray(token, settings, profile(), recovering, failClosed = false, blameServer = blameServer)) throw NoRouteException()
         }
     }
@@ -2108,6 +2183,10 @@ class UacVpnService : VpnService() {
         runCatching { directCoordinator.stop() }
         runCatching { foxyCoordinator.stop() }
         runCatching { urnetworkCoordinator.stop() }
+        methodRunning?.let {
+            methodRunning = null
+            runCatching { nativeTunEngine.stop() }
+        }
         runCatching { powCoordinator.stop() }
         runCatching { nativeTunEngine.stop() }
             .onFailure { AppLogRepository.warning(LogSource.TUN, "Native TUN stop failed", it) }
@@ -2158,6 +2237,7 @@ class UacVpnService : VpnService() {
         activeEngine.isFoxy -> foxyCoordinator.isRunning() && foxyCoordinator.isRelayRunning()
         activeEngine.isUrnetwork && isProxyMode() -> urnetworkCoordinator.isRunning()
         activeEngine.isUrnetwork -> urnetworkCoordinator.isRunning() && urnetworkCoordinator.isRelayRunning()
+        activeEngine.isMethod -> methodRunning != null && nativeTunEngine.isRunning()
         isProxyMode() -> proxyCore.isRunning()
         else -> nativeTunEngine.isRunning()
     }

@@ -99,6 +99,7 @@ internal fun EngineMode.identityAccent(): Color = when (this) {
     EngineMode.UAC_DIRECT -> Color(0xFFFFC46B)
     EngineMode.FOXY -> Color(0xFFFF9F6B)
     EngineMode.URNETWORK -> Color(0xFF8FA8FF)
+    EngineMode.WARP_PLUS -> Color(0xFFB58CFF)
 }
 
 internal fun EngineMode.toHomeRemoteSlot(): HomeRemoteSlot = when (this) {
@@ -108,6 +109,7 @@ internal fun EngineMode.toHomeRemoteSlot(): HomeRemoteSlot = when (this) {
     EngineMode.UAC_DIRECT -> HomeRemoteSlot.EngineDirect
     EngineMode.FOXY -> HomeRemoteSlot.EngineDirect
     EngineMode.URNETWORK -> HomeRemoteSlot.EngineDirect
+    EngineMode.WARP_PLUS -> HomeRemoteSlot.EngineDirect
 }
 
 @Composable
@@ -118,6 +120,7 @@ internal fun EngineMode.switchContentDescription(): String = when (this) {
     EngineMode.UAC_DIRECT -> homeText("Direct engine", "موتور دایرکت")
     EngineMode.FOXY -> homeText("Foxy engine", "موتور فاکسی")
     EngineMode.URNETWORK -> homeText("URnetwork engine", "موتور URnetwork")
+    EngineMode.WARP_PLUS -> homeText("WARP+ engine", "موتور WARP+")
 }
 
 private fun EngineMode.identityIcon(): ImageVector = when (this) {
@@ -127,6 +130,7 @@ private fun EngineMode.identityIcon(): ImageVector = when (this) {
     EngineMode.UAC_DIRECT -> DirectArrowIcon
     EngineMode.FOXY -> FoxIcon
     EngineMode.URNETWORK -> DirectArrowIcon
+    EngineMode.WARP_PLUS -> DirectArrowIcon
 }
 
 private fun EngineMode.shortName(): String = when (this) {
@@ -136,6 +140,7 @@ private fun EngineMode.shortName(): String = when (this) {
     EngineMode.UAC_DIRECT -> "Direct"
     EngineMode.FOXY -> "Foxy"
     EngineMode.URNETWORK -> "URnetwork"
+    EngineMode.WARP_PLUS -> "WARP+"
 }
 
 @Composable

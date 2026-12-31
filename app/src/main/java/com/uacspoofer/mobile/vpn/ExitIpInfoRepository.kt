@@ -105,6 +105,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
                 isLoading = true,
             )
             val socks = when {
+                engine.isMethod -> "" to -1
                 engine.isFoxy -> MciConfig.LOCAL_SOCKS_ADDRESS to com.uacspoofer.mobile.engine.foxy.FoxyTunnel.SOCKS_PORT
                 engine.isUrnetwork -> MciConfig.LOCAL_SOCKS_ADDRESS to com.uacspoofer.mobile.engine.urnetwork.UrnetworkCore.SOCKS_PORT
                 engine.isTor -> {
@@ -125,8 +126,9 @@ class ExitIpInfoRepository private constructor(context: Context) {
                     settings.socksAddress to LocalPorts.of(settings.socksPort)
                 }
             }
-            val timeoutMs = if (engine.isTor || engine.isPow || engine.isFoxy || engine.isUrnetwork) TOR_LOOKUP_TIMEOUT_MS else LOOKUP_TIMEOUT_MS
+            val timeoutMs = if (engine.isTor || engine.isPow || engine.isFoxy || engine.isUrnetwork || engine.isMethod) TOR_LOOKUP_TIMEOUT_MS else LOOKUP_TIMEOUT_MS
             val via = when {
+                engine.isMethod -> "method tunnel"
                 engine.isFoxy -> "Foxy SOCKS"
                 engine.isUrnetwork -> "URnetwork SOCKS"
                 engine.isTor -> "Tor SOCKS"
@@ -167,7 +169,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
     }
 
     private fun lookupThroughSocks(socksAddress: String, socksPort: Int, timeoutMs: Int): ExitIpInfo {
-        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksAddress, socksPort))
+        val proxy = if (socksPort < 0) Proxy.NO_PROXY else Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksAddress, socksPort))
         val primary = runCatchingNonCancellation {
             parseIpWhoIs(fetchJson("https://ipwho.is/", proxy, timeoutMs))
         }
