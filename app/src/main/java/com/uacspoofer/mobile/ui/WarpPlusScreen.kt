@@ -59,6 +59,7 @@ internal fun WarpPlusScreen(onMenuClick: () -> Unit) {
 
     val tUpdating = homeText("Updating servers…", "در حال دریافت سرورهای جدید…")
     val tAcc = homeText("Creating free WARP account…", "ساخت حساب رایگان WARP…")
+    val tFail = homeText("WARP account failed", "ساخت حساب WARP ناموفق بود")
     val tEp = homeText("Finding a WARP endpoint…", "یافتن نقطه‌ی WARP…")
     val tTesting = homeText("Testing", "تست")
     val tDead = homeText("dead / no data", "مرده / بدون داده")
@@ -83,7 +84,7 @@ internal fun WarpPlusScreen(onMenuClick: () -> Unit) {
                     WarpAccount.load(context) ?: WarpAccount.create(context)
                 }
             }.getOrNull()
-            if (acc == null) { busy = ""; progress = -1f; lastLine = homeText("WARP account failed", "ساخت حساب WARP ناموفق بود"); return@launch }
+            if (acc == null) { busy = ""; progress = -1f; lastLine = tFail; return@launch }
             busy = tEp
             val ep = WarpPlus.savedEndpoint(context) ?: WarpPlus.ensureEndpoint(context, acc) { }
             for (s in list) {

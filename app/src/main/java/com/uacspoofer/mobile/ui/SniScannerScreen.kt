@@ -55,6 +55,7 @@ internal fun SniScannerScreen(engine: EngineMode, onMenuClick: () -> Unit) {
             }
         }
         EngineMode.TOR_WEBTUNNEL -> SniCatalogPage(engine, "Tor", null, onMenuClick)
+        else -> SniCatalogPage(engine, engine.id, null, onMenuClick)
     }
 }
 

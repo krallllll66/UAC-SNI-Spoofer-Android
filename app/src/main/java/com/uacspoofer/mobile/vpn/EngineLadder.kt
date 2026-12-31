@@ -21,7 +21,7 @@ internal object EngineLadder {
         EngineMode.UAC_POW -> listOf(EngineMode.UAC_DIRECT, EngineMode.TOR_WEBTUNNEL)
         EngineMode.UAC_DIRECT -> listOf(EngineMode.UAC_POW, EngineMode.TOR_WEBTUNNEL)
         EngineMode.XRAY_CF -> listOf(EngineMode.UAC_POW, EngineMode.UAC_DIRECT, EngineMode.TOR_WEBTUNNEL)
-        EngineMode.TOR_WEBTUNNEL -> emptyList()
+        else -> emptyList()
     }
 
     fun order(chosen: EngineMode, remembered: EngineMode?): List<EngineMode> {
