@@ -118,6 +118,7 @@ internal enum class DrawerDestination {
     FOXY_SETTINGS,
     URNETWORK_SETTINGS,
     AMNEZIA_SETTINGS,
+    WARP_SETTINGS,
     SUPPORT,
 }
 
@@ -149,7 +150,8 @@ internal fun DrawerDestination.visibleFor(mode: EngineMode): Boolean = when (thi
     DrawerDestination.DIRECT_SETTINGS,
     DrawerDestination.FOXY_SETTINGS,
     DrawerDestination.URNETWORK_SETTINGS,
-    DrawerDestination.AMNEZIA_SETTINGS -> true
+    DrawerDestination.AMNEZIA_SETTINGS,
+    DrawerDestination.WARP_SETTINGS -> true
     DrawerDestination.APP_BYPASS -> PlatformFeatures.PER_APP_ROUTING
     DrawerDestination.BATTERY -> PlatformFeatures.BATTERY_MANAGEMENT
     else -> true
@@ -527,6 +529,7 @@ private fun DrawerNavItem(
                         DrawerDestination.FOXY_SETTINGS -> "تنظیمات Foxy"
                         DrawerDestination.URNETWORK_SETTINGS -> "تنظیمات URnetwork"
                         DrawerDestination.AMNEZIA_SETTINGS -> "تنظیمات امنزیا"
+                        DrawerDestination.WARP_SETTINGS -> "تنظیمات WARP"
                         DrawerDestination.SUPPORT -> "پشتیبانی"
                     },
                 ),

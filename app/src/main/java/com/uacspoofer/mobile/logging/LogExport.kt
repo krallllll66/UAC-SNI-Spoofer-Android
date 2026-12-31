@@ -63,6 +63,7 @@ object LogExport {
         EngineMode.FOXY -> "Engine 5 - Foxy"
         EngineMode.URNETWORK -> "Engine 6 - URnetwork"
         EngineMode.AMNEZIA -> "Engine 7 - Amnezia"
+        EngineMode.WARP -> "Engine 8 - WARP"
     }
 
     fun writeTo(context: Context, uri: Uri, text: String): Boolean = runCatching {

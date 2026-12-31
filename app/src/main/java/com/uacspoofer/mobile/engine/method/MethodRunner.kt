@@ -21,6 +21,7 @@ object MethodRegistry {
     fun runner(mode: EngineMode): MethodRunner? = synchronized(runners) {
         runners[mode] ?: when (mode) {
             EngineMode.AMNEZIA -> AmneziaRunner()
+            EngineMode.WARP -> WarpRunner()
             else -> null
         }?.also { runners[mode] = it }
     }
