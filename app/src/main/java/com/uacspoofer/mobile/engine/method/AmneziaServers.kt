@@ -54,20 +54,28 @@ object AmneziaServerStore {
     private const val PREFS = "method_amnezia"
     private const val KEY_LIST = "servers_v1"
     private const val KEY_SEL = "selected"
-    private const val MAX_SERVERS = 160
+    
+    private const val MAX_SERVERS = 4000
+    private const val FILE = "amnezia_servers.json"
 
-    private data class Src(val url: String, val zip: Boolean)
+    private enum class Fmt { LINKS, ZIP, CONF_DIR }
+    private data class Src(val repo: String, val path: String, val fmt: Fmt, val branch: String = "main")
 
+    // Public lists that publish WireGuard / AmneziaWG servers (refreshed by their owners every hour or day).
     private val SOURCES = listOf(
-        Src("https://raw.githubusercontent.com/Delta-Kronecker/Cloudflare-Warp/main/AmneziaWG.zip", true),
-        Src("https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/wireguard.txt", false),
-        Src("https://raw.githubusercontent.com/10ium/VpnClashFaCollector/main/sub/all/wireguard.txt", false),
-        Src("https://raw.githubusercontent.com/Argh73/VpnConfigCollector/main/Splitted-By-Protocol/WireGuard.txt", false),
-        Src("https://raw.githubusercontent.com/Argh94/Proxy-List/main/WireGuard.txt", false),
+        Src("morpheusadam/v2ray-config", "subs/bundles/wireguard.txt", Fmt.LINKS),
+        Src("rtwo2/FastNodes", "sub/wireguard", Fmt.CONF_DIR),
+        Src("Argh73/VpnConfigCollector", "Splitted-By-Protocol/WireGuard.txt", Fmt.LINKS),
+        Src("Argh94/Proxy-List", "WireGuard.txt", Fmt.LINKS),
+        Src("Argh94/V2RayAutoConfig", "configs/WireGuard.txt", Fmt.LINKS),
+        Src("10ium/VpnClashFaCollector", "sub/all/wireguard.txt", Fmt.LINKS),
+        Src("10Dream/sub-mod", "sub/split/protocols/wireguard.txt", Fmt.LINKS),
+        Src("Delta-Kronecker/Cloudflare-Warp", "AmneziaWG.zip", Fmt.ZIP),
     )
 
     fun load(context: Context): List<AmzServer> {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LIST, null) ?: return emptyList()
+        val f = java.io.File(context.filesDir, FILE)
+        val raw = runCatching { if (f.exists()) f.readText() else null }.getOrNull() ?: return emptyList()
         return runCatching {
             val a = JSONArray(raw)
             (0 until a.length()).map { i ->
@@ -84,7 +92,9 @@ object AmneziaServerStore {
             a.put(JSONObject().put("id", it.id).put("name", it.name).put("cc", it.cc).put("conf", it.conf)
                 .put("awg", it.awg).put("ping", it.ping).put("mine", it.mine).put("fails", it.fails))
         }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_LIST, a.toString()).apply()
+        val f = java.io.File(context.filesDir, FILE)
+        val tmp = java.io.File(context.filesDir, "$FILE.tmp")
+        runCatching { tmp.writeText(a.toString()); tmp.renameTo(f) }
     }
 
     fun selected(context: Context): String? =
@@ -105,16 +115,15 @@ object AmneziaServerStore {
         keep.forEach { byId[it.id] = it }
         val fresh = ArrayList<AmzServer>()
         for (src in SOURCES) {
-            val body = runCatching { fetch(src.url) }.getOrNull() ?: continue
-            val found = if (src.zip) parseZip(body) else parseText(String(body, Charsets.UTF_8))
-            log("${found.size} سرور از ${src.url.substringAfter("githubusercontent.com/").substringBefore("/main")}")
+            val found = runCatching { loadSource(src) }.getOrDefault(emptyList())
+            log("${found.size} سرور از ${src.repo}")
             fresh += found
         }
         val dead = old.filter { it.ping == -2 }.map { it.id }.toSet()
-        val candidates = fresh.filter { it.id !in dead && it.id !in byId }
-        val awg = candidates.filter { it.awg }.shuffled().take(60)
-        val wg = candidates.filter { !it.awg }.shuffled().take(100)
-        for (s in awg + wg) byId.putIfAbsent(s.id, s)
+        val candidates = fresh.filter { it.id !in dead && it.id !in byId }.distinctBy { it.id }
+        // AWG first, then plain WireGuard, shuffled so every refresh shows different ones when over the cap.
+        val room = MAX_SERVERS - byId.size
+        for (s in (candidates.filter { it.awg }.shuffled() + candidates.filter { !it.awg }.shuffled()).take(room)) byId.putIfAbsent(s.id, s)
         var out = byId.values.toList()
         out = resolveCountries(out)
         save(context, out)
@@ -134,7 +143,7 @@ object AmneziaServerStore {
         if (unknown.isEmpty()) return list
         val found = HashMap<String, String>()
         runCatching {
-            unknown.map { it.second }.distinct().chunked(100).forEach { chunk ->
+            unknown.map { it.second }.distinct().take(2000).chunked(100).forEach { chunk ->
                 val c = URL("https://api.country.is/").openConnection() as HttpsURLConnection
                 try {
                     c.requestMethod = "POST"; c.doOutput = true
@@ -207,6 +216,38 @@ object AmneziaServerStore {
             JSONObject(c.inputStream.use { String(it.readBytes()) }).optString("country_code").uppercase().takeIf { it.length == 2 }
         } finally { c.disconnect() }
     }.getOrNull()
+
+    private fun loadSource(src: Src): List<AmzServer> = when (src.fmt) {
+        Fmt.LINKS -> parseText(String(fetchAny(src), Charsets.UTF_8))
+        Fmt.ZIP -> parseZip(fetchAny(src))
+        Fmt.CONF_DIR -> {
+            val names = listDir(src)
+            val res = ArrayList<AmzServer>()
+            for (n in names.take(250)) {
+                val body = runCatching { fetch("https://raw.githubusercontent.com/${src.repo}/${src.branch}/${src.path}/$n") }.getOrNull()
+                    ?: runCatching { fetch("https://cdn.jsdelivr.net/gh/${src.repo}@${src.branch}/${src.path}/$n") }.getOrNull() ?: continue
+                WgConfig.parseConf(String(body, Charsets.UTF_8))?.let { res += make(it, n.removeSuffix(".conf")) }
+            }
+            res
+        }
+    }
+
+    /** GitHub first, jsDelivr's mirror of the same file when GitHub is filtered. */
+    private fun fetchAny(src: Src): ByteArray =
+        runCatching { fetch("https://raw.githubusercontent.com/${src.repo}/${src.branch}/${src.path}") }.getOrNull()
+            ?: fetch("https://cdn.jsdelivr.net/gh/${src.repo}@${src.branch}/${src.path}")
+
+    private fun listDir(src: Src): List<String> {
+        runCatching {
+            val arr = JSONArray(String(fetch("https://api.github.com/repos/${src.repo}/contents/${src.path}?ref=${src.branch}")))
+            return (0 until arr.length()).map { arr.getJSONObject(it).getString("name") }.filter { it.endsWith(".conf") }
+        }
+        val root = JSONObject(String(fetch("https://data.jsdelivr.com/v1/packages/gh/${src.repo}@${src.branch}?structure=flat")))
+        val files = root.getJSONArray("files")
+        val prefix = "/" + src.path.trim('/') + "/"
+        return (0 until files.length()).map { files.getJSONObject(it).getString("name") }
+            .filter { it.startsWith(prefix) && it.endsWith(".conf") }.map { it.removePrefix(prefix) }
+    }
 
     private fun parseText(text: String): List<AmzServer> {
         val res = ArrayList<AmzServer>()

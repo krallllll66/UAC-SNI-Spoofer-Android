@@ -156,7 +156,7 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                         AmzChip(homeText("Stop", "توقف"), true, Color(0xFFFF6B6B)) { job?.cancel(); busy = ""; progress = -1f }
                     }
                     AmzChip(homeText("Test best", "تست بهترین‌ها"), false, accent) {
-                        testList(servers.filter { it.ping != -2 }.sortedByDescending { it.awg }.take(12))
+                        testList(servers.filter { it.ping != -2 }.sortedWith(compareByDescending<AmzServer> { it.ping >= 0 }.thenByDescending { it.awg }).take(20))
                     }
                     if (cc != null) {
                         AmzChip(homeText("Test this country", "تست این کشور"), true, accent) {
