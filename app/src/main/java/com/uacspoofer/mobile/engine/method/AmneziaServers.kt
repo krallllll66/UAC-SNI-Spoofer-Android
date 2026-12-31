@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import javax.net.ssl.HttpsURLConnection
 import java.util.zip.ZipInputStream
 
 /** One free server in the Amnezia list. ping: -1 not tested yet, -2 dead, otherwise milliseconds. */
@@ -74,11 +75,15 @@ object AmneziaServerStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SEL, id).apply()
     }
 
-    /** Downloads the lists and merges them into the saved ones (test results are kept). Returns the new list. */
+    /**
+     * Downloads the lists. Servers that passed a test stay (up to 30); everything else is replaced by a
+     * fresh random sample of what the lists publish now, so each refresh shows different servers.
+     */
     suspend fun refresh(context: Context, log: (String) -> Unit): List<AmzServer> = withContext(Dispatchers.IO) {
         val old = load(context)
+        val keep = old.filter { it.ping >= 0 }.sortedBy { it.ping }.take(30)
         val byId = LinkedHashMap<String, AmzServer>()
-        old.forEach { byId[it.id] = it }
+        keep.forEach { byId[it.id] = it }
         val fresh = ArrayList<AmzServer>()
         for (src in SOURCES) {
             val body = runCatching { fetch(src.url) }.getOrNull() ?: continue
@@ -86,30 +91,81 @@ object AmneziaServerStore {
             log("${found.size} سرور از ${src.url.substringAfter("githubusercontent.com/").substringBefore("/main")}")
             fresh += found
         }
-        // AWG first, then the rest, so the cap keeps the most useful ones.
-        for (s in fresh.sortedByDescending { it.awg }) {
-            if (byId.size >= MAX_SERVERS && !byId.containsKey(s.id)) continue
-            if (!byId.containsKey(s.id)) byId[s.id] = s
-        }
-        val out = byId.values.toList()
+        val dead = old.filter { it.ping == -2 }.map { it.id }.toSet()
+        val candidates = fresh.filter { it.id !in dead && it.id !in byId }
+        val awg = candidates.filter { it.awg }.shuffled().take(60)
+        val wg = candidates.filter { !it.awg }.shuffled().take(100)
+        for (s in awg + wg) byId.putIfAbsent(s.id, s)
+        var out = byId.values.toList()
+        out = resolveCountries(out)
         save(context, out)
         out
     }
 
-    /** Handshake time in ms through the AWG tunnel, or -2 if the server did not answer. */
+    private fun endpointIp(conf: String): String? {
+        val line = conf.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("Endpoint", ignoreCase = true) } ?: return null
+        val hostPort = line.substringAfter('=').trim()
+        val host = hostPort.substringBeforeLast(':').trim('[', ']')
+        return host.takeIf { h -> h.split('.').let { p -> p.size == 4 && p.all { x -> x.toIntOrNull() in 0..255 } } }
+    }
+
+    /** Fills in "??" countries from the server address (batch lookup, best effort). */
+    private fun resolveCountries(list: List<AmzServer>): List<AmzServer> {
+        val unknown = list.filter { it.cc == "??" }.mapNotNull { s -> endpointIp(s.conf)?.let { s.id to it } }
+        if (unknown.isEmpty()) return list
+        val found = HashMap<String, String>()
+        runCatching {
+            unknown.map { it.second }.distinct().chunked(100).forEach { chunk ->
+                val c = URL("https://api.country.is/").openConnection() as HttpsURLConnection
+                try {
+                    c.requestMethod = "POST"; c.doOutput = true
+                    c.connectTimeout = 8_000; c.readTimeout = 12_000
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.outputStream.use { it.write(JSONArray(chunk).toString().toByteArray()) }
+                    val arr = JSONArray(c.inputStream.use { String(it.readBytes()) })
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val cc = o.optString("country")
+                        if (cc.length == 2) found[o.optString("ip")] = cc.uppercase()
+                    }
+                } finally { c.disconnect() }
+            }
+        }
+        val byServer = unknown.associate { it.first to found[it.second] }
+        return list.map { s -> byServer[s.id]?.let { s.copy(cc = it) } ?: s }
+    }
+
+    /** Real delay: one HTTPS round trip through the tunnel (this app's traffic is inside the VPN). Null if no data comes back. */
+    fun realDelay(timeoutMs: Int): Long? {
+        repeat(2) {
+            val t0 = System.nanoTime()
+            val ok = runCatching {
+                val c = URL("https://www.gstatic.com/generate_204").openConnection() as HttpsURLConnection
+                try {
+                    c.connectTimeout = timeoutMs; c.readTimeout = timeoutMs; c.useCaches = false
+                    c.responseCode in 200..399
+                } finally { c.disconnect() }
+            }.getOrDefault(false)
+            if (ok) return (System.nanoTime() - t0) / 1_000_000L
+        }
+        return null
+    }
+
+    /** Real delay in ms through the AWG tunnel, or -2 when there is no handshake or no data comes back (fake or dead). */
     suspend fun test(context: Context, s: AmzServer): Int = withContext(Dispatchers.IO) {
-        val t0 = System.currentTimeMillis()
         val data = Bundle().apply { putString(AwgHostService.KEY_CONFIG, s.conf) }
         val reply = AwgHostClient.tunnel.call(context, AwgHostService.MSG_START, data, 15_000)
         var ping = -2
         if (reply != null && reply.getBoolean(AwgHostService.KEY_OK)) {
-            repeat(20) {
-                if (ping < 0) {
+            var shaken = false
+            repeat(15) {
+                if (!shaken) {
                     delay(400)
                     val st = AwgHostClient.stats(context)
-                    if (st != null && st.up && st.handshakeAt > 0L) ping = (System.currentTimeMillis() - t0).toInt()
+                    if (st != null && st.up && st.handshakeAt > 0L) shaken = true
                 }
             }
+            if (shaken) ping = realDelay(4_000)?.toInt() ?: -2
         }
         runCatching { AwgHostClient.tunnel.call(context, AwgHostService.MSG_STOP, null, 4_000) }
         ping

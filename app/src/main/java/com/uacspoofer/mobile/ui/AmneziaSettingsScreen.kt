@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,11 +50,14 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
     var tab by remember { mutableStateOf(0) }
     var cc by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf("") }
+    var progress by remember { mutableStateOf(-1f) }
+    var lastLine by remember { mutableStateOf("") }
     var job by remember { mutableStateOf<Job?>(null) }
 
     val tUpdating = homeText("Updating servers…", "در حال دریافت سرورهای جدید…")
     val tDisconnect = homeText("Disconnect first to test", "برای تست ابتدا اتصال را قطع کنید")
     val tTesting = homeText("Testing", "تست")
+    val tDead = homeText("dead / no data", "مرده / بدون داده")
 
     fun refresh() {
         if (job?.isActive == true) return
@@ -72,13 +76,17 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
         }
         job = scope.launch {
             var n = 0
+            progress = 0f
             for (s in list) {
                 n++
-                busy = "$tTesting $n / ${list.size}"
+                busy = "$tTesting $n / ${list.size}  ${s.name}"
                 val p = AmneziaServerStore.test(context, s)
                 servers = servers.map { if (it.id == s.id) it.copy(ping = p) else it }
                 AmneziaServerStore.save(context, servers)
+                lastLine = s.name + "  " + (if (p >= 0) "$p ms" else tDead)
+                progress = n.toFloat() / list.size
             }
+            progress = -1f
             busy = ""
         }
     }
@@ -138,6 +146,11 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                     AmzChip(homeText("Test best", "تست بهترین‌ها"), false, accent) {
                         testList(servers.filter { it.ping != -2 }.sortedByDescending { it.awg }.take(12))
                     }
+                    if (cc != null) {
+                        AmzChip(homeText("Test ${AmneziaServerStore.flag(cc!!)} only", "تست فقط ${AmneziaServerStore.flag(cc!!)} ${cc}"), true, accent) {
+                            testList(servers.filter { it.cc == cc })
+                        }
+                    }
                     AmzChip(homeText("Test all", "تست همه"), false, accent) { testList(servers) }
                     AmzChip(homeText("Remove dead", "حذف مرده‌ها"), false, accent) {
                         servers = servers.filter { it.ping != -2 }
@@ -147,7 +160,17 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
                 }
             }
             if (busy.isNotEmpty()) {
-                item { Text(busy, fontSize = 12.sp, color = UacColors.TextSecondary) }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(busy, fontSize = 12.sp, color = UacColors.TextSecondary, maxLines = 1)
+                        if (progress >= 0f) {
+                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                            if (lastLine.isNotEmpty()) Text(lastLine, fontSize = 11.sp, color = UacColors.TextSecondary, maxLines = 1)
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
             }
             item {
                 val fastest = servers.filter { it.ping >= 0 }.minByOrNull { it.ping }

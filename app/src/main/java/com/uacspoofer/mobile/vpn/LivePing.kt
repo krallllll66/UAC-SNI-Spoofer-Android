@@ -62,6 +62,7 @@ internal object LivePing {
 
     fun measure(context: Context): Long? {
         val engine = EngineModeStore.get(context).snapshot()
+        if (engine.isMethod) return com.uacspoofer.mobile.engine.method.AmneziaServerStore.realDelay(5_000)
         val (host, port) = socksEndpoint(context)
         return measureChip(host, port, timeoutMs(engine))
     }
