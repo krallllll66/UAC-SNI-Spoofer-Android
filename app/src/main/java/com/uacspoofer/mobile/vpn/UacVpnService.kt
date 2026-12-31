@@ -1377,39 +1377,6 @@ class UacVpnService : VpnService() {
         AppLogRepository.success(LogSource.URNETWORK, "URnetwork engine is active")
     }
 
-    @Volatile private var methodRunning: com.uacspoofer.mobile.engine.EngineMode? = null
-
-    /** Methods with their own tunnel (Amnezia...): the runner brings it up, the service owns the session. */
-    private suspend fun connectMethodEngine(token: Long, @Suppress("UNUSED_PARAMETER") settings: AdvancedSettingsData) {
-        coroutineContext.ensureActive()
-        if (token != generation.get()) throw CancellationException("stale connect generation")
-        val mode = activeEngine
-        activeEngine = mode
-        runCatching { torCoordinator.stop() }
-        runCatching { foxyCoordinator.stop() }
-        runCatching { powCoordinator.stop() }
-        runCatching { directCoordinator.stop() }
-        runCatching { urnetworkCoordinator.stop() }
-        runCatching { nativeTunEngine.stop() }
-        runCatching { proxyCore.stop() }
-        val runner = com.uacspoofer.mobile.engine.method.MethodRegistry.runner(mode)
-            ?: throw java.io.IOException("method not available")
-        methodRunning = mode
-        runner.connect(applicationContext) { line -> AppLogRepository.info(LogSource.METHOD, "[${mode.id}] $line") }
-        coroutineContext.ensureActive()
-        if (token != generation.get()) throw CancellationException("stale connect generation")
-        resourcesActive = true
-        if (!ConnectionStateStore.markConnected()) {
-            cleanupRoute()
-            resourcesActive = false
-            return
-        }
-        runCatching { updateNotification(connected = true) }
-            .onFailure { Log.w(TAG, "connected notification update failed", it) }
-        onSessionUp()
-        AppLogRepository.success(LogSource.SERVICE, "${mode.id} method is active")
-    }
-
     private suspend fun connectEngine(
         token: Long,
         settings: AdvancedSettingsData,
@@ -1423,7 +1390,6 @@ class UacVpnService : VpnService() {
             activeEngine.isDirect -> connectDirectEngine(token, settings)
             activeEngine.isFoxy -> connectFoxyEngine(token, settings)
             activeEngine.isUrnetwork -> connectUrnetworkEngine(token, settings)
-            activeEngine.isMethod -> connectMethodEngine(token, settings)
             else -> if (!connectXray(token, settings, profile(), recovering, failClosed = false, blameServer = blameServer)) throw NoRouteException()
         }
     }
@@ -2142,10 +2108,6 @@ class UacVpnService : VpnService() {
         runCatching { directCoordinator.stop() }
         runCatching { foxyCoordinator.stop() }
         runCatching { urnetworkCoordinator.stop() }
-        methodRunning?.let { m ->
-            methodRunning = null
-            runCatching { com.uacspoofer.mobile.engine.method.MethodRegistry.runner(m)?.stop(applicationContext) }
-        }
         runCatching { powCoordinator.stop() }
         runCatching { nativeTunEngine.stop() }
             .onFailure { AppLogRepository.warning(LogSource.TUN, "Native TUN stop failed", it) }
@@ -2196,7 +2158,6 @@ class UacVpnService : VpnService() {
         activeEngine.isFoxy -> foxyCoordinator.isRunning() && foxyCoordinator.isRelayRunning()
         activeEngine.isUrnetwork && isProxyMode() -> urnetworkCoordinator.isRunning()
         activeEngine.isUrnetwork -> urnetworkCoordinator.isRunning() && urnetworkCoordinator.isRelayRunning()
-        activeEngine.isMethod -> methodRunning != null
         isProxyMode() -> proxyCore.isRunning()
         else -> nativeTunEngine.isRunning()
     }

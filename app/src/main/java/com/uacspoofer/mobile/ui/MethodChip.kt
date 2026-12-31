@@ -56,6 +56,4 @@ internal fun com.uacspoofer.mobile.engine.EngineMode.displayName(): String = whe
     com.uacspoofer.mobile.engine.EngineMode.UAC_DIRECT -> "Direct"
     com.uacspoofer.mobile.engine.EngineMode.FOXY -> "Foxy"
     com.uacspoofer.mobile.engine.EngineMode.URNETWORK -> "URnetwork"
-    com.uacspoofer.mobile.engine.EngineMode.AMNEZIA -> "Amnezia"
-    com.uacspoofer.mobile.engine.EngineMode.WARP -> "WARP"
 }

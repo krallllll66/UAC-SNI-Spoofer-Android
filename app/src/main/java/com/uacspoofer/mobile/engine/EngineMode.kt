@@ -18,11 +18,7 @@ enum class EngineMode(val id: String) {
     /** Engine 5: Foxy, account-backed relay transport (ported from MSN-GUARD, AGPL-3.0). */
     FOXY("foxy"),
     /** Engine 6: URnetwork, provider network on its own SDK core (ported from MLM VPN, GPL-3.0). */
-    URNETWORK("urnetwork"),
-    /** Method: AmneziaWG/WireGuard configs (own config or free public lists), tunnel in the :awg process. */
-    AMNEZIA("amnezia"),
-    /** Method: free Cloudflare WARP account made in the app, run on the AmneziaWG core. */
-    WARP("warp");
+    URNETWORK("urnetwork");
 
     val isTor: Boolean get() = this == TOR_WEBTUNNEL
     val isXray: Boolean get() = this == XRAY_CF
@@ -30,8 +26,6 @@ enum class EngineMode(val id: String) {
     val isDirect: Boolean get() = this == UAC_DIRECT
     val isFoxy: Boolean get() = this == FOXY
     val isUrnetwork: Boolean get() = this == URNETWORK
-    /** Methods that run their own tunnel through com.uacspoofer.mobile.engine.method. */
-    val isMethod: Boolean get() = this == AMNEZIA || this == WARP
 
     fun next(): EngineMode = when (this) {
         XRAY_CF -> TOR_WEBTUNNEL
@@ -39,9 +33,7 @@ enum class EngineMode(val id: String) {
         UAC_POW -> UAC_DIRECT
         UAC_DIRECT -> FOXY
         FOXY -> URNETWORK
-        URNETWORK -> AMNEZIA
-        AMNEZIA -> WARP
-        WARP -> XRAY_CF
+        URNETWORK -> XRAY_CF
     }
 
     fun toggled(): EngineMode = next()

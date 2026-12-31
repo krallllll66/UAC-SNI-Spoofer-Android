@@ -154,7 +154,6 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
-        freeCompilerArgs += "-Xskip-metadata-version-check"
     }
 
     testOptions {
@@ -371,7 +370,6 @@ dependencies {
     implementation("com.facebook.fresco:animated-webp:3.6.0")
     implementation("com.facebook.fresco:webpsupport:3.6.0")
 
-    implementation("com.zaneschepke:amneziawg-android:2.1.13")
     implementation(composeBom)
     androidTestImplementation(composeBom)
 
@@ -385,8 +383,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
     implementation("com.google.zxing:core:3.5.3")
-    implementation("com.squareup.okhttp3:okhttp:5.1.0")
-    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.1.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
     // Foxy transport (ported from MSN-GUARD): netty H2 CONNECT upstream, conscrypt ALPN, encrypted token store.
     implementation("io.netty:netty-handler:4.1.115.Final")
     implementation("io.netty:netty-codec-http2:4.1.115.Final")
@@ -458,11 +456,5 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
                 }
             }
         }
-    }
-}
-
-configurations.all {
-    resolutionStrategy {
-        force("androidx.core:core:1.15.0", "androidx.core:core-ktx:1.15.0", "org.jetbrains.kotlin:kotlin-stdlib:2.0.21", "com.squareup.okhttp3:okhttp:5.1.0", "com.squareup.okhttp3:okhttp-dnsoverhttps:5.1.0", "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22", "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22")
     }
 }

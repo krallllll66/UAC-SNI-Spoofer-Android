@@ -110,8 +110,6 @@ internal fun EnginePickerScreen(onMenuClick: () -> Unit, onOpenSettings: (Drawer
                                 EngineMode.UAC_POW -> homeText("Automatic, tries many routes at once", "خودکار، چند مسیر را هم‌زمان امتحان می‌کند") to DrawerDestination.POW_SETTINGS
                                 EngineMode.UAC_DIRECT -> homeText("Direct lanes and WireGuard", "مسیرهای دایرکت و وایرگارد") to DrawerDestination.DIRECT_SETTINGS
                                 EngineMode.FOXY -> homeText("Account-based relay", "رله با حساب کاربری") to DrawerDestination.FOXY_SETTINGS
-                                EngineMode.AMNEZIA -> homeText("AmneziaWG and WireGuard, free servers inside", "امنزیا و وایرگارد، سرورهای رایگان داخلش") to DrawerDestination.AMNEZIA_SETTINGS
-                                EngineMode.WARP -> homeText("Free Cloudflare account made inside the app", "حساب رایگان کلودفلر، ساخته‌شده داخل برنامه") to DrawerDestination.WARP_SETTINGS
                                 EngineMode.URNETWORK -> homeText("Provider network, account made for you", "شبکه ارائه‌دهندگان، حساب خودکار") to DrawerDestination.URNETWORK_SETTINGS
                             }
                             Row(
