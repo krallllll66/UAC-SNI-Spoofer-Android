@@ -51,10 +51,14 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
     var busy by remember { mutableStateOf("") }
     var job by remember { mutableStateOf<Job?>(null) }
 
+    val tUpdating = homeText("Updating servers…", "در حال دریافت سرورهای جدید…")
+    val tDisconnect = homeText("Disconnect first to test", "برای تست ابتدا اتصال را قطع کنید")
+    val tTesting = homeText("Testing", "تست")
+
     fun refresh() {
         if (job?.isActive == true) return
         job = scope.launch {
-            busy = homeText("Updating servers…", "در حال دریافت سرورهای جدید…")
+            busy = tUpdating
             runCatching { servers = AmneziaServerStore.refresh(context) { } }
             busy = ""
         }
@@ -63,14 +67,14 @@ internal fun AmneziaSettingsScreen(onMenuClick: () -> Unit) {
     fun testList(list: List<AmzServer>) {
         if (job?.isActive == true) { job?.cancel(); return }
         if (AwgHostClient.stats(context)?.up == true) {
-            busy = homeText("Disconnect first to test", "برای تست ابتدا اتصال را قطع کنید")
+            busy = tDisconnect
             return
         }
         job = scope.launch {
             var n = 0
             for (s in list) {
                 n++
-                busy = homeText("Testing $n / ${list.size}", "تست $n از ${list.size}")
+                busy = "$tTesting $n / ${list.size}"
                 val p = AmneziaServerStore.test(context, s)
                 servers = servers.map { if (it.id == s.id) it.copy(ping = p) else it }
                 AmneziaServerStore.save(context, servers)
