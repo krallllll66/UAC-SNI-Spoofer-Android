@@ -1417,6 +1417,42 @@ class UacVpnService : VpnService() {
         var ep = com.uacspoofer.mobile.engine.method.WarpPlus.savedEndpoint(ctx)
         var connected = false
         loop@ for (srv in order) {
+            if (srv.kind == 1) {
+                val tcp = com.uacspoofer.mobile.engine.method.VpnGate.protoOf(srv.conf).startsWith("tcp")
+                val attempts1 = when { srv.via == 1 -> listOf(false); srv.via == 2 -> listOf(true); tcp -> listOf(false, true); else -> listOf(false) }
+                for (via in attempts1) {
+                    coroutineContext.ensureActive()
+                    if (via && !tcp) continue
+                    if (via && ep == null) ep = com.uacspoofer.mobile.engine.method.WarpPlus.ensureEndpoint(ctx, acc, log)
+                    if (via && ep == null) continue
+                    var socksPort = 0
+                    if (via) {
+                        socksPort = com.uacspoofer.mobile.engine.method.WarpPlus.startSocks(ctx, acc, ep!!) ?: continue
+                    }
+                    log("${srv.name} ${if (via) "(از راه WARP)" else "(مستقیم)"}")
+                    val up = runCatching {
+                        com.uacspoofer.mobile.engine.method.OpenVpnRunner.connect(
+                            ctx, srv.conf, socksPort,
+                            protect = { fd -> protect(fd) },
+                            openTun = { ip, prefix, mtu, dnsList ->
+                                Builder().setSession(getString(R.string.app_name)).setBlocking(false).setMtu(mtu)
+                                    .addAddress(ip, prefix).addRoute("0.0.0.0", 0)
+                                    .apply { dnsList.forEach { runCatching { addDnsServer(it) } } }
+                                    .allowFamily(OsConstants.AF_INET)
+                                    .also { AppRoutingPreferences.applyTo(it, ctx) }
+                                    .establish()
+                            },
+                            log = log,
+                            timeoutMs = 35_000L,
+                        )
+                    }.getOrDefault(false)
+                    if (up) { log("متصل شد (OpenVPN)"); connected = true; break@loop }
+                    log("وصل نشد")
+                    com.uacspoofer.mobile.engine.method.OpenVpnRunner.stop()
+                    com.uacspoofer.mobile.engine.method.WarpPlus.stopSocks()
+                }
+                continue
+            }
             val wg = com.uacspoofer.mobile.engine.method.awg.WgConfig.parseConf(srv.conf) ?: continue
             val attempts = when (srv.via) { 1 -> listOf(false); 2 -> listOf(true); else -> listOf(false, true) }
             for (via in attempts) {
@@ -1424,7 +1460,9 @@ class UacVpnService : VpnService() {
                 if (via && ep == null) ep = com.uacspoofer.mobile.engine.method.WarpPlus.ensureEndpoint(ctx, acc, log)
                 if (via && ep == null) continue
                 log("${srv.name} ${if (via) "(از راه WARP)" else "(مستقیم)"}")
-                val cfg = com.uacspoofer.mobile.engine.method.WarpPlus.config(acc, ep ?: ("162.159.192.1" to 2408), wg, via, tunSettings.tunMtu, 0)
+                val xraySocks = com.uacspoofer.mobile.engine.method.WarpPlus.freePortPublic()
+                com.uacspoofer.mobile.engine.method.WarpPlus.activeSocks = xraySocks
+                val cfg = com.uacspoofer.mobile.engine.method.WarpPlus.config(acc, ep ?: ("162.159.192.1" to 2408), wg, via, tunSettings.tunMtu, xraySocks)
                 val started = runCatching {
                     runInterruptible { nativeTunEngine.startRaw(cfg) { establishTun(tunSettings) } }
                 }
@@ -2186,6 +2224,9 @@ class UacVpnService : VpnService() {
         methodRunning?.let {
             methodRunning = null
             runCatching { nativeTunEngine.stop() }
+            runCatching { com.uacspoofer.mobile.engine.method.OpenVpnRunner.stop() }
+            runCatching { com.uacspoofer.mobile.engine.method.WarpPlus.stopSocks() }
+            com.uacspoofer.mobile.engine.method.WarpPlus.activeSocks = 0
         }
         runCatching { powCoordinator.stop() }
         runCatching { nativeTunEngine.stop() }
@@ -2237,7 +2278,7 @@ class UacVpnService : VpnService() {
         activeEngine.isFoxy -> foxyCoordinator.isRunning() && foxyCoordinator.isRelayRunning()
         activeEngine.isUrnetwork && isProxyMode() -> urnetworkCoordinator.isRunning()
         activeEngine.isUrnetwork -> urnetworkCoordinator.isRunning() && urnetworkCoordinator.isRelayRunning()
-        activeEngine.isMethod -> methodRunning != null && nativeTunEngine.isRunning()
+        activeEngine.isMethod -> methodRunning != null && (nativeTunEngine.isRunning() || com.uacspoofer.mobile.engine.method.OpenVpnRunner.isRunning())
         isProxyMode() -> proxyCore.isRunning()
         else -> nativeTunEngine.isRunning()
     }

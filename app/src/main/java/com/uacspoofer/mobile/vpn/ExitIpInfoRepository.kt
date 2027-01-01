@@ -105,7 +105,7 @@ class ExitIpInfoRepository private constructor(context: Context) {
                 isLoading = true,
             )
             val socks = when {
-                engine.isMethod -> "" to -1
+                engine.isMethod -> "127.0.0.1" to (com.uacspoofer.mobile.engine.method.WarpPlus.activeSocks.takeIf { it > 0 } ?: -1)
                 engine.isFoxy -> MciConfig.LOCAL_SOCKS_ADDRESS to com.uacspoofer.mobile.engine.foxy.FoxyTunnel.SOCKS_PORT
                 engine.isUrnetwork -> MciConfig.LOCAL_SOCKS_ADDRESS to com.uacspoofer.mobile.engine.urnetwork.UrnetworkCore.SOCKS_PORT
                 engine.isTor -> {

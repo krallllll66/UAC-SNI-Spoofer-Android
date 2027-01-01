@@ -289,7 +289,7 @@ private fun ServerRow(s: AmzServer, isSelected: Boolean, accent: Color, onClick:
                 fontSize = 14.sp, maxLines = 1,
                 color = if (isSelected) accent else UacColors.TextPrimary,
             )
-            Text((if (s.awg) "AmneziaWG" else "WireGuard") + when (s.via) { 1 -> " · مستقیم"; 2 -> " · با WARP"; else -> "" }, fontSize = 11.sp, color = UacColors.TextSecondary)
+            Text((if (s.kind == 1) "OpenVPN" else if (s.awg) "AmneziaWG" else "WireGuard") + when (s.via) { 1 -> " · مستقیم"; 2 -> " · با WARP"; else -> "" }, fontSize = 11.sp, color = UacColors.TextSecondary)
         }
         val (txt, col) = when {
             s.ping == -2 -> homeText("dead", "مرده") to Color(0xFFFF6B6B)

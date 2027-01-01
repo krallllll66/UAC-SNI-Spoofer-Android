@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import libv2ray.CoreCallbackHandler
+import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,14 +63,19 @@ object WarpPlus {
         }
         outbounds.put(JSONObject("""{"tag":"dns-out","protocol":"dns","settings":{"rewriteNetwork":"tcp","rules":[{"action":"hijack"}]}}"""))
         outbounds.put(JSONObject("""{"tag":"block","protocol":"blackhole","settings":{}}"""))
-        val inbound = if (tunMtu != null) {
-            JSONObject("""{"tag":"tun-in","protocol":"tun","settings":{"name":"xray0","MTU":$tunMtu,"userLevel":8},"sniffing":{"enabled":true,"destOverride":["http","tls"],"metadataOnly":false}}""")
-        } else {
-            JSONObject("""{"tag":"socks-in","listen":"127.0.0.1","port":$socksPort,"protocol":"socks","settings":{"auth":"noauth","udp":false,"ip":"127.0.0.1"}}""")
+        val inbounds = JSONArray()
+        val tagList = ArrayList<String>()
+        if (tunMtu != null) {
+            inbounds.put(JSONObject("""{"tag":"tun-in","protocol":"tun","settings":{"name":"xray0","MTU":$tunMtu,"userLevel":8},"sniffing":{"enabled":true,"destOverride":["http","tls"],"metadataOnly":false}}"""))
+            tagList += "\"tun-in\""
         }
-        val tags = if (tunMtu != null) "[\"tun-in\"]" else "[\"socks-in\"]"
+        if (socksPort > 0) {
+            inbounds.put(JSONObject("""{"tag":"socks-in","listen":"127.0.0.1","port":$socksPort,"protocol":"socks","settings":{"auth":"noauth","udp":false,"ip":"127.0.0.1"}}"""))
+            tagList += "\"socks-in\""
+        }
+        val tags = "[" + tagList.joinToString(",") + "]"
         val rules = JSONArray()
-        if (tunMtu != null) rules.put(JSONObject("""{"type":"field","inboundTag":$tags,"network":"tcp,udp","port":"53","outboundTag":"dns-out"}"""))
+        if (tunMtu != null) rules.put(JSONObject("""{"type":"field","inboundTag":["tun-in"],"network":"tcp,udp","port":"53","outboundTag":"dns-out"}"""))
         rules.put(JSONObject("""{"type":"field","inboundTag":["dns-query"],"outboundTag":"proxy"}"""))
         rules.put(JSONObject("""{"type":"field","inboundTag":$tags,"network":"tcp,udp","outboundTag":"proxy"}"""))
         return JSONObject()
@@ -77,11 +83,39 @@ object WarpPlus {
             .put("stats", JSONObject())
             .put("policy", JSONObject("""{"levels":{"0":{"handshake":8,"connIdle":300},"8":{"handshake":8,"connIdle":300}},"system":{"statsOutboundUplink":true,"statsOutboundDownlink":true}}"""))
             .put("dns", JSONObject("""{"tag":"dns-query","servers":["1.1.1.1","8.8.8.8"],"queryStrategy":"UseIPv4"}"""))
-            .put("inbounds", JSONArray().put(inbound))
+            .put("inbounds", inbounds)
             .put("outbounds", outbounds)
             .put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
             .toString()
     }
+
+    /** Local SOCKS port of the running WARP+ core (0 = none); the app's own traffic is outside the tunnel, so tests use it. */
+    @Volatile var activeSocks: Int = 0
+
+    @Volatile private var socksCore: CoreController? = null
+
+    /** A long-lived core: WARP out, SOCKS in. OpenVPN servers are dialled through it. Returns the port. */
+    fun startSocks(context: Context, acc: WarpAccount, ep: Pair<String, Int>): Int? {
+        stopSocks()
+        NativeXrayRuntime.initialize(context)
+        val port = freePort()
+        val core = Libv2ray.newCoreController(object : CoreCallbackHandler {
+            override fun startup(): Long = 0L
+            override fun shutdown(): Long = 0L
+            override fun onEmitStatus(code: Long, message: String?): Long = 0L
+        })
+        return try {
+            core.startLoop(config(acc, ep, null, false, null, port), 0)
+            if (!core.isRunning) null else { socksCore = core; Thread.sleep(400); port }
+        } catch (e: Throwable) { runCatching { core.stopLoop() }; null }
+    }
+
+    fun stopSocks() {
+        socksCore?.let { runCatching { it.stopLoop() } }
+        socksCore = null
+    }
+
+    internal fun freePortPublic(): Int = freePort()
 
     private fun freePort(): Int = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
@@ -142,6 +176,7 @@ object WarpPlus {
      * Returns the real delay, the real exit country and whether WARP was needed; delay -2 if neither works.
      */
     suspend fun test(context: Context, acc: WarpAccount, ep: Pair<String, Int>?, s: AmzServer): TestResult {
+        if (s.kind == 1) return OpenVpnTest.test(context, acc, ep, s)
         val wg = WgConfig.parseConf(s.conf) ?: return TestResult(-2, null, 0)
         probe(context, { config(acc, ep ?: ("162.159.192.1" to 2408), wg, false, null, it) }, 4_000)?.let { return TestResult(it.first, it.second, 1) }
         if (ep != null) {

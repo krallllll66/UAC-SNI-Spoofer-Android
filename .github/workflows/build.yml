@@ -2,7 +2,7 @@ name: Build SCD-COR APK
 on:
   workflow_dispatch:
   push:
-    branches: [scd-cor, scd-cor-218]
+    branches: [scd-cor, scd-cor-218, scd-cor-ovpn]
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -34,6 +34,21 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;26.3.11579264" "cmake;3.22.1" >/dev/null
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+      - name: Build OpenVPN core (libovpnexec.so, arm64)
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.31.6" >/dev/null || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "cmake;3.22.1" >/dev/null
+          git clone -q --depth 1 --recurse-submodules --shallow-submodules https://github.com/schwabe/ics-openvpn.git /tmp/ics
+          cd /tmp/ics
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew --no-daemon :main:assembleSkeletonOvpn2Debug -Pandroid.injected.build.abi=arm64-v8a
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          f=$(find main/build/intermediates/merged_native_libs/skeletonOvpn2Debug -name libovpnexec.so -path "*arm64-v8a*" | head -1)
+          cp "$f" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libovpnexec.so"
+          ls -l "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
       - name: Cache debug keystore
         uses: actions/cache@v4
         with: { path: ~/.android/debug.keystore, key: scdcor-debug-keystore }

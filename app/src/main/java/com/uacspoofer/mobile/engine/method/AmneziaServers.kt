@@ -25,6 +25,8 @@ data class AmzServer(
     val fails: Int = 0,
     /** 0 not tested, 1 works on its own, 2 works through WARP. */
     val via: Int = 0,
+    /** 0 = WireGuard/AmneziaWG config, 1 = OpenVPN profile (VPN Gate). */
+    val kind: Int = 0,
 ) {
     /** The config text; junk packets in front of a plain WireGuard handshake when [obfuscate] is on. */
     fun confFor(obfuscate: Boolean): String =
@@ -80,7 +82,7 @@ object AmneziaServerStore {
             (0 until a.length()).map { i ->
                 val o = a.getJSONObject(i)
                 AmzServer(o.getString("id"), o.getString("name"), o.getString("cc"), o.getString("conf"),
-                    o.optBoolean("awg"), o.optInt("ping", -1), o.optBoolean("mine"), o.optInt("fails", 0), o.optInt("via", 0))
+                    o.optBoolean("awg"), o.optInt("ping", -1), o.optBoolean("mine"), o.optInt("fails", 0), o.optInt("via", 0), o.optInt("kind", 0))
             }
         }.getOrDefault(emptyList())
     }
@@ -89,7 +91,7 @@ object AmneziaServerStore {
         val a = JSONArray()
         list.forEach {
             a.put(JSONObject().put("id", it.id).put("name", it.name).put("cc", it.cc).put("conf", it.conf)
-                .put("awg", it.awg).put("ping", it.ping).put("mine", it.mine).put("fails", it.fails).put("via", it.via))
+                .put("awg", it.awg).put("ping", it.ping).put("mine", it.mine).put("fails", it.fails).put("via", it.via).put("kind", it.kind))
         }
         val f = java.io.File(context.filesDir, FILE)
         val tmp = java.io.File(context.filesDir, "$FILE.tmp")
@@ -119,7 +121,10 @@ object AmneziaServerStore {
             fresh += found
         }
         val dead = old.filter { it.ping == -2 }.map { it.id }.toSet()
+        val gate = runCatching { VpnGate.fetch() }.getOrDefault(emptyList())
+        log("${gate.size} سرور از VPN Gate")
         val candidates = fresh.filter { it.id !in dead && it.id !in byId && WgConfig.parseConf(it.conf)?.needsAwgCore == false }.distinctBy { it.id }
+        for (g in gate) if (g.id !in dead) byId.putIfAbsent(g.id, g)
         // AWG first, then plain WireGuard, shuffled so every refresh shows different ones when over the cap.
         val room = MAX_SERVERS - byId.size
         for (s in (candidates.filter { it.awg }.shuffled() + candidates.filter { !it.awg }.shuffled()).take(room)) byId.putIfAbsent(s.id, s)
@@ -164,10 +169,12 @@ object AmneziaServerStore {
 
     /** Real delay: one HTTPS round trip through the tunnel (this app's traffic is inside the VPN). Null if no data comes back. */
     fun realDelay(timeoutMs: Int): Long? {
+        val sp = WarpPlus.activeSocks
+        val proxy = if (sp > 0) java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", sp)) else java.net.Proxy.NO_PROXY
         repeat(2) {
             val t0 = System.nanoTime()
             val ok = runCatching {
-                val c = URL("https://www.gstatic.com/generate_204").openConnection() as HttpsURLConnection
+                val c = URL("https://www.gstatic.com/generate_204").openConnection(proxy) as HttpsURLConnection
                 try {
                     c.connectTimeout = timeoutMs; c.readTimeout = timeoutMs; c.useCaches = false
                     c.responseCode in 200..399
