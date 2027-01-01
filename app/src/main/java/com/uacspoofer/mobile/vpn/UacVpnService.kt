@@ -1401,80 +1401,33 @@ class UacVpnService : VpnService() {
                 com.uacspoofer.mobile.engine.method.WarpAccount.create(ctx).also { log("حساب WARP ساخته شد") }
             }
         }
-        var servers = com.uacspoofer.mobile.engine.method.AmneziaServerStore.load(ctx)
-        if (servers.isEmpty()) {
-            log("دریافت سرورها…")
-            servers = com.uacspoofer.mobile.engine.method.AmneziaServerStore.refresh(ctx, log)
-        }
-        val sel = com.uacspoofer.mobile.engine.method.AmneziaServerStore.selected(ctx)
-        val cc = sel?.takeIf { it.startsWith("cc:") }?.removePrefix("cc:")
-        val order = (servers.filter { it.id == sel || (cc != null && it.cc == cc && it.ping >= 0) }
-            .sortedBy { if (it.ping >= 0) it.ping else Int.MAX_VALUE } +
-            servers.filter { it.ping >= 0 }.sortedBy { it.ping } +
-            servers.filter { it.ping == -1 }.shuffled()).distinctBy { it.id }.take(8)
-        if (order.isEmpty()) throw java.io.IOException("سروری برای WARP+ پیدا نشد")
         val tunSettings = settings.copy(connectionMode = CONNECTION_MODE_TUNNEL, tunMtu = 1280).validated()
-        var ep = com.uacspoofer.mobile.engine.method.WarpPlus.savedEndpoint(ctx)
         var connected = false
-        loop@ for (srv in order) {
-            if (srv.kind == 1) {
-                val tcp = com.uacspoofer.mobile.engine.method.VpnGate.protoOf(srv.conf).startsWith("tcp")
-                val attempts1 = when { srv.via == 1 -> listOf(false); srv.via == 2 -> listOf(true); tcp -> listOf(false, true); else -> listOf(false) }
-                for (via in attempts1) {
-                    coroutineContext.ensureActive()
-                    if (via && !tcp) continue
-                    if (via && ep == null) ep = com.uacspoofer.mobile.engine.method.WarpPlus.ensureEndpoint(ctx, acc, log)
-                    if (via && ep == null) continue
-                    var socksPort = 0
-                    if (via) {
-                        socksPort = com.uacspoofer.mobile.engine.method.WarpPlus.startSocks(ctx, acc, ep!!) ?: continue
-                    }
-                    log("${srv.name} ${if (via) "(از راه WARP)" else "(مستقیم)"}")
-                    val up = runCatching {
-                        com.uacspoofer.mobile.engine.method.OpenVpnRunner.connect(
-                            ctx, srv.conf, socksPort,
-                            protect = { fd -> protect(fd) },
-                            openTun = { ip, prefix, mtu, dnsList ->
-                                Builder().setSession(getString(R.string.app_name)).setBlocking(false).setMtu(mtu)
-                                    .addAddress(ip, prefix).addRoute("0.0.0.0", 0)
-                                    .apply { dnsList.forEach { runCatching { addDnsServer(it) } } }
-                                    .allowFamily(OsConstants.AF_INET)
-                                    .also { AppRoutingPreferences.applyTo(it, ctx) }
-                                    .establish()
-                            },
-                            log = log,
-                            timeoutMs = 35_000L,
-                        )
-                    }.getOrDefault(false)
-                    if (up) { log("متصل شد (OpenVPN)"); connected = true; break@loop }
-                    log("وصل نشد")
-                    com.uacspoofer.mobile.engine.method.OpenVpnRunner.stop()
-                    com.uacspoofer.mobile.engine.method.WarpPlus.stopSocks()
-                }
-                continue
+        val eps = ArrayList<Pair<String, Int>>()
+        com.uacspoofer.mobile.engine.method.WarpPlus.savedEndpoint(ctx)?.let { eps += it }
+        var searched = false
+        var i = 0
+        while (!connected && (i < eps.size || !searched)) {
+            coroutineContext.ensureActive()
+            if (i >= eps.size) {
+                searched = true
+                log("یافتن نقطه‌ی WARP…")
+                val found = com.uacspoofer.mobile.engine.method.WarpPlus.ensureEndpoint(ctx, acc, log) ?: break
+                if (found !in eps) eps += found
+                if (i >= eps.size) break
             }
-            val wg = com.uacspoofer.mobile.engine.method.awg.WgConfig.parseConf(srv.conf) ?: continue
-            val attempts = when (srv.via) { 1 -> listOf(false); 2 -> listOf(true); else -> listOf(false, true) }
-            for (via in attempts) {
-                coroutineContext.ensureActive()
-                if (via && ep == null) ep = com.uacspoofer.mobile.engine.method.WarpPlus.ensureEndpoint(ctx, acc, log)
-                if (via && ep == null) continue
-                log("${srv.name} ${if (via) "(از راه WARP)" else "(مستقیم)"}")
-                val xraySocks = com.uacspoofer.mobile.engine.method.WarpPlus.freePortPublic()
-                com.uacspoofer.mobile.engine.method.WarpPlus.activeSocks = xraySocks
-                val cfg = com.uacspoofer.mobile.engine.method.WarpPlus.config(acc, ep ?: ("162.159.192.1" to 2408), wg, via, tunSettings.tunMtu, xraySocks)
-                val started = runCatching {
-                    runInterruptible { nativeTunEngine.startRaw(cfg) { establishTun(tunSettings) } }
-                }
-                if (started.isFailure) { log("شروع نشد: ${started.exceptionOrNull()?.message}"); runCatching { nativeTunEngine.stop() }; continue }
-                delay(1_200)
-                val ok = withContext(Dispatchers.IO) { com.uacspoofer.mobile.engine.method.AmneziaServerStore.realDelay(6_000) } != null
-                if (ok) { log("متصل شد"); connected = true; break@loop }
-                log("داده‌ای برنگشت")
-                runCatching { nativeTunEngine.stop() }
-            }
+            val ep = eps[i++]
+            log("WARP ${ep.first}:${ep.second}")
+            val socks = com.uacspoofer.mobile.engine.method.WarpPlus.freePortPublic()
+            com.uacspoofer.mobile.engine.method.WarpPlus.activeSocks = socks
+            val cfg = com.uacspoofer.mobile.engine.method.WarpPlus.config(acc, ep, null, false, tunSettings.tunMtu, socks)
+            val started = runCatching { runInterruptible { nativeTunEngine.startRaw(cfg) { establishTun(tunSettings) } } }
+            if (started.isFailure) { log("شروع نشد: ${started.exceptionOrNull()?.message}"); runCatching { nativeTunEngine.stop() }; continue }
+            delay(1_200)
+            val ok = withContext(Dispatchers.IO) { com.uacspoofer.mobile.engine.method.WarpPlus.realDelay(6_000) } != null
+            if (ok) { log("متصل شد"); connected = true } else { log("داده‌ای برنگشت"); runCatching { nativeTunEngine.stop() } }
         }
-        if (!connected) throw java.io.IOException("هیچ سروری از راه WARP+ وصل نشد")
+        if (!connected) throw java.io.IOException("WARP وصل نشد")
         coroutineContext.ensureActive()
         if (token != generation.get()) throw CancellationException("stale connect generation")
         resourcesActive = true
@@ -2224,7 +2177,6 @@ class UacVpnService : VpnService() {
         methodRunning?.let {
             methodRunning = null
             runCatching { nativeTunEngine.stop() }
-            runCatching { com.uacspoofer.mobile.engine.method.OpenVpnRunner.stop() }
             runCatching { com.uacspoofer.mobile.engine.method.WarpPlus.stopSocks() }
             com.uacspoofer.mobile.engine.method.WarpPlus.activeSocks = 0
         }
@@ -2278,7 +2230,7 @@ class UacVpnService : VpnService() {
         activeEngine.isFoxy -> foxyCoordinator.isRunning() && foxyCoordinator.isRelayRunning()
         activeEngine.isUrnetwork && isProxyMode() -> urnetworkCoordinator.isRunning()
         activeEngine.isUrnetwork -> urnetworkCoordinator.isRunning() && urnetworkCoordinator.isRelayRunning()
-        activeEngine.isMethod -> methodRunning != null && (nativeTunEngine.isRunning() || com.uacspoofer.mobile.engine.method.OpenVpnRunner.isRunning())
+        activeEngine.isMethod -> methodRunning != null && nativeTunEngine.isRunning()
         isProxyMode() -> proxyCore.isRunning()
         else -> nativeTunEngine.isRunning()
     }

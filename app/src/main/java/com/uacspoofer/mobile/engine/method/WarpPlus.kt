@@ -175,15 +175,18 @@ object WarpPlus {
      * Tests one server the way it will be used: alone first; if that fails, through WARP.
      * Returns the real delay, the real exit country and whether WARP was needed; delay -2 if neither works.
      */
-    suspend fun test(context: Context, acc: WarpAccount, ep: Pair<String, Int>?, s: AmzServer): TestResult {
-        if (s.kind == 1) return OpenVpnTest.test(context, acc, ep, s)
-        val wg = WgConfig.parseConf(s.conf) ?: return TestResult(-2, null, 0)
-        probe(context, { config(acc, ep ?: ("162.159.192.1" to 2408), wg, false, null, it) }, 4_000)?.let { return TestResult(it.first, it.second, 1) }
-        if (ep != null) {
-            probe(context, { config(acc, ep, wg, true, null, it) }, 6_000)?.let { return TestResult(it.first, it.second, 2) }
+    /** Real delay: one HTTPS round trip through the running WARP core's SOCKS port. Null if no data comes back. */
+    fun realDelay(timeoutMs: Int): Long? {
+        val sp = activeSocks
+        if (sp <= 0) return null
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", sp))
+        repeat(2) {
+            val t0 = System.nanoTime()
+            val ok = runCatching {
+                val c = URL("https://www.gstatic.com/generate_204").openConnection(proxy) as HttpURLConnection
+                try { c.connectTimeout = timeoutMs; c.readTimeout = timeoutMs; c.useCaches = false; c.responseCode in 200..399 } finally { c.disconnect() }
+            }.getOrDefault(false)
+            if (ok) return (System.nanoTime() - t0) / 1_000_000L
         }
-        return TestResult(-2, null, 0)
+        return null
     }
-}
-
-data class TestResult(val ping: Int, val cc: String?, val via: Int = 0)
