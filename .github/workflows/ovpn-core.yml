@@ -1,0 +1,35 @@
+name: Build OpenVPN native core (ics-openvpn, arm64)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ovpn-core]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+      - name: Fetch ics-openvpn with submodules
+        run: |
+          git clone -q --depth 1 --recurse-submodules --shallow-submodules https://github.com/schwabe/ics-openvpn.git /tmp/ics
+          ls /tmp/ics/main/src/main/cpp
+      - name: Android SDK/NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.31.6" >/dev/null || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "cmake;3.22.1" >/dev/null
+      - name: Build native libs
+        working-directory: /tmp/ics
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew --no-daemon :main:assembleSkeletonOvpn2Release -Pandroid.injected.build.abi=arm64-v8a -x lint || ./gradlew --no-daemon :main:assembleSkeletonOvpn2Debug
+          find main/build -name "*.apk" -o -name "*.aar" | head
+          find main/build -name "*.so" -path "*arm64*" | head -20
+      - name: Collect
+        run: |
+          mkdir -p out && find /tmp/ics/main/build -name "*.so" -path "*arm64-v8a*" -not -path "*/intermediates/cxx/*" -exec cp -n {} out/ \; ; ls -l out
+      - uses: actions/upload-artifact@v4
+        with: { name: ovpn-core-arm64, path: out }
